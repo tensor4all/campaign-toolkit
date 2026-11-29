@@ -620,7 +620,7 @@ def render(manifest, suite, rows, run_dir):
                                     and k[1].split("/")[0] in families})
                     broke = [c for c in manifest.get("failed_cells") or []
                              if c["regime"] == regime and c["threads"] == threads]
-                    if not cases and broke and (regime, threads) not in stubbed:
+                    if not cases and (regime, threads) in thin_groups(manifest) and (regime, threads) not in stubbed:
                         stubbed.add((regime, threads))
                         # Every process set of this group failed: no table would be drawn, and an
                         # absent section reads as "not measured".
