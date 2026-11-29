@@ -128,6 +128,42 @@ class TimingEvidenceTest(unittest.TestCase):
         manifest['timing_policy']['version'] = 1
         self.assertEqual(campaign.page_name_values(manifest)['timing'], '')
 
+    def _render_with_failed(self, lost):
+        """Render the v2 page of the synthetic run after the process sets in `lost` failed (#163)."""
+        self.manifest['result_files'] = [f'run{i}-small-1t.csv' for i in range(3) if i not in lost]
+        self.manifest['failed_cells'] = [
+            {'cell': f'run{i}-small-1t', 'regime': 'small', 'threads': 1, 'repeat': i, 'status': 137,
+             'kind': 'signal', 'signal': 9, 'signal_name': 'SIGKILL', 'archive': f'run{i}-small-1t.failed'}
+            for i in lost]
+        self.validate()
+        fixture = pathlib.Path(__file__).parent / 'fixture'
+        shutil.copytree(fixture / 'benchmarks', self.root / 'benchmarks')
+        descriptor.set_root(self.root)
+        source = next((fixture / 'data/results').glob('*/*/*/run.yaml'))
+        manifest = yaml.safe_load(source.read_text())
+        manifest.update({key: value for key, value in self.manifest.items()
+                         if key not in ('library', 'harness', 'threads')})
+        manifest['timing_policy']['minimum_untimed_priming_ms'] = 3000
+        suite = yaml.safe_load((fixture / 'benchmarks/suites/fixture-kernels.yaml').read_text())
+        rows = report_run.read_rows([self.root / name for name in self.manifest['result_files']])
+        return report_run.render(manifest, suite, rows, self.root)
+
+    def test_a_group_that_lost_a_process_set_is_marked_and_keeps_its_survivors(self):
+        text = self._render_with_failed({2})
+        self.assertIn('FAILED cells', text)
+        self.assertIn('Incomplete: process set(s) 2', text)
+        self.assertIn('killed by signal 9 (SIGKILL), status 137', text)
+        self.assertIn('2 of 3 process runs are recorded', text)
+        self.assertNotIn('3 complete process sets are recorded', text)
+        self.assertIn('2.5 ± ', text)
+
+    def test_a_group_left_with_one_process_set_publishes_no_numbers_and_does_not_crash(self):
+        # one survivor has no between-process spread; statistics.stdev would raise after the hours
+        text = self._render_with_failed({1, 2})
+        self.assertIn('## small, 1T - FAILED', text)
+        self.assertIn('fewer than two survived', text)
+        self.assertNotIn('| `mul/n2/b1', text)
+
     def test_single_engine_still_requires_two_processes(self):
         for name in self.manifest['verification_files'] + self.manifest['result_files']:
             self.write(name, [row for row in self.rows(name) if row['row'] == 'candidate'])

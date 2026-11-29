@@ -356,12 +356,21 @@ def failed_cells_lines(manifest):
            "not because it was not applicable. This page is not full coverage.", "",
            "| cell | regime | threads | process set | how it ended | archive |", "|---|---|---|---|---|---|"]
     for c in failed:
-        ended = (f"killed by signal {c['signal']} ({c.get('signal_name', '?')}), status {c['status']}"
+        ended = (f"killed by signal {c.get('signal', '?')} ({c.get('signal_name', '?')}), status {c['status']}"
                  + ("; the kernel's OOM killer sends SIGKILL, so check memory first" if c["status"] == 137 else "")
                  if c["kind"] == "signal" else f"exit status {c['status']}")
         out.append(f"| `{c['cell']}` | {c['regime']} | {c['threads']}T | {c['repeat']} | {ended} | `{c['archive']}` |")
     out.append("")
     return out
+
+
+def thin_groups(manifest):
+    """(regime, threads) groups of a v2 run that lost process sets and kept fewer than two (#163)."""
+    lost = {}
+    for c in manifest.get("failed_cells") or []:
+        lost.setdefault((c["regime"], int(c["threads"])), set()).add(c["repeat"])
+    aa = manifest["run_spec"]["aa"]
+    return {group for group, repeats in lost.items() if aa - len(repeats) < 2}
 
 
 def render(manifest, suite, rows, run_dir):
@@ -397,6 +406,10 @@ def render(manifest, suite, rows, run_dir):
     if v2:
         from .timing_evidence import validate
         validate(manifest, run_dir)
+        # A group that lost process sets down to one has no between-process spread: its numbers
+        # would print an SD of nothing, and the statistics below need two. They stay in the CSV, but
+        # the page publishes none and says so (the group is told apart from a measured one).
+        rows = [r for r in rows if (r['regime'], int(r['threads'])) not in thin_groups(manifest)]
     best, skipped, within, series = best_per_case(rows, manifest['timing_policy'])
     # A run with no CPU outside the measured L3 domains (a node measured whole, or a host with a
     # single L3 domain) was recorded from the measured cores themselves. Its idle gate still ran,
@@ -541,7 +554,11 @@ def render(manifest, suite, rows, run_dir):
             'within-process sample SD. All values are milliseconds. These are descriptive spreads,',
             'not confidence intervals. The between-process spread includes the rotating-order schedule.',
             f"Each process retains {manifest['timing_policy']['repetitions']} chronological calls; "
-            f"{manifest['run_spec']['aa']} complete process sets are recorded.",
+            f"{manifest['run_spec']['aa']} complete process sets were declared"
+            + (f", {manifest['run_spec']['aa'] * len(manifest['run_spec']['populations']) * len(manifest['threads']['counts']) - len(manifest['failed_cells'])} of "
+               f"{manifest['run_spec']['aa'] * len(manifest['run_spec']['populations']) * len(manifest['threads']['counts'])} "
+               f"process runs are recorded (the rest FAILED)." if manifest.get('failed_cells')
+               else " and recorded."),
             spread_guide_text(best, within),
             *( [] if not report.get('verdicts', True) else [
                 f"The `vs {row_label(row_names[0], report)}` column is the rotation-averaged ratio",
@@ -578,6 +595,7 @@ def render(manifest, suite, rows, run_dir):
         "",
     ]
     out += failed_cells_lines(manifest)
+    stubbed = set()
     for population in manifest["run_spec"]["populations"]:
         regime = population["regime"]
         # A regime can carry more than one population (two shape grids cannot share one), and
@@ -602,12 +620,15 @@ def render(manifest, suite, rows, run_dir):
                                     and k[1].split("/")[0] in families})
                     broke = [c for c in manifest.get("failed_cells") or []
                              if c["regime"] == regime and c["threads"] == threads]
-                    if not cases and broke and dtype == manifest["run_spec"]["dtypes"][0] and not axis_values:
+                    if not cases and broke and (regime, threads) not in stubbed:
+                        stubbed.add((regime, threads))
                         # Every process set of this group failed: no table would be drawn, and an
                         # absent section reads as "not measured".
                         out += [f"## {regime}, {threads}T - FAILED", "",
-                                f"Every process set of this group failed ({len(broke)}): no result "
-                                f"exists. See the failed-cells table.", ""]
+                                f"No numbers are published for this group: {len(broke)} of its "
+                                f"{manifest['run_spec']['aa']} process sets failed, and fewer than two "
+                                f"survived (a cell needs two to have a between-process spread). Any "
+                                f"surviving set is in the run's CSVs. See the failed-cells table.", ""]
                     if not cases:
                         continue
                     out.append(f"## {section} "

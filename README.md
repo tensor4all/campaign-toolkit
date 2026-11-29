@@ -271,14 +271,18 @@ with a message naming the pin and the two ways out: record a publication at the 
 pin at the last measured revision. There is no flag to switch this off.
 
 A timing cell whose command fails does not cost the run (#163). The recorder archives the cell
-(`pinned.sh` keeps stdout, stderr, the status and the guard snapshot in a `<csv>.failed.*` directory
-and exits 76; a protocol script that predates that is archived by the recorder itself), records it
+(the harness's `pinned.sh`, where it has the #163 change, keeps stdout, stderr, the status and the
+guard snapshot in a `<csv>.failed.*` directory and exits 76; with a protocol script that predates it,
+the recorder archives what it captured, which is stderr and the status - such a script discards the
+child's stdout itself, and this repository's own `benchmarks/scripts/pinned.sh` is one), records it
 under `failed_cells` in `run.yaml` with its status and whether it ended in an exit or a signal
 (137 is SIGKILL, what the OOM killer sends), and goes on to the next cell. It never re-runs a failed
 cell, and a status 75 (the idle guard found no valid run) still stops the run. The report opens with
 a **FAILED cells** table, marks every group that lost a process set, and a group that lost all of
 them gets a `FAILED` section instead of no section: a reader can tell "measured and broke" from
-`n/a`. A run with failed cells validates and publishes, but never as `full` coverage. The bound: if
+`n/a`. A run with failed cells validates, but is never `full` coverage, so it publishes only where no
+`full` page exists and never displaces one. A group left with fewer than two process sets publishes
+no numbers (no spread exists), and the report says so. The bound: if
 **every** timing cell of the run failed (`aa x populations x thread rows`), nothing is recorded and
 the recorder stops, because that is a build or environment problem, not one bad cell.
 

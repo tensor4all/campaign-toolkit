@@ -307,6 +307,27 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertIn('killed by signal 9 (SIGKILL), status 137', (run / 'report.md').read_text())
         self.assertIn('OOM killer', (run / 'report.md').read_text())
 
+    def test_a_negative_returncode_from_python_is_a_signal_too(self):
+        # an exec'd command (the unpinned path) killed by SIGKILL reaches subprocess.run as -9
+        code, run, seen = self._record_with_cells({0}, marker=False, status=-9)
+        self.assertEqual(code, 0)
+        (cell,) = campaign.load(run / 'run.yaml')['failed_cells']
+        self.assertEqual((cell['status'], cell['kind'], cell['signal']), (137, 'signal', 9))
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+
+    def test_a_failed_cell_archive_has_to_be_inside_the_run_directory(self):
+        code, run, seen = self._record_with_cells({0})
+        manifest = campaign.load(run / 'run.yaml')
+        for archive in ('/etc', '../elsewhere', 'missing.failed'):
+            broken = copy.deepcopy(manifest)
+            broken['failed_cells'][0]['archive'] = archive
+            (run / 'run.yaml').write_text(yaml.safe_dump(broken))
+            self.assertTrue(any('archive' in e for e in validate_run.validate(str(run / 'run.yaml'))), archive)
+        broken = copy.deepcopy(manifest)
+        broken['failed_cells'].append(dict(broken['failed_cells'][0]))
+        (run / 'run.yaml').write_text(yaml.safe_dump(broken))
+        self.assertTrue(any('twice' in e for e in validate_run.validate(str(run / 'run.yaml'))))
+
     def test_every_cell_failing_stops_the_run(self):
         code, run, seen = self._record_with_cells({0, 1})
         self.assertIsInstance(code, SystemExit)

@@ -33,6 +33,7 @@ import pathlib
 import platform
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -762,6 +763,10 @@ def failed_cell(stem, regime, threads, repeat, result, run_dir):
     problem for a different reader than a plain exit 1.
     """
     status = result.returncode
+    if status < 0:
+        # Python reports a child killed by signal N as -N (a protocol script that exec's the command);
+        # the record uses the shell's 128+N so that every cell is told apart the same way.
+        status = 128 - status
     marker = re.findall(r"pinned\.sh: cell failed: status=(\d+) .*?archive=(.+)$", result.stderr or "", re.M)
     if marker:
         # 76 is the protocol script's own "a cell failed"; the child's status is on the marker line.
@@ -772,10 +777,15 @@ def failed_cell(stem, regime, threads, repeat, result, run_dir):
         archive.mkdir(exist_ok=True)
         (archive / "command.stdout").write_text(result.stdout or "")
         (archive / "command.stderr").write_text(result.stderr or "")
+    if not archive.is_absolute():
+        archive = run_dir / archive
     try:
         archive = archive.relative_to(run_dir)
     except ValueError:
-        pass
+        # An archive outside the run directory is not part of the run's evidence: bring it in.
+        inside = run_dir / f"{stem}.failed"
+        shutil.copytree(archive, inside, dirs_exist_ok=True)
+        archive = pathlib.Path(inside.name)
     partial = run_dir / f"{stem}.csv"
     if partial.exists():
         # What a failed cell wrote is evidence of the failure, not a result: keep it with the archive.

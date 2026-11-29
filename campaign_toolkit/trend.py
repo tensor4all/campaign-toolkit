@@ -143,6 +143,8 @@ def points_from_run(run_dir):
         run_id = pathlib.Path(run_dir).name
     out = []
     for (case, engine, threads), values in sorted(cells.items()):
+        if manifest.get('failed_cells') and len(values) < 2:
+            continue  # one surviving process set has no spread; an SD of 0 would claim repeatability
         median, spread = summary(values)
         out.append(dict(campaign=d.data['id'], suite=d.canonical_suite(manifest['suite_id']), case_key=case,
                         engine=engine,

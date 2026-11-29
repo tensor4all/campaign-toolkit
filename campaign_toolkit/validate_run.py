@@ -96,6 +96,23 @@ def check_result_rows(path, manifest, errors):
                       + (" ..." if len(failures) > 3 else ""))
 
 
+def check_failed_cells(path, manifest, errors):
+    """A failed cell (#163) has exactly one archive inside the run directory and no result file."""
+    run_dir = pathlib.Path(path).parent
+    seen = set()
+    for c in manifest.get("failed_cells") or []:
+        name, archive = c.get("cell"), pathlib.PurePosixPath(c.get("archive", ""))
+        if name in seen:
+            errors.append(f"failed_cells names cell {name} twice: one archive, one entry")
+        seen.add(name)
+        if archive.is_absolute() or ".." in archive.parts or not archive.parts:
+            errors.append(f"failed cell {name}: archive {str(archive)!r} must be a path inside the run directory")
+        elif not (run_dir / archive).is_dir():
+            errors.append(f"failed cell {name}: archive {archive} is not in the run directory")
+        if f"{name}.csv" in (manifest.get("result_files") or []):
+            errors.append(f"cell {name} is recorded as both measured and failed")
+
+
 def spec_of(suite):
     return suite["runs"][0]
 
@@ -251,6 +268,7 @@ def validate(path, check_git=True, allow_pre_release=False):
             check_declaration(manifest, suite, spec_of(suite), errors)
 
     check_result_rows(path, manifest, errors)
+    check_failed_cells(path, manifest, errors)
     if manifest['timing_policy']['version'] == 2:
         from . import timing_evidence
         try:
