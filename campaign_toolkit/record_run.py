@@ -767,7 +767,7 @@ def failed_cell(stem, regime, threads, repeat, result, run_dir):
         # Python reports a child killed by signal N as -N (a protocol script that exec's the command);
         # the record uses the shell's 128+N so that every cell is told apart the same way.
         status = 128 - status
-    marker = re.findall(r"pinned\.sh: cell failed: status=(\d+) .*?archive=(.+)$", result.stderr or "", re.M)
+    marker = re.findall(r"cell failed: status=(\d+) .*?archive=(.+)$", result.stderr or "", re.M)
     archive = None
     if marker:
         # 76 is the protocol script's own "a cell failed"; the child's status is on the marker line.

@@ -328,6 +328,17 @@ class FixtureCampaignTest(unittest.TestCase):
         (run / 'run.yaml').write_text(yaml.safe_dump(broken))
         self.assertTrue(any('twice' in e for e in validate_run.validate(str(run / 'run.yaml'))))
 
+    def test_trend_keeps_the_complete_groups_of_a_run_that_lost_a_cell(self):
+        # review of #96: with aa == 1 a lost cell must not delete the points of groups that lost nothing
+        from campaign_toolkit import trend
+        run = self.root / RUN_A_REL
+        manifest = campaign.load(run / 'run.yaml')
+        self.assertGreater(len(trend.points_from_run(run)), 0)
+        manifest['failed_cells'] = [{'cell': 'run0-other-1t', 'regime': 'other', 'threads': 1, 'repeat': 0,
+                                     'status': 1, 'kind': 'exit', 'archive': 'run0-other-1t.failed'}]
+        (run / 'run.yaml').write_text(yaml.safe_dump(manifest))
+        self.assertGreater(len(trend.points_from_run(run)), 0)
+
     def test_every_cell_failing_stops_the_run(self):
         code, run, seen = self._record_with_cells({0, 1})
         self.assertIsInstance(code, SystemExit)

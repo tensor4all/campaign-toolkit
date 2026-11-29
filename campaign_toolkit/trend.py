@@ -120,6 +120,11 @@ def run_cells(run_dir):
                 # same series as a new one.
                 engine = descriptor.canonical_engine(row['row'])
                 cells.setdefault((case_key(row, v2), engine, int(row['threads'])), []).append(value)
+    if manifest.get('failed_cells') and (manifest.get('run_spec') or {}).get('aa', 1) >= 2:
+        # A run that lost process sets (#163): a cell left with one has no between-process spread,
+        # and `summary` would print an SD of 0 as perfect repeatability. Every consumer of a run's
+        # cells (trend points, the case figures) sees the same cells, so none of them publishes it.
+        cells = {key: values for key, values in cells.items() if len(values) >= 2}
     return manifest, cells
 
 
@@ -143,8 +148,6 @@ def points_from_run(run_dir):
         run_id = pathlib.Path(run_dir).name
     out = []
     for (case, engine, threads), values in sorted(cells.items()):
-        if manifest.get('failed_cells') and len(values) < 2:
-            continue  # one surviving process set has no spread; an SD of 0 would claim repeatability
         median, spread = summary(values)
         out.append(dict(campaign=d.data['id'], suite=d.canonical_suite(manifest['suite_id']), case_key=case,
                         engine=engine,
