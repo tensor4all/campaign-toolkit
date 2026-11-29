@@ -31,7 +31,10 @@ import json
 import os
 import pathlib
 import platform
+import re
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -749,6 +752,58 @@ def skipped_of(csv_paths):
     return seen
 
 
+def failed_cell(stem, regime, threads, repeat, result, run_dir):
+    """The record of a timing cell whose command failed (#163): status, how it ended, where it is archived.
+
+    `pinned.sh` archives both streams, the status and the guard snapshot in a `.failed.` directory
+    beside the cell's CSV and names it on a `cell failed:` line; a protocol script that predates that
+    leaves nothing, so the recorder archives the captured streams itself. Either way the cell has
+    exactly one archive and one entry. A status above 128 is death by signal (status - 128 by the
+    shell's convention); 137 is SIGKILL, what the kernel's OOM killer sends, which is a different
+    problem for a different reader than a plain exit 1.
+    """
+    status = result.returncode
+    if status < 0:
+        # Python reports a child killed by signal N as -N (a protocol script that exec's the command);
+        # the record uses the shell's 128+N so that every cell is told apart the same way.
+        status = 128 - status
+    marker = re.findall(r"cell failed: status=(\d+) .*?archive=(.+)$", result.stderr or "", re.M)
+    archive = None
+    if marker:
+        # 76 is the protocol script's own "a cell failed"; the child's status is on the marker line.
+        status = int(marker[-1][0])
+        named = pathlib.Path(marker[-1][1].strip())
+        named = named if named.is_absolute() else run_dir / named
+        archive = named if named.is_dir() else None   # a marker naming nothing on disk is no archive
+    if archive is None:
+        archive = run_dir / f"{stem}.failed"
+        archive.mkdir(exist_ok=True)
+        (archive / "command.stdout").write_text(result.stdout or "")
+        (archive / "command.stderr").write_text(result.stderr or "")
+    if not archive.is_absolute():
+        archive = run_dir / archive
+    try:
+        archive = archive.relative_to(run_dir)
+    except ValueError:
+        # An archive outside the run directory is not part of the run's evidence: bring it in.
+        inside = run_dir / f"{stem}.failed"
+        shutil.copytree(archive, inside, dirs_exist_ok=True)
+        archive = pathlib.Path(inside.name)
+    partial = run_dir / f"{stem}.csv"
+    if partial.exists():
+        # What a failed cell wrote is evidence of the failure, not a result: keep it with the archive.
+        partial.replace(run_dir / archive / "partial.csv") if (run_dir / archive).is_dir() else partial.unlink()
+    record = {"cell": stem, "regime": regime, "threads": threads, "repeat": repeat,
+              "status": status, "kind": "signal" if status > 128 else "exit", "archive": str(archive)}
+    if status > 128:
+        record["signal"] = status - 128
+        try:
+            record["signal_name"] = signal.Signals(status - 128).name
+        except ValueError:
+            record["signal_name"] = str(status - 128)
+    return record
+
+
 def protocol_script(checkout, name):
     """The timing protocol's location, from the descriptor.
 
@@ -1179,6 +1234,7 @@ def main(argv=None, root=None):
             sources.append((upstream_block['measured_path'], upstream_block['commit']))
 
     # 2. timing, one CSV per (repeat, population, threads).
+    failed_cells = []
     for rep in range(args.aa):
         for population in covered:
             for t in threads:
@@ -1199,8 +1255,17 @@ def main(argv=None, root=None):
                                    capture_output=True, text=True)
                 (run_dir / f"{stem}.guard").write_text(r.stderr)
                 guards.append(f"{stem}.guard")
-                if r.returncode != 0:
+                if r.returncode == 75:
+                    # No valid (idle) run was obtained: the guard's verdict, not a failed cell.
                     sys.exit(f"ERROR: run failed for {population['regime']} {t}T (repeat {rep}): {r.stderr[-2000:]}")
+                if r.returncode != 0:
+                    # One failed cell must not cost the run (#163): archive, record, go on. No retry.
+                    record = failed_cell(stem, population["regime"], t, rep, r, run_dir)
+                    failed_cells.append(record)
+                    print(f"WARNING: cell {stem} FAILED (status {record['status']}, {record['kind']}"
+                          f"{', ' + record['signal_name'] if 'signal_name' in record else ''}); archived at "
+                          f"{record['archive']}; continuing with the next cell", file=sys.stderr)
+                    continue
                 if not (run_dir / f"{stem}.csv").exists():
                     sys.exit(f"ERROR: no CSV produced for {population['regime']} {t}T")
                 csvs.append(str(run_dir / f"{stem}.csv"))
@@ -1211,6 +1276,14 @@ def main(argv=None, root=None):
                       file=sys.stderr)
             sys.exit(1)
 
+    # The bound (#163): one failed cell is a hole, recorded and carried on the page; when *every*
+    # timing cell of the run failed there is nothing to publish and the cause is the build or the
+    # environment, not a cell, so the run stops here with the archives kept.
+    cells_total = args.aa * len(covered) * len(threads)
+    if failed_cells and len(failed_cells) == cells_total:
+        sys.exit(f"ERROR: all {cells_total} timing cell(s) failed; that is a build or environment "
+                 f"problem, not one bad cell, so nothing is recorded. Archives: "
+                 + ", ".join(c["archive"] for c in failed_cells))
     skipped = skipped_of(csvs)
     recorded = []
     for population in covered:
@@ -1289,6 +1362,7 @@ def main(argv=None, root=None):
         **({"verification": {"grid": verify_grid}} if verify_grid else {}),
         "invalidated_by": suite.get("invalidated_by", d.default_invalidated_by),
         "result_files": [pathlib.Path(c).name for c in csvs],
+        **({"failed_cells": failed_cells} if failed_cells else {}),
         "run_spec": {
             "populations": recorded,
             "dtypes": dtypes,

@@ -354,7 +354,8 @@ def coverage_of(suite: dict, manifest: dict) -> str:
             and rs.get("dtypes") == spec["dtypes"]
             and rs.get("order", []) == spec.get("order", [])
             and recorded == declared_engines)
-    return "full" if full else "partial"
+    # A run that lost a cell (#163) is published with the cell marked, but it did not cover the grid.
+    return "full" if full and not manifest.get("failed_cells") else "partial"
 
 
 def page_name_values(manifest: dict) -> dict:

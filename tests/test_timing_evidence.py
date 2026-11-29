@@ -3,6 +3,7 @@ import csv
 import json
 import pathlib
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -128,6 +129,64 @@ class TimingEvidenceTest(unittest.TestCase):
         manifest['timing_policy']['version'] = 1
         self.assertEqual(campaign.page_name_values(manifest)['timing'], '')
 
+    def _render_with_failed(self, lost):
+        """Render the v2 page of the synthetic run after the process sets in `lost` failed (#163)."""
+        self.manifest['result_files'] = [f'run{i}-small-1t.csv' for i in range(3) if i not in lost]
+        self.manifest['failed_cells'] = [
+            {'cell': f'run{i}-small-1t', 'regime': 'small', 'threads': 1, 'repeat': i, 'status': 137,
+             'kind': 'signal', 'signal': 9, 'signal_name': 'SIGKILL', 'archive': f'run{i}-small-1t.failed'}
+            for i in lost]
+        self.validate()
+        fixture = pathlib.Path(__file__).parent / 'fixture'
+        shutil.copytree(fixture / 'benchmarks', self.root / 'benchmarks')
+        descriptor.set_root(self.root)
+        source = next((fixture / 'data/results').glob('*/*/*/run.yaml'))
+        manifest = yaml.safe_load(source.read_text())
+        manifest.update({key: value for key, value in self.manifest.items()
+                         if key not in ('library', 'harness', 'threads')})
+        manifest['timing_policy']['minimum_untimed_priming_ms'] = 3000
+        suite = yaml.safe_load((fixture / 'benchmarks/suites/fixture-kernels.yaml').read_text())
+        rows = report_run.read_rows([self.root / name for name in self.manifest['result_files']])
+        return report_run.render(manifest, suite, rows, self.root)
+
+    def test_a_group_that_lost_a_process_set_is_marked_and_keeps_its_survivors(self):
+        text = self._render_with_failed({2})
+        self.assertIn('FAILED cells', text)
+        self.assertIn('Incomplete: process set(s) 2', text)
+        self.assertIn('killed by signal 9 (SIGKILL), status 137', text)
+        self.assertIn('2 of 3 process runs are recorded', text)
+        self.assertNotIn('3 complete process sets are recorded', text)
+        self.assertIn('2.5 ± ', text)
+
+    def test_the_recorders_own_failed_cell_record_validates_against_v2_evidence(self):
+        # the shape record_run writes (not a hand-built one) is what the v2 validator has to accept
+        from campaign_toolkit import record_run
+        run_dir = self.root
+        (run_dir / 'run2-small-1t.csv.failed.Ab').mkdir()
+        record = record_run.failed_cell(
+            'run2-small-1t', 'small', 1, 2,
+            subprocess.CompletedProcess([], 76, '', 'pinned.sh: cell failed: status=137 kind=signal '
+                                        f'signal=KILL archive={run_dir}/run2-small-1t.csv.failed.Ab\n'), run_dir)
+        self.assertEqual((record['status'], record['kind'], record['signal_name'], record['archive']),
+                         (137, 'signal', 'SIGKILL', 'run2-small-1t.csv.failed.Ab'))
+        manifest = copy.deepcopy(self.manifest)
+        manifest['result_files'].pop()
+        manifest['failed_cells'] = [record]
+        self.validate(manifest)
+        # a marker that names nothing on disk is not an archive: the recorder archives itself
+        gone = record_run.failed_cell('run2-small-1t', 'small', 1, 2,
+                                      subprocess.CompletedProcess([], 76, 'o', 'pinned.sh: cell failed: '
+                                                                  'status=1 kind=exit archive=/nowhere/x\n'), run_dir)
+        self.assertEqual((gone['status'], gone['archive']), (1, 'run2-small-1t.failed'))
+        self.assertEqual((run_dir / 'run2-small-1t.failed/command.stdout').read_text(), 'o')
+
+    def test_a_group_left_with_one_process_set_publishes_no_numbers_and_does_not_crash(self):
+        # one survivor has no between-process spread; statistics.stdev would raise after the hours
+        text = self._render_with_failed({1, 2})
+        self.assertIn('## small, 1T - FAILED', text)
+        self.assertIn('fewer than two survived', text)
+        self.assertNotIn('| `mul/n2/b1', text)
+
     def test_single_engine_still_requires_two_processes(self):
         for name in self.manifest['verification_files'] + self.manifest['result_files']:
             self.write(name, [row for row in self.rows(name) if row['row'] == 'candidate'])
@@ -155,6 +214,30 @@ class TimingEvidenceTest(unittest.TestCase):
         self.write(name, self.rows(name)[:-1])
         with self.assertRaisesRegex(ValueError, 'missing, unexpected'):
             self.validate()
+
+    def test_a_recorded_failed_cell_replaces_its_missing_process_set_and_nothing_else(self):
+        # #163: a process set with no file is accepted only when the manifest names it as failed.
+        failed = {'cell': 'run2-small-1t', 'regime': 'small', 'threads': 1, 'repeat': 2,
+                  'status': 137, 'kind': 'signal', 'archive': 'run2-small-1t.csv.failed.x'}
+        manifest = copy.deepcopy(self.manifest)
+        manifest['result_files'].pop()
+        manifest['failed_cells'] = [failed]
+        self.validate(manifest)
+        # a hole the manifest does not name is still a hole
+        manifest['failed_cells'] = []
+        with self.assertRaisesRegex(ValueError, 'missing complete-set'):
+            self.validate(manifest)
+        # a cell cannot be both measured and failed
+        manifest = copy.deepcopy(self.manifest)
+        manifest['failed_cells'] = [failed]
+        with self.assertRaisesRegex(ValueError, 'failed_cells names a process set'):
+            self.validate(manifest)
+        # nor can a failure outside the declared grid stand in for a missing set
+        manifest = copy.deepcopy(self.manifest)
+        manifest['result_files'].pop()
+        manifest['failed_cells'] = [{**failed, 'threads': 4}]
+        with self.assertRaisesRegex(ValueError, 'failed_cells names a process set'):
+            self.validate(manifest)
 
     def test_failed_check_and_duplicate_cell_are_rejected(self):
         name = 'run0-small-1t.csv'

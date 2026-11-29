@@ -655,6 +655,27 @@
         "type": "string"
       }
     },
+    "failed_cells": {
+      "description": "Timing cells whose command exited non-zero (#163): measured and broke, which is not the same as not measured. Each has one archive (stdout, stderr, status, guard snapshot) and no result file. Absent when no cell failed; a run in which every cell failed is never recorded. A run that carries any is never `full` coverage.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["cell", "regime", "threads", "repeat", "status", "kind", "archive"],
+        "additionalProperties": false,
+        "properties": {
+          "cell": {"type": "string"},
+          "regime": {"type": "string"},
+          "threads": {"type": "integer"},
+          "repeat": {"type": "integer", "minimum": 0},
+          "status": {"type": "integer", "minimum": 1},
+          "kind": {"enum": ["exit", "signal"]},
+          "signal": {"type": "integer"},
+          "signal_name": {"type": "string"},
+          "archive": {"type": "string"}
+        }
+      }
+    },
     "run_spec": {
       "description": "What this particular run covered. A subset of the suite declaration is a valid run: the campaign is not run in full on every profile.",
       "type": "object",

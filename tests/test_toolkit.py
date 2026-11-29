@@ -215,6 +215,137 @@ class FixtureCampaignTest(unittest.TestCase):
         validate_run.check_declaration(manifest, suite, spec, errors)
         self.assertTrue(any('covers_declared_suite should be False' in e for e in errors), errors)
 
+    def _record_with_cells(self, fail, *, marker=True, aa=2, status=1):
+        """Record the fixture `aa` times, with the timing cells in `fail` (repeat numbers) failing.
+
+        A failing cell behaves as `pinned.sh` does (#163): it exits 76 after archiving both streams
+        and naming the archive on a `cell failed:` line (`marker=False` is a protocol script that
+        predates that and leaves the recorder to archive). Returns (exit code or SystemExit, run dir).
+        """
+        original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
+        source_csv = self.root / RUN_A_REL / original['result_files'][0]
+        pin = {'FIXTURE_REV': original['library']['commit'], 'FIXTURE_DIRTY': 'false',
+               'FIXTURE_DIR': str(self.checkout), 'BUILD_FEATURES': '', 'BIN_DIR': str(self.root)}
+        seen = []
+
+        def process(args, **kwargs):
+            if '--csv' in args:
+                csv_path = pathlib.Path(args[args.index('--csv') + 1])
+                seen.append(csv_path.name)
+                repeat = int(csv_path.name[3])
+                if repeat in fail:
+                    stderr = 'guard: idle\nchild stderr: out of memory\n'
+                    if marker:
+                        archive = csv_path.parent / (csv_path.name + '.failed.AbC123')
+                        archive.mkdir()
+                        (archive / 'command.stdout').write_text('child stdout\n')
+                        (archive / 'command.stderr').write_text('child stderr: out of memory\n')
+                        kind = 'signal' if status > 128 else 'exit'
+                        stderr += f'pinned.sh: cell failed: status={status} kind={kind} archive={archive}\n'
+                    csv_path.write_text('partial,row\n')
+                    return subprocess.CompletedProcess(args, 76 if marker else status, stdout='child stdout\n',
+                                                       stderr=stderr)
+                shutil.copyfile(source_csv, csv_path)
+            elif 'campaign_toolkit.report_run' in args:
+                (pathlib.Path(args[args.index('--run-dir') + 1]) / 'report.md').write_text('probe\n')
+            return subprocess.CompletedProcess(args, 0, stdout='all comparisons within tolerance', stderr='')
+
+        with contextlib.ExitStack() as stack:
+            for p in self._record_patches(original, pin):
+                stack.enter_context(p)
+            stack.enter_context(mock.patch.object(record_run.subprocess, 'run', side_effect=process))
+            stack.enter_context(mock.patch.object(descriptor, 'run_module',
+                                                  return_value=subprocess.CompletedProcess([], 0, '', '')))
+            try:
+                code = record_run.main(['fixture-cpu', 'fixture-kernels', '--threads', '1', '--label', 'fail',
+                                        '--aa', str(aa), '--allow-local-commits'], root=self.root)
+            except SystemExit as exit_:
+                code = exit_
+        runs = sorted((self.root / RUN_A_REL).parent.glob('*-fail'))
+        return code, (runs[-1] if runs else None), seen
+
+    def test_a_failed_cell_is_recorded_and_the_run_continues(self):
+        code, run, seen = self._record_with_cells({0})
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, ['run0-small-1t.csv', 'run1-small-1t.csv'], 'the next cell still ran')
+        manifest = campaign.load(run / 'run.yaml')
+        self.assertEqual(manifest['result_files'], ['run1-small-1t.csv'])
+        (cell,) = manifest['failed_cells']
+        self.assertEqual((cell['cell'], cell['repeat'], cell['threads'], cell['status'], cell['kind']),
+                         ('run0-small-1t', 0, 1, 1, 'exit'))
+        archive = run / cell['archive']
+        self.assertIn('child stdout', (archive / 'command.stdout').read_text())
+        self.assertIn('out of memory', (archive / 'command.stderr').read_text())
+        self.assertFalse((run / 'run0-small-1t.csv').exists(), 'a failed cell leaves no result file')
+        self.assertEqual(len(list(run.glob('*.failed*'))), 1, 'one archive per failure, no hidden retry')
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        self.assertEqual(report_run.main(['--run-dir', str(run)], root=self.root), 0)
+        report = (run / 'report.md').read_text()
+        self.assertIn('FAILED cells', report)
+        self.assertIn('run0-small-1t', report)
+        self.assertIn('not `n/a`', report)
+        self.assertIn('Incomplete: process set(s) 0', report)
+        suite = campaign.load(self.root / SUITE_REL)
+        self.assertNotEqual(campaign.coverage_of(suite, manifest), 'full', 'a failed cell is never full coverage')
+
+    def test_a_recorder_archives_the_streams_itself_for_an_older_protocol_script(self):
+        code, run, seen = self._record_with_cells({1}, marker=False)
+        self.assertEqual(code, 0)
+        manifest = campaign.load(run / 'run.yaml')
+        (cell,) = manifest['failed_cells']
+        archive = run / cell['archive']
+        self.assertIn('child stdout', (archive / 'command.stdout').read_text())
+        self.assertIn('out of memory', (archive / 'command.stderr').read_text())
+        self.assertEqual(cell['status'], 1)
+
+    def test_a_signal_death_is_told_apart_from_an_exit_status(self):
+        code, run, seen = self._record_with_cells({0}, status=137)
+        (cell,) = campaign.load(run / 'run.yaml')['failed_cells']
+        self.assertEqual((cell['kind'], cell['status'], cell['signal'], cell['signal_name']), ('signal', 137, 9, 'SIGKILL'))
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        report_run.main(['--run-dir', str(run)], root=self.root)
+        self.assertIn('killed by signal 9 (SIGKILL), status 137', (run / 'report.md').read_text())
+        self.assertIn('OOM killer', (run / 'report.md').read_text())
+
+    def test_a_negative_returncode_from_python_is_a_signal_too(self):
+        # an exec'd command (the unpinned path) killed by SIGKILL reaches subprocess.run as -9
+        code, run, seen = self._record_with_cells({0}, marker=False, status=-9)
+        self.assertEqual(code, 0)
+        (cell,) = campaign.load(run / 'run.yaml')['failed_cells']
+        self.assertEqual((cell['status'], cell['kind'], cell['signal']), (137, 'signal', 9))
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+
+    def test_a_failed_cell_archive_has_to_be_inside_the_run_directory(self):
+        code, run, seen = self._record_with_cells({0})
+        manifest = campaign.load(run / 'run.yaml')
+        for archive in ('/etc', '../elsewhere', 'missing.failed'):
+            broken = copy.deepcopy(manifest)
+            broken['failed_cells'][0]['archive'] = archive
+            (run / 'run.yaml').write_text(yaml.safe_dump(broken))
+            self.assertTrue(any('archive' in e for e in validate_run.validate(str(run / 'run.yaml'))), archive)
+        broken = copy.deepcopy(manifest)
+        broken['failed_cells'].append(dict(broken['failed_cells'][0]))
+        (run / 'run.yaml').write_text(yaml.safe_dump(broken))
+        self.assertTrue(any('twice' in e for e in validate_run.validate(str(run / 'run.yaml'))))
+
+    def test_trend_keeps_the_complete_groups_of_a_run_that_lost_a_cell(self):
+        # review of #96: with aa == 1 a lost cell must not delete the points of groups that lost nothing
+        from campaign_toolkit import trend
+        run = self.root / RUN_A_REL
+        manifest = campaign.load(run / 'run.yaml')
+        self.assertGreater(len(trend.points_from_run(run)), 0)
+        manifest['failed_cells'] = [{'cell': 'run0-other-1t', 'regime': 'other', 'threads': 1, 'repeat': 0,
+                                     'status': 1, 'kind': 'exit', 'archive': 'run0-other-1t.failed'}]
+        (run / 'run.yaml').write_text(yaml.safe_dump(manifest))
+        self.assertGreater(len(trend.points_from_run(run)), 0)
+
+    def test_every_cell_failing_stops_the_run(self):
+        code, run, seen = self._record_with_cells({0, 1})
+        self.assertIsInstance(code, SystemExit)
+        self.assertRegex(str(code), r'all 2 timing cell\(s\) failed')
+        self.assertEqual(seen, ['run0-small-1t.csv', 'run1-small-1t.csv'])
+        self.assertTrue(run is None or not (run / 'run.yaml').exists(), 'nothing is recorded')
+
     def _record_patches(self, original, pin, build=None):
         return (mock.patch.object(record_run, 'build', build or mock.Mock(return_value=pin)),
                 mock.patch.object(record_run, 'boost_state', return_value={}),
