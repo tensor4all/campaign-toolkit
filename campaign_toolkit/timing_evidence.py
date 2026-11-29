@@ -183,5 +183,12 @@ def validate(manifest, run_dir):
         wanted_order = engines[rotation:] + engines[:rotation]
         if any(order != wanted_order for order in order_by_case.values()):
             raise ValueError(f'{name}: engine order does not match recorded rotation')
-    if seen_groups != set(itertools.product(range(repeats), groups)):
+    # A failed cell (#163) is a recorded hole: its process set has no file, and it has to be the
+    # manifest that says so. A cell cannot be both measured and failed, and a failure the declared
+    # grid does not contain is not evidence of anything.
+    failed = {(int(c['repeat']), (str(c['regime']), str(c['threads'])))
+              for c in manifest.get('failed_cells') or []}
+    if failed & seen_groups or not failed <= set(itertools.product(range(repeats), groups)):
+        raise ValueError('failed_cells names a process set that was measured or is not in the declared grid')
+    if seen_groups | failed != set(itertools.product(range(repeats), groups)):
         raise ValueError('missing complete-set process repeat')

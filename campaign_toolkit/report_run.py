@@ -340,6 +340,30 @@ def harness_env_line(manifest):
         f"`{name}={value}`" if value is not None else f"`{name}` unset" for name, value in env.items())]
 
 
+def failed_cells_lines(manifest):
+    """The page's record of cells that were measured and broke (#163), or nothing.
+
+    Not the same as `-` (a row with no measurement) or `skipped` (the harness said not applicable):
+    these cells ran, and their command failed, so the numbers around them are the survivors of a
+    run that lost a piece.
+    """
+    failed = manifest.get("failed_cells") or []
+    if not failed:
+        return []
+    out = ["## FAILED cells - measured and broke, not `n/a`", "",
+           f"**{len(failed)} timing cell(s) of this run failed.** Each has no numbers on this page; "
+           "a table that lacks a cell for these process sets lacks it because the measurement broke, "
+           "not because it was not applicable. This page is not full coverage.", "",
+           "| cell | regime | threads | process set | how it ended | archive |", "|---|---|---|---|---|---|"]
+    for c in failed:
+        ended = (f"killed by signal {c['signal']} ({c.get('signal_name', '?')}), status {c['status']}"
+                 + ("; the kernel's OOM killer sends SIGKILL, so check memory first" if c["status"] == 137 else "")
+                 if c["kind"] == "signal" else f"exit status {c['status']}")
+        out.append(f"| `{c['cell']}` | {c['regime']} | {c['threads']}T | {c['repeat']} | {ended} | `{c['archive']}` |")
+    out.append("")
+    return out
+
+
 def render(manifest, suite, rows, run_dir):
     d = descriptor.current()
     baseline = d.timing_baseline
@@ -409,6 +433,8 @@ def render(manifest, suite, rows, run_dir):
     out = [
         f"# `{manifest['suite_id']}` on `{manifest['target_profile']}`",
         "",
+        *([f"> **{len(manifest['failed_cells'])} cell(s) FAILED in this run** - see the table of failed "
+           f"cells below; they are not `n/a`.", ""] if manifest.get("failed_cells") else []),
         f"- {report['library_label']}: `{library['commit']}`"
         + (" **(dirty)**" if library["dirty"] else ""),
         # A campaign that records a baseline says so above its tables: a page naming one
@@ -551,6 +577,7 @@ def render(manifest, suite, rows, run_dir):
         ]),
         "",
     ]
+    out += failed_cells_lines(manifest)
     for population in manifest["run_spec"]["populations"]:
         regime = population["regime"]
         # A regime can carry more than one population (two shape grids cannot share one), and
@@ -573,11 +600,24 @@ def render(manifest, suite, rows, run_dir):
                                     if k[0] == regime and k[2] == dtype
                                     and k[3:head] == axis_values and k[head] == threads
                                     and k[1].split("/")[0] in families})
+                    broke = [c for c in manifest.get("failed_cells") or []
+                             if c["regime"] == regime and c["threads"] == threads]
+                    if not cases and broke and dtype == manifest["run_spec"]["dtypes"][0] and not axis_values:
+                        # Every process set of this group failed: no table would be drawn, and an
+                        # absent section reads as "not measured".
+                        out += [f"## {regime}, {threads}T - FAILED", "",
+                                f"Every process set of this group failed ({len(broke)}): no result "
+                                f"exists. See the failed-cells table.", ""]
                     if not cases:
                         continue
                     out.append(f"## {section} "
                                f"(CPU {manifest['threads']['cpu_sets'].get(str(threads), '?')})")
                     out.append("")
+                    if broke:
+                        out += [f"**Incomplete: process set(s) "
+                                f"{', '.join(str(c['repeat']) for c in broke)} of this group FAILED "
+                                f"(see the failed-cells table); these numbers come from the surviving "
+                                f"process sets only.**", ""]
                     # v2 drops the raw ratio column - the per-start ratios and every chronological
                     # sample are in the run's own CSVs - and keeps one verdict column per other row
                     # plus a separate notes column for the cell's warnings.

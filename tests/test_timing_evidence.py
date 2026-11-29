@@ -156,6 +156,30 @@ class TimingEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing, unexpected'):
             self.validate()
 
+    def test_a_recorded_failed_cell_replaces_its_missing_process_set_and_nothing_else(self):
+        # #163: a process set with no file is accepted only when the manifest names it as failed.
+        failed = {'cell': 'run2-small-1t', 'regime': 'small', 'threads': 1, 'repeat': 2,
+                  'status': 137, 'kind': 'signal', 'archive': 'run2-small-1t.csv.failed.x'}
+        manifest = copy.deepcopy(self.manifest)
+        manifest['result_files'].pop()
+        manifest['failed_cells'] = [failed]
+        self.validate(manifest)
+        # a hole the manifest does not name is still a hole
+        manifest['failed_cells'] = []
+        with self.assertRaisesRegex(ValueError, 'missing complete-set'):
+            self.validate(manifest)
+        # a cell cannot be both measured and failed
+        manifest = copy.deepcopy(self.manifest)
+        manifest['failed_cells'] = [failed]
+        with self.assertRaisesRegex(ValueError, 'failed_cells names a process set'):
+            self.validate(manifest)
+        # nor can a failure outside the declared grid stand in for a missing set
+        manifest = copy.deepcopy(self.manifest)
+        manifest['result_files'].pop()
+        manifest['failed_cells'] = [{**failed, 'threads': 4}]
+        with self.assertRaisesRegex(ValueError, 'failed_cells names a process set'):
+            self.validate(manifest)
+
     def test_failed_check_and_duplicate_cell_are_rejected(self):
         name = 'run0-small-1t.csv'
         rows = self.rows(name)
