@@ -3,6 +3,7 @@ import csv
 import json
 import pathlib
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -156,6 +157,28 @@ class TimingEvidenceTest(unittest.TestCase):
         self.assertIn('2 of 3 process runs are recorded', text)
         self.assertNotIn('3 complete process sets are recorded', text)
         self.assertIn('2.5 ± ', text)
+
+    def test_the_recorders_own_failed_cell_record_validates_against_v2_evidence(self):
+        # the shape record_run writes (not a hand-built one) is what the v2 validator has to accept
+        from campaign_toolkit import record_run
+        run_dir = self.root
+        (run_dir / 'run2-small-1t.csv.failed.Ab').mkdir()
+        record = record_run.failed_cell(
+            'run2-small-1t', 'small', 1, 2,
+            subprocess.CompletedProcess([], 76, '', 'pinned.sh: cell failed: status=137 kind=signal '
+                                        f'signal=KILL archive={run_dir}/run2-small-1t.csv.failed.Ab\n'), run_dir)
+        self.assertEqual((record['status'], record['kind'], record['signal_name'], record['archive']),
+                         (137, 'signal', 'SIGKILL', 'run2-small-1t.csv.failed.Ab'))
+        manifest = copy.deepcopy(self.manifest)
+        manifest['result_files'].pop()
+        manifest['failed_cells'] = [record]
+        self.validate(manifest)
+        # a marker that names nothing on disk is not an archive: the recorder archives itself
+        gone = record_run.failed_cell('run2-small-1t', 'small', 1, 2,
+                                      subprocess.CompletedProcess([], 76, 'o', 'pinned.sh: cell failed: '
+                                                                  'status=1 kind=exit archive=/nowhere/x\n'), run_dir)
+        self.assertEqual((gone['status'], gone['archive']), (1, 'run2-small-1t.failed'))
+        self.assertEqual((run_dir / 'run2-small-1t.failed/command.stdout').read_text(), 'o')
 
     def test_a_group_left_with_one_process_set_publishes_no_numbers_and_does_not_crash(self):
         # one survivor has no between-process spread; statistics.stdev would raise after the hours

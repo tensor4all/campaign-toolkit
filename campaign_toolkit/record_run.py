@@ -768,11 +768,14 @@ def failed_cell(stem, regime, threads, repeat, result, run_dir):
         # the record uses the shell's 128+N so that every cell is told apart the same way.
         status = 128 - status
     marker = re.findall(r"pinned\.sh: cell failed: status=(\d+) .*?archive=(.+)$", result.stderr or "", re.M)
+    archive = None
     if marker:
         # 76 is the protocol script's own "a cell failed"; the child's status is on the marker line.
         status = int(marker[-1][0])
-        archive = pathlib.Path(marker[-1][1].strip())
-    else:
+        named = pathlib.Path(marker[-1][1].strip())
+        named = named if named.is_absolute() else run_dir / named
+        archive = named if named.is_dir() else None   # a marker naming nothing on disk is no archive
+    if archive is None:
         archive = run_dir / f"{stem}.failed"
         archive.mkdir(exist_ok=True)
         (archive / "command.stdout").write_text(result.stdout or "")

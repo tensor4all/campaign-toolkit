@@ -102,9 +102,10 @@ def check_failed_cells(path, manifest, errors):
     seen = set()
     for c in manifest.get("failed_cells") or []:
         name, archive = c.get("cell"), pathlib.PurePosixPath(c.get("archive", ""))
-        if name in seen:
+        identity = (c.get("repeat"), c.get("regime"), c.get("threads"))
+        if name in seen or identity in seen:
             errors.append(f"failed_cells names cell {name} twice: one archive, one entry")
-        seen.add(name)
+        seen.update((name, identity))
         if archive.is_absolute() or ".." in archive.parts or not archive.parts:
             errors.append(f"failed cell {name}: archive {str(archive)!r} must be a path inside the run directory")
         elif not (run_dir / archive).is_dir():

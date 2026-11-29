@@ -638,7 +638,8 @@ def render(manifest, suite, rows, run_dir):
                         out += [f"**Incomplete: process set(s) "
                                 f"{', '.join(str(c['repeat']) for c in broke)} of this group FAILED "
                                 f"(see the failed-cells table); these numbers come from the surviving "
-                                f"process sets only.**", ""]
+                                f"process sets only" + ("; its row rotation is incomplete, so the `vs` "
+                                "ratios no longer remove a row-position effect" if v2 else "") + ".**", ""]
                     # v2 drops the raw ratio column - the per-start ratios and every chronological
                     # sample are in the run's own CSVs - and keeps one verdict column per other row
                     # plus a separate notes column for the cell's warnings.
