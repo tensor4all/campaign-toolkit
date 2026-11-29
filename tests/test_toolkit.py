@@ -7,6 +7,7 @@ the measured checkout so the recorded commit resolves the way it does in a real
 campaign.
 """
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -184,6 +185,35 @@ class FixtureCampaignTest(unittest.TestCase):
         declared['profiles'][0].pop('pinned')
         profiles.write_text(yaml.safe_dump(declared))
         self.assertTrue(any('threads.pinned' in e for e in validate_run.validate(str(run / 'run.yaml'))))
+
+    def test_coverage_is_judged_against_the_profiles_own_thread_rows(self):
+        # `profile_threads` gives one profile its own budgets. The recorder writes
+        # `covers_declared_suite` against those (threads_for), so the validator has to read the same
+        # set: against the suite's common `threads` a complete run on that profile was told its
+        # `covers_declared_suite` should be False, and failed validation after the measurement.
+        run = self.root / RUN_A_REL
+        manifest = campaign.load(run / 'run.yaml')
+        suite = campaign.load(self.root / SUITE_REL)
+        spec = suite['runs'][0]
+        spec['threads'] = [1, 2, 4]
+        spec['profile_threads'] = {manifest['target_profile']: list(manifest['threads']['counts'])}
+        manifest['run_spec']['covers_declared_suite'] = True
+
+        errors = []
+        validate_run.check_declaration(manifest, suite, spec, errors)
+        self.assertFalse([e for e in errors if 'covers_declared_suite' in e or 'threads.counts' in e], errors)
+
+        # still a check, not a rubber stamp: a row the profile does not declare is refused, and a run
+        # that omits one of the profile's rows no longer claims to cover the suite.
+        wrong = copy.deepcopy(manifest)
+        wrong['threads']['counts'] = [2]
+        errors = []
+        validate_run.check_declaration(wrong, suite, spec, errors)
+        self.assertTrue(any('threads.counts contains 2' in e for e in errors), errors)
+        spec['profile_threads'][manifest['target_profile']] = list(manifest['threads']['counts']) + [8]
+        errors = []
+        validate_run.check_declaration(manifest, suite, spec, errors)
+        self.assertTrue(any('covers_declared_suite should be False' in e for e in errors), errors)
 
     def _record_patches(self, original, pin, build=None):
         return (mock.patch.object(record_run, 'build', build or mock.Mock(return_value=pin)),

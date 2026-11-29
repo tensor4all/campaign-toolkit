@@ -156,7 +156,7 @@ def check_declaration(manifest, suite, spec, errors):
                 errors.append(f"run_spec.{key} contains {v!r}, which the suite does not declare "
                               f"for a run of this vendor arm")
     covers = (same_populations(covered, populations(suite, arm))
-              and manifest["threads"]["counts"] == spec["threads"]
+              and manifest["threads"]["counts"] == threads_for(suite, manifest["target_profile"])
               and rs.get("dtypes") == spec["dtypes"]
               and rs.get("order", []) == spec.get("order", [])
               and recorded_engines == declared_engines)
