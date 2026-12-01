@@ -30,6 +30,13 @@
       "type": "boolean",
       "description": "False for a host that cannot pin a measured process to CPUs (no affinity interface, e.g. macOS). Such a profile declares no `thread_rows`; its runs record `threads.pinned: false` and `unpinned` CPU sets, and are never compared with a pinned profile's. Absent means pinned."
     },
+    "placement": {
+      "enum": [
+        "allocated",
+        "declared"
+      ],
+      "description": "Who may name the CPUs of this profile's measured processes when the campaign sets `measured.require_allocation` (colmat-benchmark#176). `allocated`: the site places them (`srun -c <threads>`) and every cell's sidecar must say `placement: allocated`. `declared`: the wrapper pins them to the row's list, the page says \"declared set\", and every cell's sidecar must say `placement: declared`. Absent means `allocated`: withdrawing the guarantee is a statement a profile makes, not a default. The recorder exports it as PINNED_PLACEMENT."
+    },
     "smt": {
       "type": "object",
       "required": [

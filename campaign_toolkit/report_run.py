@@ -372,6 +372,14 @@ def allocation_lines(manifest):
                    + f", {row['cells']} cell(s) reported)"
                    + ("; matches the declaration" if row["matches_declaration"] and not row["problems"] else "")
                    + flag)
+    required = allocation.get("required_placement")
+    if required == "allocated":
+        out.append("- CPU placement of this dataset: **(a) allocated** - every row was launched through the "
+                   "site's placement (`srun -c <threads>`); the CPU set printed is the scheduler's answer.")
+    elif required == "declared":
+        out.append("- CPU placement of this dataset: **(b) declared set** - the wrapper pinned each row to "
+                   "the profile's list; the site did not allocate it, and the set is a claim this harness "
+                   "enforced and read back.")
     if not allocation["ok"]:
         out.append("  - **This run measured something other than its labels; it is not published.**")
     return out
