@@ -175,6 +175,9 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "require_allocation": {
+          "type": "boolean"
         }
       }
     },
@@ -273,17 +276,26 @@
         "suites": {
           "description": "Historical suite id -> current suite id (a file under suites_dir).",
           "type": "object",
-          "additionalProperties": {"type": "string", "minLength": 1}
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "engines": {
           "description": "Historical engine (and provider) name -> current engine name (a key of engines).",
           "type": "object",
-          "additionalProperties": {"type": "string", "minLength": 1}
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
         },
         "suite_sha256": {
           "description": "Recorded suite_sha256 -> sha256 of the file a names-only rename produced. Holds only while that file is unchanged.",
           "type": "object",
-          "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
         },
         "report": {
           "description": "`report` fields as they were before the rename (any `report` field: labels, verify_note, subject, row_labels, verdicts); a run recorded under a historical suite or engine name prints these, so its report regenerates as written.",
