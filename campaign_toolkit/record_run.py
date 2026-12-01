@@ -41,7 +41,7 @@ import time
 
 import yaml
 
-from . import descriptor, hostinfo, observer_audit
+from . import allocation, descriptor, hostinfo, observer_audit
 from . import link_preflight
 from .campaign import (canonical_engines, check_cpu_sets, cpu_sets_for, engines_for_vendor, populations,
                        provider_of, same_populations, threads_for, vendor_engines)
@@ -1161,6 +1161,9 @@ def main(argv=None, root=None):
     guards = []
     csvs = []
     verification_files = []
+    # The CSV of every measured cell by thread count; the harness's `<csv>.affinity` beside each is the
+    # CPU set the measured process reported about itself (#172).
+    cell_csvs = {}
 
     # 1. correctness first. A suite may declare the grid its verify runs on (`verify:` with `n`
     # and/or `threads`), because a verify recomputes every case and one expensive shape must not
@@ -1210,6 +1213,7 @@ def main(argv=None, root=None):
                 sys.exit(f"ERROR: verify did not report a clean grid for {population['regime']} {t}T")
             if v2:
                 verification_files.append(f'{stem}.csv')
+                cell_csvs.setdefault(t, []).append(run_dir / f'{stem}.csv')
 
     def sources_moved():
         """(source, why) for a measured source that changed since the recording started.
@@ -1269,6 +1273,7 @@ def main(argv=None, root=None):
                 if not (run_dir / f"{stem}.csv").exists():
                     sys.exit(f"ERROR: no CSV produced for {population['regime']} {t}T")
                 csvs.append(str(run_dir / f"{stem}.csv"))
+                cell_csvs.setdefault(t, []).append(run_dir / f"{stem}.csv")
         moved = sources_moved()
         if moved:
             for source, why in moved:
@@ -1284,6 +1289,19 @@ def main(argv=None, root=None):
         sys.exit(f"ERROR: all {cells_total} timing cell(s) failed; that is a build or environment "
                  f"problem, not one bad cell, so nothing is recorded. Archives: "
                  + ", ".join(c["archive"] for c in failed_cells))
+    # The CPU set each row was actually given, read back from the measured processes and judged
+    # against the declaration (#172). Only a campaign that asks for it (`measured.require_allocation`)
+    # and only a pinned profile: an unpinned one declares no set to compare with.
+    allocation_record = None
+    if is_pinned and d.measured.get("require_allocation"):
+        numa = hostinfo.numa_layout()
+        allocation_record = allocation.judge(
+            cpu_sets, {t: [allocation.read_sidecar(c) for c in paths] for t, paths in cell_csvs.items()},
+            (numa or {}).get("cpulists"))
+        if not allocation_record["ok"]:
+            print("ERROR: the CPU set the measured processes were given is not the one the rows "
+                  "declare; the run is recorded with the finding and will not be published:\n  "
+                  + "\n  ".join(allocation.problems_of(allocation_record)), file=sys.stderr)
     skipped = skipped_of(csvs)
     recorded = []
     for population in covered:
@@ -1330,6 +1348,7 @@ def main(argv=None, root=None):
             "counts": threads,
             "cpu_sets": cpu_sets,
             "pinned": is_pinned,
+            **({"allocation": allocation_record} if allocation_record else {}),
             **({"observer": observer_record} if observer_record else {}),
             "env": {k: os.environ.get(k) for k in d.vendor_env},
             "note": "the vendor's budget is set by the harness from the row's thread count and "
@@ -1390,6 +1409,11 @@ def main(argv=None, root=None):
                    env=dict(os.environ, CAMPAIGN_ROOT=str(d.root)),
                    cwd=str(pathlib.Path(__file__).resolve().parent.parent), check=True)
     code = 0
+    if allocation_record and not allocation_record["ok"]:
+        # The page above carries the warning; a run that measured something other than its label is
+        # not published and does not exit 0 (#172).
+        lock.close()
+        return 1
     if not (args.no_publish or args.allow_local_commits):
         code = descriptor.run_module("publish_report", [str(run_dir)], root=d.root).returncode
     lock.close()

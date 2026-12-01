@@ -26,6 +26,7 @@ TOOLKIT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOLKIT))
 
 from campaign_toolkit import (  # noqa: E402
+    allocation,
     campaign, compare_runs, declarations, descriptor, gen_index, jsonschema_lite, pin_recorded,
     publish_report, record_run, report_run, union_index, validate_run,
 )
@@ -345,6 +346,100 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertRegex(str(code), r'all 2 timing cell\(s\) failed')
         self.assertEqual(seen, ['run0-small-1t.csv', 'run1-small-1t.csv'])
         self.assertTrue(run is None or not (run / 'run.yaml').exists(), 'nothing is recorded')
+
+    def _record_with_allocation(self, sidecar, label, numa=None):
+        """Record the fixture's 1T row with `measured.require_allocation` on, the harness writing
+        `sidecar` (a dict, or None for none at all) beside every CSV. Returns (exit code, run dir)."""
+        campaign_yaml = self.root / 'benchmarks/campaign.yaml'
+        declared = yaml.safe_load(campaign_yaml.read_text())
+        declared['measured']['require_allocation'] = True
+        campaign_yaml.write_text(yaml.safe_dump(declared))
+        descriptor.set_root(self.root)
+        original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
+        source_csv = self.root / RUN_A_REL / original['result_files'][0]
+        pin = {'FIXTURE_REV': original['library']['commit'], 'FIXTURE_DIRTY': 'false',
+               'FIXTURE_DIR': str(self.checkout), 'BUILD_FEATURES': '', 'BIN_DIR': str(self.root)}
+        published = []
+
+        def process(args, **kwargs):
+            if '--csv' in args:
+                csv_path = args[args.index('--csv') + 1]
+                shutil.copyfile(source_csv, csv_path)
+                if sidecar is not None:
+                    pathlib.Path(csv_path + '.affinity').write_text(
+                        ''.join(f'{k}: {v}\n' for k, v in sidecar.items()))
+            elif 'campaign_toolkit.report_run' in args:
+                directory = pathlib.Path(args[args.index('--run-dir') + 1])
+                report_run.main(['--run-dir', str(directory)], root=self.root)
+            return subprocess.CompletedProcess(args, 0, stdout='all comparisons within tolerance', stderr='')
+
+        def module(name, args, **kwargs):
+            if name == 'publish_report':
+                published.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
+
+        with contextlib.ExitStack() as stack, contextlib.redirect_stderr(io.StringIO()) as err:
+            for patch in self._record_patches(original, pin):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(record_run.hostinfo, 'numa_layout', return_value=numa))
+            stack.enter_context(mock.patch.object(record_run.subprocess, 'run', side_effect=process))
+            stack.enter_context(mock.patch.object(descriptor, 'run_module', side_effect=module))
+            # The repository's own publication path is the recorder's last step; calling it
+            # without --no-publish shows whether the recorder reached it.
+            code = record_run.main(['fixture-cpu', 'fixture-kernels', '--threads', '1', '--label', label],
+                                   root=self.root)
+        self.published = published
+        self.stderr = err.getvalue()
+        return code, sorted((self.root / RUN_A_REL).parent.glob(f'*-{label}'))[-1]
+
+    def test_the_cpu_set_the_process_reported_is_recorded_and_printed_next_to_the_thread_count(self):
+        code, run = self._record_with_allocation(
+            {'observed_cpus': '0', 'cpu_count': 1, 'threads': 1, 'placement': 'declared'}, 'alloc-ok')
+        self.assertEqual(code, 0, self.stderr)
+        manifest = campaign.load(run / 'run.yaml')
+        row = manifest['threads']['allocation']['rows']['1']
+        self.assertEqual((row['placement'], row['declared'], row['recorded'], row['matches_declaration'],
+                          row['problems']), ('declared', '0', '0', True, []))
+        self.assertIs(manifest['threads']['allocation']['ok'], True)
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        report = (run / 'report.md').read_text()
+        self.assertIn('- CPU allocation: read from Cpus_allowed_list of /proc/self/status', report)
+        self.assertIn('1T: **declared**, process allowed `0` (1 CPUs', report)
+        self.assertIn('(CPU 0, declared, verified in the measured process)', report)
+        self.assertNotIn('WARNING', report)
+        self.assertEqual(len(self.published), 1, 'a run that measured what it said is published')
+
+    def test_a_row_whose_allocation_differs_from_its_declaration_warns_fails_and_is_not_published(self):
+        code, run = self._record_with_allocation(
+            {'observed_cpus': '0-3', 'cpu_count': 4, 'threads': 1, 'placement': 'allocated'}, 'alloc-bad')
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.published, [], 'a run measuring something other than its label is not published')
+        self.assertIn('ERROR: the CPU set the measured processes were given is not the one the rows declare',
+                      self.stderr)
+        manifest = campaign.load(run / 'run.yaml')
+        row = manifest['threads']['allocation']['rows']['1']
+        self.assertEqual((row['placement'], row['recorded'], row['matches_declaration']),
+                         ('allocated', '0-3', False))
+        self.assertIs(manifest['threads']['allocation']['ok'], False)
+        report = (run / 'report.md').read_text()
+        self.assertIn('**WARNING: declared `0` but the measured process was allowed `0-3`', report)
+        self.assertIn('(CPU 0, allocated - NOT AS DECLARED)', report)
+        self.assertIn('This run measured something other than its labels; it is not published.', report)
+        # A hand-run publication of that directory is refused too.
+        with self.assertRaisesRegex(SystemExit, 'threads.allocation.ok is false'):
+            publish_report.publish(run)
+
+    def test_a_row_nobody_read_back_is_unverified_and_fails_the_run(self):
+        code, run = self._record_with_allocation(None, 'alloc-none')
+        self.assertNotEqual(code, 0)
+        row = campaign.load(run / 'run.yaml')['threads']['allocation']['rows']['1']
+        self.assertEqual((row['cells'], row['recorded'], row['placement']), (0, None, None))
+        self.assertIn('unverified', (run / 'report.md').read_text())
+
+    def test_a_campaign_that_does_not_ask_keeps_cpu_sets_as_claims_and_says_so(self):
+        original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
+        self.assertNotIn('allocation', original['threads'])
+        self.assertTrue(any('not recorded' in line for line in report_run.allocation_lines(original)))
 
     def _record_patches(self, original, pin, build=None):
         return (mock.patch.object(record_run, 'build', build or mock.Mock(return_value=pin)),
@@ -1525,6 +1620,79 @@ class FixtureCampaignTest(unittest.TestCase):
         text = single.read_text()
         self.assertIn("| `fixture-campaign` |", text)
         self.assertNotIn("second-campaign", text)
+
+
+class AllocationJudgeTest(unittest.TestCase):
+    """allocation.judge: the declared-versus-recorded comparison and the #171 symmetry rule."""
+
+    def cells(self, cpus, n=3, placement='declared'):
+        return [{'observed_cpus': cpus, 'placement': placement} for _ in range(n)]
+
+    def numa(self):
+        """ohtaka-fat: four nodes of 28 CPUs, CPU k on node k mod 4."""
+        return {str(k): ','.join(str(c) for c in range(k, 112, 4)) for k in range(4)}
+
+    def test_a_symmetric_recorded_set_equal_to_its_declaration_passes(self):
+        declared = ','.join(str(c) for c in sorted(
+            [k + 4 * i for k, n in zip((0, 1, 2), (6, 5, 5)) for i in range(n)]))
+        record = allocation.judge({'16': declared}, {16: self.cells(declared)}, self.numa())
+        row = record['rows']['16']
+        self.assertTrue(record['ok'], row['problems'])
+        self.assertEqual((row['nodes'], row['cells'], row['placement'], row['symmetric']),
+                         ('6/5/5/0', 3, 'declared', True))
+
+    def test_the_old_32T_row_28_on_one_node_and_4_on_another_fails_the_symmetry_rule(self):
+        cpus = [4 * i for i in range(28)] + [1, 5, 9, 13]
+        declared = ','.join(map(str, cpus))
+        record = allocation.judge({'32': declared}, {32: self.cells(declared)}, self.numa())
+        self.assertFalse(record['ok'])
+        self.assertEqual(record['rows']['32']['nodes'], '28/4/0/0')
+        self.assertTrue(any('differ by more than one' in p for p in record['rows']['32']['problems']))
+        self.assertTrue(record['rows']['32']['matches_declaration'], 'it matched; it was the declaration that was wrong')
+
+    def test_an_empty_node_inside_the_span_of_a_row_fails(self):
+        cpus = [0, 4, 8, 3, 7, 11]                      # nodes 0 and 3, nodes 1 and 2 empty
+        declared = ','.join(map(str, sorted(cpus)))
+        record = allocation.judge({'6': declared}, {6: self.cells(declared)}, self.numa())
+        self.assertTrue(any('empty' in p for p in record['rows']['6']['problems']))
+
+    def test_slurm_giving_fewer_cpus_than_the_label_fails_the_row(self):
+        declared = '0,4,8,12'
+        record = allocation.judge({'4': declared}, {4: self.cells('0,4')}, self.numa())
+        self.assertFalse(record['ok'])
+        self.assertIn('declared `0,4,8,12` but the measured process was allowed `0,4` (2 CPUs, not 4)',
+                      record['rows']['4']['problems'][0])
+        self.assertFalse(record['rows']['4']['matches_declaration'])
+
+    def test_cells_that_disagree_or_do_not_say_who_placed_them_fail(self):
+        cells = [{'observed_cpus': '0-3', 'placement': 'declared'},
+                 {'observed_cpus': '4-7', 'placement': 'allocated'}, None, {'observed_cpus': '0-3'}]
+        problems = allocation.judge({'4': '0-3'}, {4: cells}, None)['rows']['4']['problems']
+        joined = ' | '.join(problems)
+        for expect in ('1 of 4 cells reported no', 'ran on different CPU sets', 'disagree on who placed',
+                       'did not say who placed it'):
+            self.assertIn(expect, joined)
+
+    def test_a_row_with_no_cell_is_unverified(self):
+        record = allocation.judge({'8': '0-7'}, {}, None)
+        self.assertFalse(record['ok'])
+        self.assertIn('unverified', record['rows']['8']['problems'][0])
+
+    def test_unreadable_and_stray_cpus_are_problems_not_crashes(self):
+        bad = allocation.judge({'2': '0,1'}, {2: [{'observed_cpus': 'x', 'placement': 'declared'}]}, None)
+        self.assertIn("unreadable observed_cpus 'x'", bad['rows']['2']['problems'][0])
+        stray = allocation.judge({'2': '0,500'}, {2: self.cells('0,500')}, {'0': '0-3'})
+        self.assertTrue(any('in no NUMA node' in p for p in stray['rows']['2']['problems']))
+
+    def test_the_sidecar_is_read_beside_its_csv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = pathlib.Path(tmp) / 'run0.csv'
+            self.assertIsNone(allocation.read_sidecar(csv_path))
+            pathlib.Path(str(csv_path) + '.affinity').write_text(
+                'observed_cpus: 0-3,8\ncpu_count: 5\nsource: Cpus_allowed_list of /proc/self/status\n')
+            side = allocation.read_sidecar(csv_path)
+            self.assertEqual((side['observed_cpus'], side['source']),
+                             ('0-3,8', 'Cpus_allowed_list of /proc/self/status'))
 
 
 class CampaignSchemaTest(unittest.TestCase):

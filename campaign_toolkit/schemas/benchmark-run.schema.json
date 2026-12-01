@@ -461,6 +461,98 @@
             "type": "string"
           }
         },
+        "allocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "ok",
+            "rows"
+          ],
+          "description": "The CPU set each row's measured processes reported about themselves (`Cpus_allowed_list` of /proc/self/status), judged against the row's declaration and the NUMA symmetry rule. `ok` is false when any row's recorded set differs from its declaration or is asymmetric; such a run is recorded but not published. Absent from manifests recorded before this field existed, whose CPU sets are claims.",
+          "properties": {
+            "source": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "rows": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "placement",
+                  "declared",
+                  "recorded",
+                  "matches_declaration",
+                  "cells",
+                  "problems"
+                ],
+                "properties": {
+                  "placement": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "declared",
+                      "allocated",
+                      null
+                    ],
+                    "description": "Who named the CPUs the measured process ran on: `declared` (the wrapper pinned it to the profile's list) or `allocated` (the scheduler placed it and `recorded` is its answer). null when no cell said."
+                  },
+                  "declared": {
+                    "type": "string",
+                    "description": "The row's CPU list as the profile or suite declares it (the same string as `threads.cpu_sets`)."
+                  },
+                  "recorded": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The `Cpus_allowed_list` the measured process reported, read inside the process; null when no cell reported one."
+                  },
+                  "recorded_count": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "nodes": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Per-NUMA-node CPU counts of the recorded set, in node order (`6/5/5/0`), from host.numa.cpulists; null when the host recorded no nodes."
+                  },
+                  "cells": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "How many measured cells reported their set."
+                  },
+                  "matches_declaration": {
+                    "type": "boolean"
+                  },
+                  "symmetric": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "Whether the recorded set passes the per-node symmetry rule (used nodes within one CPU of each other, none empty between); null when not judged."
+                  },
+                  "problems": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "pinned": {
           "type": "boolean",
           "description": "Whether the measured process was pinned to `cpu_sets`. False on a profile declaring `pinned: false`: the CPU sets are then `unpinned`, no observer split or idle gate applied, and the run is not comparable with a pinned profile's. Absent from manifests recorded before this field existed, which were all pinned."
