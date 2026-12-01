@@ -474,6 +474,10 @@
             "source": {
               "type": "string"
             },
+            "required_placement": {
+              "enum": ["allocated", "declared"],
+              "description": "The placement the profile required of every cell (colmat-benchmark#176): `allocated` (the site placed the process) or `declared` (the wrapper pinned it). A cell whose sidecar says otherwise is a problem. Absent from manifests recorded before this field existed."
+            },
             "ok": {
               "type": "boolean"
             },

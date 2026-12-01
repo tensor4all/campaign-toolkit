@@ -72,8 +72,13 @@ def symmetry_problems(counts: dict) -> list[str]:
     return problems
 
 
-def judge_row(threads, declared: str, cells: list[dict | None], cpulists: dict | None) -> dict:
-    """One row's record: what its cells reported, who named the CPUs, and what is wrong."""
+def judge_row(threads, declared: str, cells: list[dict | None], cpulists: dict | None,
+              required: str = "allocated") -> dict:
+    """One row's record: what its cells reported, who named the CPUs, and what is wrong.
+
+    `required` is the placement the profile promises (colmat-benchmark#176): a row whose cells say
+    anything else is a problem, so `require_allocation: true` next to `placement: declared` rows cannot
+    publish."""
     problems = []
     reported = [c for c in cells if c is not None]
     if not reported:
@@ -100,6 +105,13 @@ def judge_row(threads, declared: str, cells: list[dict | None], cpulists: dict |
         problems.append(f"unknown placement {placements}; expected one of {list(PLACEMENTS)}")
     if len(placements) > 1:
         problems.append(f"the row's cells disagree on who placed them: {placements}")
+    wrong = [p for p in placements if p in PLACEMENTS and p != required]
+    if wrong:
+        problems.append(f"the profile requires `placement: {required}` but the cells say {wrong}: "
+                        + ("nothing launched the measured process through the site's placement "
+                           "(`srun -c <threads>`), so the set is one this harness declared, not one the "
+                           "site allocated" if required == "allocated" else
+                           "the process was placed by the site, not pinned to the declared set"))
     recorded = None
     for raw, cpus in seen.items():
         shown = hostinfo.format_cpu_list(cpus)
@@ -133,7 +145,8 @@ def judge_row(threads, declared: str, cells: list[dict | None], cpulists: dict |
             "problems": problems}
 
 
-def judge(cpu_sets: dict, cells_by_threads: dict, cpulists: dict | None) -> dict:
+def judge(cpu_sets: dict, cells_by_threads: dict, cpulists: dict | None,
+          required: str = "allocated") -> dict:
     """The manifest's `threads.allocation`: one record per row and an overall verdict.
 
     `cells_by_threads` maps a thread count to the sidecar dict of each of its cells (None for a cell
@@ -141,8 +154,8 @@ def judge(cpu_sets: dict, cells_by_threads: dict, cpulists: dict | None) -> dict
     stated on the page and nobody verified it."""
     rows = {}
     for key, declared in sorted(cpu_sets.items(), key=lambda kv: int(kv[0])):
-        rows[key] = judge_row(int(key), declared, cells_by_threads.get(int(key), []), cpulists)
-    return {"source": SOURCE, "ok": all(not r["problems"] for r in rows.values()), "rows": rows}
+        rows[key] = judge_row(int(key), declared, cells_by_threads.get(int(key), []), cpulists, required)
+    return {"source": SOURCE, "required_placement": required, "ok": all(not r["problems"] for r in rows.values()), "rows": rows}
 
 
 def problems_of(allocation: dict) -> list[str]:

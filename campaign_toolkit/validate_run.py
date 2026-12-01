@@ -234,6 +234,11 @@ def allocation_errors(manifest):
                           f"recorded {row['recorded']!r}, declared {row['declared']!r}")
         if not row["matches_declaration"] and not row["problems"]:
             errors.append(f"threads.allocation.rows[{key}] differs from its declaration and lists no problem")
+    required = record.get("required_placement")
+    for key, row in record["rows"].items():
+        if required and row.get("placement") != required and not row["problems"]:
+            errors.append(f"threads.allocation.rows[{key}] says placement {row.get('placement')!r} against a "
+                          f"required {required!r} and lists no problem (colmat-benchmark#176)")
     if record["ok"] != all(not row["problems"] for row in record["rows"].values()):
         errors.append("threads.allocation.ok disagrees with the problems its rows list")
     return errors

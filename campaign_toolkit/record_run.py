@@ -1132,6 +1132,8 @@ def main(argv=None, root=None):
     # library is set from the row's budget by the harness and read back, so an
     # ambient value must not be inherited as if it were a declaration.
     env = dict(os.environ)
+    if profile.get("placement"):
+        env["PINNED_PLACEMENT"] = profile["placement"]  # the label, the launcher and the check share one source (#176)
     for variable in d.vendor_env:
         env.pop(variable, None)
     env.setdefault("CARGO_BUILD_JOBS", str(max(1, (os.cpu_count() or 4) // 4)))
@@ -1297,7 +1299,7 @@ def main(argv=None, root=None):
         numa = hostinfo.numa_layout()
         allocation_record = allocation.judge(
             cpu_sets, {t: [allocation.read_sidecar(c) for c in paths] for t, paths in cell_csvs.items()},
-            (numa or {}).get("cpulists"))
+            (numa or {}).get("cpulists"), profile.get("placement", "allocated"))
         if not allocation_record["ok"]:
             print("ERROR: the CPU set the measured processes were given is not the one the rows "
                   "declare; the run is recorded with the finding and will not be published:\n  "

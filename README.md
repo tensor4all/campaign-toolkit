@@ -123,6 +123,14 @@ node between the first and last used). The page prints the line next to the CPU 
 bad row. A run with a bad row is recorded, its page is generated, the recorder exits 1 and
 `publish_report` refuses it. Without the flag the CPU sets stay claims and the page says "not recorded".
 
+`require_allocation: true` also requires *who placed the process* (colmat-benchmark#176): a profile's
+`placement` key (`allocated`, the default, or `declared`) is the placement every cell's sidecar must
+report, and a cell that says otherwise is a problem, so a campaign cannot publish `declared` rows under
+a flag that says they should not. `allocated` means the harness launched the measured command through the
+site's placement (`srun -c <threads>`); `declared` is a profile's explicit withdrawal of that guarantee
+(it pins with `taskset`) and its page says "declared set". The recorder exports the profile's value as
+`PINNED_PLACEMENT` for the protocol script and records it as `threads.allocation.required_placement`.
+
 ### Before recording on a new host
 
 Three things the first `zen2-cpu` smoke (tensor4all-meta#76, 3.3) had to learn:

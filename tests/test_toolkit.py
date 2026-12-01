@@ -347,13 +347,20 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertEqual(seen, ['run0-small-1t.csv', 'run1-small-1t.csv'])
         self.assertTrue(run is None or not (run / 'run.yaml').exists(), 'nothing is recorded')
 
-    def _record_with_allocation(self, sidecar, label, numa=None):
+    def _record_with_allocation(self, sidecar, label, numa=None, profile_placement=None):
         """Record the fixture's 1T row with `measured.require_allocation` on, the harness writing
         `sidecar` (a dict, or None for none at all) beside every CSV. Returns (exit code, run dir)."""
         campaign_yaml = self.root / 'benchmarks/campaign.yaml'
         declared = yaml.safe_load(campaign_yaml.read_text())
         declared['measured']['require_allocation'] = True
         campaign_yaml.write_text(yaml.safe_dump(declared))
+        if profile_placement:
+            profiles_yaml = self.root / 'benchmarks/profiles.yaml'
+            profiles = yaml.safe_load(profiles_yaml.read_text())
+            for entry in profiles['profiles']:
+                if isinstance(entry, dict) and entry.get('name') == 'fixture-cpu':
+                    entry['placement'] = profile_placement
+            profiles_yaml.write_text(yaml.safe_dump(profiles))
         descriptor.set_root(self.root)
         original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
         source_csv = self.root / RUN_A_REL / original['result_files'][0]
@@ -392,20 +399,55 @@ class FixtureCampaignTest(unittest.TestCase):
         self.stderr = err.getvalue()
         return code, sorted((self.root / RUN_A_REL).parent.glob(f'*-{label}'))[-1]
 
+    def test_declared_rows_against_require_allocation_are_recorded_and_not_published(self):
+        """colmat-benchmark#176: `require_allocation: true` with a profile that says nothing about placement
+        means `allocated`; a sidecar that says `declared` fails the run and `publish_report` is never reached."""
+        code, run = self._record_with_allocation(
+            {'observed_cpus': '0', 'cpu_count': 1, 'threads': 1, 'placement': 'declared'}, 'alloc-declared')
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.published, [])
+        manifest = campaign.load(run / 'run.yaml')
+        record = manifest['threads']['allocation']
+        self.assertEqual(record['required_placement'], 'allocated')
+        self.assertIs(record['ok'], False)
+        self.assertRegex(record['rows']['1']['problems'][0], r'requires `placement: allocated` but the cells say \[\'declared\'\]')
+        with self.assertRaises(SystemExit) as refused:
+            publish_report.publish(run)
+        self.assertIn('Nothing published', str(refused.exception))
+
+    def test_allocated_rows_against_require_allocation_publish(self):
+        code, run = self._record_with_allocation(
+            {'observed_cpus': '0', 'cpu_count': 1, 'threads': 1, 'placement': 'allocated'}, 'alloc-allocated')
+        self.assertEqual(code, 0, self.stderr)
+        self.assertEqual(len(self.published), 1)
+        self.assertIn('(a) allocated', (run / 'report.md').read_text())
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+
+    def test_a_profile_that_withdraws_the_guarantee_requires_declared_and_the_page_says_so(self):
+        code, run = self._record_with_allocation(
+            {'observed_cpus': '0', 'cpu_count': 1, 'threads': 1, 'placement': 'declared'}, 'alloc-withdrawn',
+            profile_placement='declared')
+        self.assertEqual(code, 0, self.stderr)
+        self.assertIn('(b) declared set', (run / 'report.md').read_text())
+        code, run = self._record_with_allocation(
+            {'observed_cpus': '0', 'cpu_count': 1, 'threads': 1, 'placement': 'allocated'}, 'alloc-withdrawn-bad',
+            profile_placement='declared')
+        self.assertNotEqual(code, 0)
+
     def test_the_cpu_set_the_process_reported_is_recorded_and_printed_next_to_the_thread_count(self):
         code, run = self._record_with_allocation(
-            {'observed_cpus': '0', 'cpu_count': 1, 'threads': 1, 'placement': 'declared'}, 'alloc-ok')
+            {'observed_cpus': '0', 'cpu_count': 1, 'threads': 1, 'placement': 'allocated'}, 'alloc-ok')
         self.assertEqual(code, 0, self.stderr)
         manifest = campaign.load(run / 'run.yaml')
         row = manifest['threads']['allocation']['rows']['1']
         self.assertEqual((row['placement'], row['declared'], row['recorded'], row['matches_declaration'],
-                          row['problems']), ('declared', '0', '0', True, []))
+                          row['problems']), ('allocated', '0', '0', True, []))
         self.assertIs(manifest['threads']['allocation']['ok'], True)
         self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
         report = (run / 'report.md').read_text()
         self.assertIn('- CPU allocation: read from Cpus_allowed_list of /proc/self/status', report)
-        self.assertIn('1T: **declared**, process allowed `0` (1 CPUs', report)
-        self.assertIn('(CPU 0, declared, verified in the measured process)', report)
+        self.assertIn('1T: **allocated**, process allowed `0` (1 CPUs', report)
+        self.assertIn('(CPU 0, allocated, verified in the measured process)', report)
         self.assertNotIn('WARNING', report)
         self.assertEqual(len(self.published), 1, 'a run that measured what it said is published')
 
@@ -1625,7 +1667,7 @@ class FixtureCampaignTest(unittest.TestCase):
 class AllocationJudgeTest(unittest.TestCase):
     """allocation.judge: the declared-versus-recorded comparison and the #171 symmetry rule."""
 
-    def cells(self, cpus, n=3, placement='declared'):
+    def cells(self, cpus, n=3, placement='allocated'):
         return [{'observed_cpus': cpus, 'placement': placement} for _ in range(n)]
 
     def numa(self):
@@ -1639,7 +1681,7 @@ class AllocationJudgeTest(unittest.TestCase):
         row = record['rows']['16']
         self.assertTrue(record['ok'], row['problems'])
         self.assertEqual((row['nodes'], row['cells'], row['placement'], row['symmetric']),
-                         ('6/5/5/0', 3, 'declared', True))
+                         ('6/5/5/0', 3, 'allocated', True))
 
     def test_the_old_32T_row_28_on_one_node_and_4_on_another_fails_the_symmetry_rule(self):
         cpus = [4 * i for i in range(28)] + [1, 5, 9, 13]
