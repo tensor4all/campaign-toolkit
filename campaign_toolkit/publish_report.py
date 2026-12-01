@@ -54,6 +54,12 @@ def publish(run_dir):
     if manifest.get("local_commits_allowed"):
         sys.exit(f"ERROR: {run_dir}/run.yaml was recorded with --allow-local-commits: a commit it "
                  f"records may exist only locally, so the run is a probe and is never published")
+    allocation = (manifest["threads"] or {}).get("allocation")
+    if allocation and not allocation["ok"]:
+        sys.exit(f"ERROR: {run_dir}/run.yaml records a CPU set that is not the one its rows declare "
+                 f"(threads.allocation.ok is false); the page would state a placement nobody got. "
+                 f"Nothing published:\n  " + "\n  ".join(
+                     f"{key}T: {p}" for key, row in allocation["rows"].items() for p in row["problems"]))
     # The recorder validates before it publishes, but a hand-run publication has to meet the same
     # bar: publishing is what makes a number citable, so it is not a step that may skip the gate.
     check = descriptor.run_module("validate_run", [str(run_dir / "run.yaml")],

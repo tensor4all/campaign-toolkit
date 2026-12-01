@@ -177,7 +177,8 @@
           }
         },
         "require_allocation": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "When true, the recorder reads the `<csv>.affinity` sidecar the harness writes beside every CSV (`observed_cpus`, `placement`), records `threads.allocation` and refuses to publish a run whose recorded CPU set differs from the row's declaration or is NUMA-asymmetric. Omitted: the CPU sets stay claims, as before."
         }
       }
     },

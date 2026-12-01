@@ -209,6 +209,36 @@ def check_commit(identity, info, errors):
                   f"checkout ({tried})")
 
 
+def allocation_errors(manifest):
+    """`threads.allocation` is the evidence for a row's CPU set, so it has to agree with the rest of the
+    manifest and with itself (#172): one record per measured thread count, declaring the set
+    `threads.cpu_sets` names, `ok` true exactly when no row carries a problem, and a row that says it
+    matches its declaration really recording the declared set. Whether `ok` is false is the
+    recorder's and `publish_report`'s business, not a malformed manifest."""
+    threads = manifest["threads"]
+    record = threads.get("allocation")
+    if record is None:
+        return []
+    errors = []
+    for t in threads["counts"]:
+        if str(t) not in record["rows"]:
+            errors.append(f"threads.allocation has no record for the {t}T row")
+    for key, row in record["rows"].items():
+        if key not in threads["cpu_sets"]:
+            errors.append(f"threads.allocation.rows[{key}] is not a row of threads.cpu_sets")
+        elif row["declared"] != threads["cpu_sets"][key]:
+            errors.append(f"threads.allocation.rows[{key}].declared {row['declared']!r} is not "
+                          f"threads.cpu_sets[{key}] {threads['cpu_sets'][key]!r}")
+        if row["matches_declaration"] and row["recorded"] != row["declared"]:
+            errors.append(f"threads.allocation.rows[{key}] says it matches its declaration but "
+                          f"recorded {row['recorded']!r}, declared {row['declared']!r}")
+        if not row["matches_declaration"] and not row["problems"]:
+            errors.append(f"threads.allocation.rows[{key}] differs from its declaration and lists no problem")
+    if record["ok"] != all(not row["problems"] for row in record["rows"].values()):
+        errors.append("threads.allocation.ok disagrees with the problems its rows list")
+    return errors
+
+
 def validate(path, check_git=True, allow_pre_release=False):
     errors = []
     manifest = load(path)
@@ -231,6 +261,8 @@ def validate(path, check_git=True, allow_pre_release=False):
     if profile and (profile.get("pinned") is not False) != (manifest["threads"].get("pinned") is not False):
         errors.append(f"threads.pinned: profile {profile['name']!r} declares pinned: "
                       f"{str(profile.get('pinned', True)).lower()}, and the manifest says otherwise")
+
+    errors += allocation_errors(manifest)
 
     suite_file, suite = find_suite(manifest["suite_id"])
     if suite is None:

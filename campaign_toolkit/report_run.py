@@ -340,6 +340,43 @@ def harness_env_line(manifest):
         f"`{name}={value}`" if value is not None else f"`{name}` unset" for name, value in env.items())]
 
 
+def allocation_tag(manifest, threads):
+    """`, declared` / `, allocated` (and `, UNVERIFIED`/`, MISMATCH`) after a section's CPU set (#172)."""
+    allocation = manifest["threads"].get("allocation")
+    if not allocation:
+        return ""
+    row = allocation["rows"].get(str(threads))
+    if row is None or row["problems"]:
+        return f", {(row or {}).get('placement') or 'unverified'} - NOT AS DECLARED"
+    return f", {row['placement']}, verified in the measured process"
+
+
+def allocation_lines(manifest):
+    """The page lines for `threads.allocation`: per row, who named the CPUs, what the measured process
+    reported, the per-node counts, and a warning for every row whose allocation is not its declaration.
+    A manifest without the field says that its CPU sets are claims nobody read back."""
+    allocation = manifest["threads"].get("allocation")
+    if not allocation:
+        if manifest["threads"].get("pinned") is False:
+            return []
+        return ["- CPU allocation: **not recorded** - the CPU sets above are the declared ones, "
+                "never read back from the measured process"]
+    out = [f"- CPU allocation: read from {allocation['source']}; **declared** = the wrapper pinned the "
+           f"process to the profile's list, **allocated** = the scheduler placed it and the list is its "
+           f"answer"]
+    for key, row in sorted(allocation["rows"].items(), key=lambda kv: int(kv[0])):
+        flag = "  **WARNING: " + "; ".join(row["problems"]) + "**" if row["problems"] else ""
+        out.append(f"  - {key}T: **{row.get('placement') or 'unverified'}**, process allowed "
+                   f"`{row['recorded'] or '-'}` ({row.get('recorded_count') or 0} CPUs"
+                   + (f", per NUMA node {row['nodes']}" if row.get("nodes") else "")
+                   + f", {row['cells']} cell(s) reported)"
+                   + ("; matches the declaration" if row["matches_declaration"] and not row["problems"] else "")
+                   + flag)
+    if not allocation["ok"]:
+        out.append("  - **This run measured something other than its labels; it is not published.**")
+    return out
+
+
 def failed_cells_lines(manifest):
     """The page's record of cells that were measured and broke (#163), or nothing.
 
@@ -544,6 +581,7 @@ def render(manifest, suite, rows, run_dir):
         "- CPU sets: " + ", ".join(f"{t}T -> `{c}`"
                                    for t, c in sorted(manifest["threads"]["cpu_sets"].items(),
                                                       key=lambda kv: int(kv[0]))),
+        *allocation_lines(manifest),
         "",
         *(narrowed_note + [""] * bool(narrowed_note) + verify_note.splitlines() if not v2 else [
             ('Every verified cell matches a successful verification census, including operation '
@@ -632,7 +670,8 @@ def render(manifest, suite, rows, run_dir):
                     if not cases:
                         continue
                     out.append(f"## {section} "
-                               f"(CPU {manifest['threads']['cpu_sets'].get(str(threads), '?')})")
+                               f"(CPU {manifest['threads']['cpu_sets'].get(str(threads), '?')}"
+                               f"{allocation_tag(manifest, threads)})")
                     out.append("")
                     if broke:
                         out += [f"**Incomplete: process set(s) "

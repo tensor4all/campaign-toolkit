@@ -107,6 +107,22 @@ A named profile's budgets are pinned by its own `cpu_sets` entry (paired by posi
 grid by default, and `validate_run` and the index judge a run's coverage against it, so an
 earlier run without the new row stays as a `partial` run rather than being displaced.
 
+### The CPU set a row was actually given (`measured.require_allocation`)
+
+A row's `cpu_sets` entry is a claim about placement, and on a Slurm host the scheduler, not the
+profile, decides where `-c <threads>` lands (colmat-benchmark#172). With `require_allocation: true`
+in the descriptor's `measured` block the recorder reads the `<csv>.affinity` sidecar the harness
+writes beside every CSV (`observed_cpus`: the `Cpus_allowed_list` of `/proc/self/status` read inside
+the measured process; `placement`: `declared` if the wrapper pinned the process to the profile's list,
+`allocated` if the scheduler placed it) and records `threads.allocation` in the manifest. Per row it
+holds the declared list, the recorded list, who placed it, the per-NUMA-node counts (from
+`host.numa.cpulists`) and the problems found. A row is a problem when any cell's set differs from the
+declaration, when the cells disagree, when a cell reported nothing or did not say who placed it, or
+when the recorded set breaks the NUMA symmetry rule (used nodes within one CPU of each other, no empty
+node between the first and last used). The page prints the line next to the CPU set and warns on a
+bad row. A run with a bad row is recorded, its page is generated, the recorder exits 1 and
+`publish_report` refuses it. Without the flag the CPU sets stay claims and the page says "not recorded".
+
 ### Before recording on a new host
 
 Three things the first `zen2-cpu` smoke (tensor4all-meta#76, 3.3) had to learn:
