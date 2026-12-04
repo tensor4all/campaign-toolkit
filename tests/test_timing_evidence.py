@@ -119,6 +119,11 @@ class TimingEvidenceTest(unittest.TestCase):
         self.assertNotIn('A comparison is made from paired repeats', text)
         self.assertIn('Every timed cell matches a successful verification census', text)
         self.assertNotIn('Verification was narrowed', text)
+        # #87: the spread guide and the legend name the between-start range as the magnitude
+        # behind `!`/`p`, and the legend says it is read from the per-start medians in the run
+        # CSVs (the cell prints only the median ± SD and W).
+        self.assertIn('`±`, `W` or between-start range (the magnitude behind `!` and `p`)', text)
+        self.assertIn("larger than each compared row's `W` and between-start range (max - min of the per-start", text)
         # A `verify:` grid naming every declared shape narrows nothing and changes nothing.
         whole = copy.deepcopy(manifest) | {'verification': {'grid': {'n': ['2']}}}
         self.assertEqual(report_run.render(whole, suite, rows, self.root), text)
