@@ -43,9 +43,10 @@ class Verdict(unittest.TestCase):
         # Two rows whose two process medians each span 10 ms: each printed `±` is 7.071, their
         # sum is 14.142, and each between-start range is 10. A 14.142 ms difference is inside
         # the sum (the median ± SD intervals overlap) but beyond both ranges, so only the sum
-        # rule withholds it; 0.1 ms more clears every rule. The earlier asymmetric case used a
-        # row whose range (200 ms) was itself larger than the difference, so #87's range rule
-        # would have withheld it for a second reason.
+        # rule withholds it; 0.1 ms more clears every rule. The first assertion sits on the exact
+        # floating-point boundary (`difference <= sum`), not an approximate one. The earlier
+        # asymmetric case used a row whose range (200 ms) was itself larger than the difference,
+        # so #87's range rule would have withheld it for a second reason.
         fork = [95.0, 105.0]                    # median 100, `±` 7.071, range 10
         self.assertIs(verdict(fork, [109.14213562373095, 119.14213562373095]), False)
         ratio, _, _ = verdict(fork, [109.24213562373095, 119.24213562373095])
@@ -182,6 +183,14 @@ class BelowTimingBaseline(unittest.TestCase):
         best = {KEY: {'faer-fork': two_starts(10.8219, 0.01), 'lapack-mkl': two_starts(11.5082, 0.40)}}
         ratio, _, _ = report_run.comparison_verdict(best, {}, KEY, ROWS)['lapack-mkl']
         self.assertAlmostEqual(1 / ratio, 1.06, places=2)
+        self.assertIs(report_run.comparison_verdict(best, {}, KEY, ROWS, 1.10)['lapack-mkl'], False)
+
+    def test_the_recorded_row_is_withheld_by_its_range_before_the_margin(self):
+        # The same recorded ± (0.646) rebuilt as two starts: its between-start range is 0.914 ms,
+        # larger than the 0.686 ms difference, so #87 withholds the verdict even without the
+        # 1.10 margin. The narrow-row case above isolates the margin rule.
+        best = {KEY: {'faer-fork': two_starts(10.8219, 0.01), 'lapack-mkl': two_starts(11.5082, 0.646)}}
+        self.assertIs(report_run.comparison_verdict(best, {}, KEY, ROWS)['lapack-mkl'], False)
         self.assertIs(report_run.comparison_verdict(best, {}, KEY, ROWS, 1.10)['lapack-mkl'], False)
 
     def test_a_ratio_beyond_the_margin_still_is(self):

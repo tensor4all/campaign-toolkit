@@ -223,13 +223,14 @@ def comparison_verdict(best, within, key, row_names, min_ratio=1.0):
       cholesky 2048 64T printed "1.14x faster" for 21.19 ± 2.57 against 24.20 ± 0.45: the 3.01 ms
       difference beat the larger `±` but not their sum (3.02), and with two process sets the
       fork's between-start range was 3.63 ms (colmat-benchmark#102 review).
-    - the difference must exceed each row's between-start range (max - min of its per-start
-      medians), the magnitude behind the page's `!` and `p` notes: `!` says some row's range is
-      over 5% of its median, and a position effect (`p`) appears as between-start motion. The
-      range is always larger than the row's `±`, so this is the clause the `±` rule cannot cover.
-      campaign-toolkit#87 (colmat-benchmark zen5 qr_factor/n64/b1 1T) printed `!` and "fork
-      3.44x faster" while the MKL per-start medians spanned 0.2325 ms against a 0.2115 ms
-      difference.
+    - the difference must exceed each of the two compared rows' between-start range (max - min of
+      its per-start medians), the magnitude behind the page's `!` and `p` notes: `!` says some
+      row's range is over 5% of its median, and a position effect (`p`) appears as between-start
+      motion. A row's range is at least as large as its own `±`, but the `±` rule compares the two
+      rows' sum; the per-row range is what withholds an asymmetric cell where one row is quiet and
+      the other moves between starts. campaign-toolkit#87 (colmat-benchmark zen5 qr_factor/n64/b1
+      1T) printed `!` and "fork 3.44x faster" while the MKL per-start medians spanned 0.2325 ms
+      against a 0.2115 ms difference.
     - the difference must exceed each row's `W`. A row whose calls inside one process disagree
       by more than the difference is bimodal or contended, and its process median hides that: the
       same run's OpenBLAS lu 2048 128T was 783.7 ± 72.4 (W 1071.7) against a 720.9 ms difference.
@@ -677,15 +678,15 @@ def render(manifest, suite, rows, run_dir):
             *( [] if not report.get('verdicts', True) else [
                 'The `vs` columns mark only differences larger than the spread this run recorded for those',
                 'two rows (combined between-start SD, floored at 5%), larger than the sum of the two rows\' `±`,',
-                'larger than each row\'s `W` and larger than each row\'s between-start range (max - min of',
-                'its per-start medians, the magnitude behind `!` and `p`), always with the measured library',
+                'larger than the `W` and between-start range (max - min of its per-start medians, the',
+                'magnitude behind `!` and `p`) of each compared row, always with the measured library',
                 'as the subject:',
                 '`🔵 <row> X faster than <row>` / `🔴 <row> X slower than <row>` '
                 '(the subject is the first column of the table, the compared row is named in',
-                'the cell, not only in the column header), `·` inside the band, within the rows\' `±` or a',
-                'row\'s between-start range, `?` a row\'s `W` is as large as the difference (not evidence',
-                'either way; rerun the cell), `(marginal: …)` a verdict whose largest spread is at least',
-                f'{MARGINAL:.0%} of its difference, `-` that row is not',
+                'the cell, not only in the column header), `·` inside the band, within the rows\' `±` or',
+                'either compared row\'s between-start range, `?` a row\'s `W` is as large as the difference',
+                '(not evidence either way; rerun the cell), `(marginal: …)` a verdict whose largest',
+                f'spread is at least {MARGINAL:.0%} of its difference, `-` that row is not',
                 'measured in this arm. `notes` carries the cell warnings (`*` a declared row has no measurement,',
             ]),
 

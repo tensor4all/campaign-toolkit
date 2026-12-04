@@ -122,7 +122,7 @@ class TimingEvidenceTest(unittest.TestCase):
         # #87: the spread guide and the legend name the between-start range as the magnitude
         # behind `!`/`p`, so a reader can check the verdict's bounds from the cell.
         self.assertIn('`±`, `W` or between-start range (the magnitude behind `!` and `p`)', text)
-        self.assertIn("larger than each row's between-start range", text)
+        self.assertIn("larger than the `W` and between-start range (max - min of its per-start medians", text)
         # A `verify:` grid naming every declared shape narrows nothing and changes nothing.
         whole = copy.deepcopy(manifest) | {'verification': {'grid': {'n': ['2']}}}
         self.assertEqual(report_run.render(whole, suite, rows, self.root), text)
