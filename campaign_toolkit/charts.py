@@ -29,6 +29,7 @@ FONT = {'title': 26, 'panel': 22, 'tick': 20, 'axis': 20, 'legend': 20}
 PALETTE = ('#1f77b4', '#d62728', '#2ca02c', '#9467bd', '#ff7f0e', '#8c564b', '#e377c2', '#17becf')
 DASHES = (None, '7 4', '2 3', '10 3 2 3')
 CASE_LABEL_CHARS = 40    # a longer case label is shortened on the chart; the data table keeps it
+MAX_LABEL_CHARS = 2 * CASE_LABEL_CHARS   # the hard cap, also when labels must grow to stay distinct
 # The widest figure whose smallest text (ticks, legend) still shows at MIN_TEXT_PX at DISPLAY_PX.
 MAX_WIDTH = DISPLAY_PX * min(FONT['tick'], FONT['legend']) / MIN_TEXT_PX
 
@@ -360,11 +361,18 @@ def short_labels(labels, limit=CASE_LABEL_CHARS):
     labels = list(labels)
     stripped = labels
     if len(set(labels)) > 1:
+        def strip(items, cut):
+            # keep a strip only when it maps distinct labels to distinct labels
+            out = [cut(s) for s in items]
+            return out if len(set(out)) == len(set(items)) else items
+
         prefixes = {m.group(0) if (m := re.match(r'[^:\s]+:', s)) else None for s in labels}
         if len(prefixes) == 1 and None not in prefixes:
-            stripped = [s[len(next(iter(prefixes))):] for s in stripped]
+            prefix = next(iter(prefixes))
+            stripped = strip(stripped, lambda s: s[len(prefix):])
         if all(CASE_SENTINEL in s for s in stripped):
-            stripped = [s.replace(CASE_SENTINEL, '', 1) for s in stripped]
+            stripped = strip(stripped, lambda s: s.replace(CASE_SENTINEL, '', 1))
+    cap = max(limit, MAX_LABEL_CHARS)
     budget = min(limit, max((len(s) for s in stripped), default=1))
     sizes = {s: budget for s in stripped}
     while True:
@@ -374,9 +382,22 @@ def short_labels(labels, limit=CASE_LABEL_CHARS):
         clashes = [group for group in cut.values() if len(group) > 1]
         if not clashes:
             return [short_label(s, sizes[s]) for s in stripped]
+        grown = False
         for group in clashes:
             for s in group:
-                sizes[s] = min(sizes[s] + 1, len(s))
+                if sizes[s] < min(len(s), cap):
+                    sizes[s] += 1
+                    grown = True
+        if not grown:       # at the cap and still equal: number them, so the labels stay distinct
+            result = {}
+            for text, group in cut.items():
+                if len(group) == 1:
+                    result[group[0]] = text
+                else:
+                    for k, s in enumerate(group, 1):
+                        tag = f'~{k}'
+                        result[s] = short_label(s, sizes[s] - len(tag)) + tag
+            return [result[s] for s in stripped]
 
 
 def dot_plot(title, cases, engines, values, panels, unit='ms'):
@@ -435,7 +456,7 @@ def dot_plot(title, cases, engines, values, panels, unit='ms'):
         return draw
 
     columns = min(len(panels), PANELS_PER_ROW) or 1
-    panel_w = min(440, (MAX_WIDTH - 2 * GAP - lead_w - (columns - 1) * GAP) // columns)
+    panel_w = max(1, min(440, (MAX_WIDTH - 2 * GAP - lead_w - (columns - 1) * GAP) // columns))
     return figure(title, entries, [panel(name) for name in panels], panel_w=panel_w, panel_h=panel_h,
                   lead_w=lead_w, lead=lead)
 

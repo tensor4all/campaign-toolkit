@@ -160,6 +160,42 @@ class ShortLabelsTest(unittest.TestCase):
         self.assertEqual(len(set(labels)), len(cases))
         self.assertTrue(all('cpueinsum:' not in s and '/n1/b1' not in s for s in labels))
 
+    def test_sentinel_strip_that_would_merge_cases_is_skipped(self):
+        # 'ac/n1/b1' and 'a/n1/b1c' both become 'ac' once the sentinel is dropped
+        cases = ['ac/n1/b1', 'a/n1/b1c', 'z/n1/b1']
+        labels = charts.short_labels(cases)
+        self.assertEqual(len(set(labels)), 3)
+        self.assertEqual(labels, cases)
+
+    def test_prefix_strip_that_would_merge_cases_is_skipped(self):
+        labels = charts.short_labels(['p:x', 'p:p:x'])
+        self.assertEqual(len(set(labels)), 2)
+
+    def test_growth_branch_keeps_clashing_labels_distinct(self):
+        a, b = 'A' * 30 + 'x' + 'B' * 30, 'A' * 30 + 'y' + 'B' * 30
+        c = 'short'
+        self.assertEqual(charts.short_label(a, 40), charts.short_label(b, 40))   # they do clash
+        labels = charts.short_labels([a, b, c])
+        self.assertEqual(len(set(labels)), 3)
+        self.assertEqual(labels[2], c)                    # only the clashing ones grew
+        self.assertGreater(len(labels[0]), 40)
+        self.assertLessEqual(max(map(len, labels)), charts.MAX_LABEL_CHARS)
+
+    def test_labels_never_exceed_the_hard_cap_and_stay_distinct(self):
+        base = 'A' * 100
+        cases = [base + str(i) + base for i in range(5)]
+        labels = charts.short_labels(cases)
+        self.assertEqual(len(set(labels)), 5)
+        self.assertLessEqual(max(map(len, labels)), charts.MAX_LABEL_CHARS)
+
+    def test_dot_plot_panel_width_stays_positive_for_very_long_keys(self):
+        base = 'A' * 300
+        cases = [base + str(i) + base for i in range(3)]
+        values = {(p, c, 'e'): (1.0, 0.0) for c in cases for p in ('1T', '4T', '8T')}
+        svg, _ = charts.dot_plot('t', cases, ['e'], values, ['1T', '4T', '8T'])
+        widths = [w for _, _, w, _ in panel_rects(svg)]
+        self.assertTrue(widths and all(w > 100 for w in widths))
+
 class LegendTest(unittest.TestCase):
     def test_the_legend_is_above_every_panel(self):
         svg = throughput_svg()
