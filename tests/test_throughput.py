@@ -1,7 +1,11 @@
+import csv
 import pathlib
 import statistics
+import tempfile
 import unittest
 from unittest import mock
+
+import yaml
 
 from campaign_toolkit import throughput
 
@@ -176,5 +180,90 @@ class ThroughputFiguresVariantsTest(unittest.TestCase):
             self.assertIn('(f64, F order)', found[0]['title'])
             self.assertTrue((root / 'result' / 'figures' / 'throughput' / 'p' /
                              'throughput-gemm-v9.svg').is_file())
+
+
+class BatchedCsvTest(unittest.TestCase):
+    """A recorded CSV with no `order` column, and one batched row measured over 1024 items."""
+
+    HEADER = ['status', 'dtype', 'm', 'n', 'batch', 'threads', 'family', 'note', 'row', 'samples_ms']
+
+    def _run(self, tmp, header, rows):
+        run = pathlib.Path(tmp)
+        with (run / 'run0-gemm-1t.csv').open('w', newline='') as handle:
+            writer = csv.writer(handle)
+            writer.writerow(header)
+            writer.writerows(rows)
+        (run / 'run.yaml').write_text(yaml.safe_dump({'result_files': ['run0-gemm-1t.csv']}))
+        return run
+
+    def test_a_csv_without_an_order_column_loads_and_matches_any_order(self):
+        row = ['ok', 'f64', '16', '16', '1024', '8', 'svd_full', '', 'faer-pool', '[1.0, 1.1]']
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self._run(tmp, self.HEADER, [row])
+            for order in ('c', 'f'):
+                cells = throughput.load_run(run, dtype='f64', order=order)
+                self.assertEqual(set(cells), {(8, 'svd_full', 16, '', 'faer-pool', 1024)})
+                self.assertEqual(cells[(8, 'svd_full', 16, '', 'faer-pool', 1024)],
+                                 {'run0': statistics.median([1.0, 1.1])})
+
+    def test_an_order_column_still_selects_its_rows(self):
+        header = ['status', 'dtype', 'order', 'm', 'n', 'batch', 'threads', 'family', 'note', 'row', 'samples_ms']
+        rows = [['ok', 'f64', 'c', '16', '16', '1', '8', 'gemm', '', 'faer-pool', '[1.0, 1.1]'],
+                ['ok', 'f64', 'f', '16', '16', '1', '8', 'gemm', '', 'faer-pool', '[2.0, 2.2]']]
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self._run(tmp, header, rows)
+            self.assertEqual(throughput.load_run(run, dtype='f64', order='c')
+                             [(8, 'gemm', 16, '', 'faer-pool', 1)], {'run0': 1.05})
+            self.assertEqual(throughput.load_run(run, dtype='f64', order='f')
+                             [(8, 'gemm', 16, '', 'faer-pool', 1)], {'run0': 2.1})
+
+    def test_a_missing_batch_column_is_one_item(self):
+        header = ['status', 'dtype', 'm', 'n', 'threads', 'family', 'note', 'row', 'samples_ms']
+        row = ['ok', 'f64', '32', '32', '1', 'gemm', '', 'faer-fork', '[1.0, 1.1]']
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self._run(tmp, header, [row])
+            cells = throughput.load_run(run)
+            self.assertEqual(set(cells), {(1, 'gemm', 32, '', 'faer-fork', 1)})
+
+
+class BatchPointsTest(unittest.TestCase):
+    def test_points_count_the_whole_batch(self):
+        cells = {(1, 'svd_full', 16, '', 'faer-pool', 1024): {'run0': 1.0, 'run1': 1.1}}
+        out = throughput.points(cells, 1, 'svd_full', 'faer-pool', coefficient=4.0)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0][0], 16)
+        self.assertAlmostEqual(out[0][1], 4.0 * 1024 * 16 ** 3 / (1.05 * 1e6), places=6)
+
+    def test_two_batches_at_one_size_are_two_points_not_a_collision(self):
+        cells = {(1, 'svd_full', 16, '', 'faer-pool', 1): {'run0': 1.0, 'run1': 1.0},
+                 (1, 'svd_full', 16, '', 'faer-pool', 1024): {'run0': 2.0, 'run1': 2.0}}
+        out = throughput.points(cells, 1, 'svd_full', 'faer-pool', coefficient=4.0)
+        self.assertEqual(len(out), 2)
+        self.assertAlmostEqual(out[0][1], 4.0 * 1 * 16 ** 3 / (1.0 * 1e6), places=6)
+        self.assertAlmostEqual(out[1][1], 4.0 * 1024 * 16 ** 3 / (2.0 * 1e6), places=6)
+        self.assertEqual(throughput.points(cells, 1, 'svd_full', 'faer-pool', coefficient=4.0, batch=1024),
+                         out[1:])
+
+    def test_a_chart_does_not_join_two_batch_extents_on_one_line(self):
+        cells = {}
+        for batch, scale in ((1, 1.0), (1024, 2.0)):
+            for size in (16, 32):
+                cells[(1, 'gemm', size, '', 'faer-fork', batch)] = {
+                    'run0': scale * size ** 3 * 1e-6, 'run1': scale * size ** 3 * 1.1e-6}
+        # A variant note is not plotted, so its batch extent must not become an empty line.
+        cells[(1, 'gemm', 16, 'variant-a', 'faer-fork', 7)] = {'run0': 1.0, 'run1': 1.1}
+        series = [{'engine': 'faer-fork', 'colour': '#111', 'run': [0]}]
+        svg, _ = throughput.render_family('gemm', {'coefficient': 2.0, 'label': '2n^3'}, series,
+                                          {'faer-fork': cells}, [1])
+        self.assertIn('batch 1', svg)
+        self.assertIn('batch 1024', svg)
+        self.assertNotIn('batch 7', svg)
+        self.assertEqual(svg.count('<polyline points='), 2)   # one line per extent
+        table = throughput.data_markdown('gemm', {'coefficient': 2.0, 'label': '2n^3'}, series,
+                                         {'faer-fork': cells}, [1])
+        row = next(line for line in table.splitlines() if line.startswith('| 16 |'))
+        self.assertEqual(row.count('+-'), 2)   # both extents at n=16, side by side
+
+
 if __name__ == '__main__':
     unittest.main()
