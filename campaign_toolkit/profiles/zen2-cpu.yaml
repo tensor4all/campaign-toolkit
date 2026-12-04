@@ -3,6 +3,8 @@
 # The measurement host (tensor4all-meta#76, D5): it is measured on demand, when the stack's
 # versions move, and not on the weekly schedule.
 role: measurement
+# placement: rows are taskset-pinned; the page says "declared set".
+placement: declared
 name: zen2-cpu
 description: >-
   AMD EPYC 7702P (Zen 2), 1 socket, 64 physical / 128 logical cores: 8 CCDs of

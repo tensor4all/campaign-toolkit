@@ -4,6 +4,8 @@
 # before the ohtaka nodes (colmat-benchmark#136). It is not a primary target, so it carries
 # only the rows the campaign needs from it.
 role: measurement
+# placement: rows are taskset-pinned; the page says "declared set".
+placement: declared
 name: minisforum-p-core
 description: >-
   Intel Core i9-13900HX (Raptor Lake, P+E hybrid), 24 logical CPUs, SMT off.

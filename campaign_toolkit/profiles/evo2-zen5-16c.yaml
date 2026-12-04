@@ -8,6 +8,8 @@
 # 4 Zen5 + 8 Zen5c hybrid, so a thread set above 4 mixed core types; this machine is
 # 16 uniform full Zen5 cores, which is what the core-count scaling story needs.
 role: measurement
+# placement: rows are taskset-pinned; the page says "declared set".
+placement: declared
 name: evo2-zen5-16c
 description: >-
   AMD Ryzen AI MAX+ 395 (Strix Halo), 16 physical / 32 logical cores, SMT on.
