@@ -121,7 +121,9 @@ declaration, when the cells disagree, when a cell reported nothing or did not sa
 when the recorded set breaks the NUMA symmetry rule (used nodes within one CPU of each other, no empty
 node between the first and last used). The page prints the line next to the CPU set and warns on a
 bad row. A run with a bad row is recorded, its page is generated, the recorder exits 1 and
-`publish_report` refuses it. Without the flag the CPU sets stay claims and the page says "not recorded".
+`publish_report` refuses it. Without the flag the CPU sets stay claims and the page says "not recorded",
+unless the harness's sidecars are committed next to the CSVs: `report_run` rebuilds the judgement from
+them, so a dataset recorded by a toolkit older than the judge is still scored instead of re-measured.
 
 `require_allocation: true` also requires *who placed the process* (colmat-benchmark#176): a profile's
 `placement` key (`allocated`, the default, or `declared`) is the placement every cell's sidecar must

@@ -27,8 +27,8 @@ sys.path.insert(0, str(TOOLKIT))
 
 from campaign_toolkit import (  # noqa: E402
     allocation,
-    campaign, compare_runs, declarations, descriptor, gen_index, jsonschema_lite, pin_recorded,
-    publish_report, record_run, report_run, union_index, validate_run,
+    campaign, check_generated, compare_runs, declarations, descriptor, gen_index, jsonschema_lite,
+    pin_recorded, publish_report, record_run, report_run, union_index, validate_run,
 )
 
 FIXTURE = TOOLKIT / "tests/fixture"
@@ -482,6 +482,27 @@ class FixtureCampaignTest(unittest.TestCase):
         original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
         self.assertNotIn('allocation', original['threads'])
         self.assertTrue(any('not recorded' in line for line in report_run.allocation_lines(original)))
+
+    def test_an_older_manifest_is_scored_from_its_committed_affinity_sidecars(self):
+        """#102: a run recorded before the judge has no `threads.allocation`, but the sidecars it
+        committed are enough for the page to report the placement it actually got, without re-measuring."""
+        code, run = self._record_with_allocation(
+            {'observed_cpus': '0', 'cpu_count': 1, 'placement': 'allocated'}, 'alloc-sidecars')
+        self.assertEqual(code, 0, self.stderr)
+        manifest = campaign.load(run / 'run.yaml')
+        self.assertIn('allocation', manifest['threads'])
+        # The manifest the old recorder wrote: the sidecars are there, the judgement is not.
+        del manifest['threads']['allocation']
+        (run / 'run.yaml').write_text(yaml.safe_dump(manifest, sort_keys=False))
+        self.assertEqual(report_run.main(['--run-dir', str(run)], root=self.root), 0)
+        self.assertNotIn('allocation', campaign.load(run / 'run.yaml')['threads'],
+                         'reading the sidecars must not rewrite the manifest')
+        report = (run / 'report.md').read_text()
+        self.assertIn('- CPU allocation: read from Cpus_allowed_list of /proc/self/status', report)
+        self.assertIn('1T: **allocated**, process allowed `0` (1 CPUs', report)
+        self.assertIn('- CPU placement of this dataset: **(a) allocated**', report)
+        self.assertIn('(CPU 0, allocated, verified in the measured process)', report)
+        self.assertEqual(check_generated.main(['--run', str(run), '--no-index'], root=self.root), 0)
 
     def _record_patches(self, original, pin, build=None):
         return (mock.patch.object(record_run, 'build', build or mock.Mock(return_value=pin)),
