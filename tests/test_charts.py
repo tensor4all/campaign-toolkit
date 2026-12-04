@@ -149,6 +149,17 @@ class ReadableTextTest(unittest.TestCase):
         self.assertIn('float64', svg)            # shortened in the middle: the dtype stays
 
 
+class ShortLabelsTest(unittest.TestCase):
+    def test_distinct_cases_keep_distinct_short_labels(self):
+        cases = ['cpueinsum:lm_batch_likelihood_brackets_4_4d/n1/b1 float64',
+                 'cpueinsum:lm_batch_likelihood_sentence_4_4d/n1/b1 float64',
+                 'cpueinsum:tensornetwork_alpha_long_name_variant_one/n1/b1 float64',
+                 'cpueinsum:tensornetwork_alpha_long_name_variant_two/n1/b1 float64',
+                 'cpueinsum:small/n1/b1 float64']
+        labels = charts.short_labels(cases)
+        self.assertEqual(len(set(labels)), len(cases))
+        self.assertTrue(all('cpueinsum:' not in s and '/n1/b1' not in s for s in labels))
+
 class LegendTest(unittest.TestCase):
     def test_the_legend_is_above_every_panel(self):
         svg = throughput_svg()
