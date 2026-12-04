@@ -211,11 +211,11 @@ def comparison_verdict(best, within, key, row_names, min_ratio=1.0):
     cell's own unit (the page prints their median as `W`).
 
     The relative band cannot hold a cell to the sentence the page's spread guide prints, "a cell
-    whose `±` is as large as the difference is not evidence": it compares a dimensionless spread
-    with a log-ratio. In colmat-benchmark#121 a 4.46x ratio (|log| 1.49) cleared the 0.78 band
-    that the noisy row's CV produced, while that row's `±` (239.7 ms) was larger than the
-    237.6 ms difference claimed. Three further rules enforce the sentence in the cell's own unit,
-    so a reader can check every one of them from the cell alone:
+    whose `±`, `W` or between-start range is as large as the difference is not evidence": it
+    compares a dimensionless spread with a log-ratio. In colmat-benchmark#121 a 4.46x ratio
+    (|log| 1.49) cleared the 0.78 band that the noisy row's CV produced, while that row's `±`
+    (239.7 ms) was larger than the 237.6 ms difference claimed. Four further rules enforce the
+    sentence in the cell's own unit, so a reader can check every one of them from the cell alone:
 
     - the difference must exceed the *sum* of the two printed `±`: a median ± SD interval that
       overlaps the other row's is not a difference. The sum is at least the larger of the two, so
@@ -223,13 +223,21 @@ def comparison_verdict(best, within, key, row_names, min_ratio=1.0):
       cholesky 2048 64T printed "1.14x faster" for 21.19 ± 2.57 against 24.20 ± 0.45: the 3.01 ms
       difference beat the larger `±` but not their sum (3.02), and with two process sets the
       fork's between-start range was 3.63 ms (colmat-benchmark#102 review).
+    - the difference must exceed each row's between-start range (max - min of its per-start
+      medians), the magnitude behind the page's `!` and `p` notes: `!` says some row's range is
+      over 5% of its median, and a position effect (`p`) appears as between-start motion. The
+      range is always larger than the row's `±`, so this is the clause the `±` rule cannot cover.
+      campaign-toolkit#87 (colmat-benchmark zen5 qr_factor/n64/b1 1T) printed `!` and "fork
+      3.44x faster" while the MKL per-start medians spanned 0.2325 ms against a 0.2115 ms
+      difference.
     - the difference must exceed each row's `W`. A row whose calls inside one process disagree
       by more than the difference is bimodal or contended, and its process median hides that: the
       same run's OpenBLAS lu 2048 128T was 783.7 ± 72.4 (W 1071.7) against a 720.9 ms difference.
       Such a cell gets `'unresolved'`, not a ratio: it is neither a difference nor its absence,
       and the honest fix is a rerun, not a number.
-    - a verdict that clears every rule but whose largest spread (the `±` sum or either `W`) is at
-      least `MARGINAL` of the difference carries that share, and the page calls it marginal.
+    - a verdict that clears every rule but whose largest spread (the `±` sum, either `W` or either
+      between-start range) is at least `MARGINAL` of the difference carries that share, and the
+      page calls it marginal.
 
     `min_ratio` is the campaign's `timing.baseline.min_verdict_ratio` for a run recorded below the
     baseline (`below_timing_baseline`): such a run carries a known bias of a few percent, so a
@@ -253,7 +261,8 @@ def comparison_verdict(best, within, key, row_names, min_ratio=1.0):
         ratio = fork_median / other_median
         difference = abs(other_median - fork_median)
         spread = statistics.stdev(fork) + statistics.stdev(other)
-        if (abs(math.log(ratio)) <= band or difference <= spread
+        ranges = [max(values) - min(values) for values in (fork, other)]
+        if (abs(math.log(ratio)) <= band or difference <= max([spread] + ranges)
                 or max(ratio, 1 / ratio) <= min_ratio):
             out[engine] = False
             continue
@@ -262,7 +271,7 @@ def comparison_verdict(best, within, key, row_names, min_ratio=1.0):
         if rows_w and difference <= max(rows_w):
             out[engine] = 'unresolved'
             continue
-        share = max([spread] + rows_w) / difference
+        share = max([spread] + ranges + rows_w) / difference
         out[engine] = (ratio, band, share if share >= MARGINAL else None)
     return out
 
@@ -312,8 +321,9 @@ def spread_guide_text(best, within):
         f"Spread guide (computed from this run's own rows): per-engine between-start range median "
         f"{guide['between_median']:.2%}{worst}; "
         f"{guide['between_flagged']} of {guide['between_cells']} engine cells exceed 5% and carry `!`; "
-        f"median within-process relative SD {guide['within_median']:.2%}. A cell whose `±`, `!` or `p` "
-        f"is as large as the difference you are reading is not evidence of a regression."
+        f"median within-process relative SD {guide['within_median']:.2%}. A cell whose `±`, `W` or "
+        f"between-start range (the magnitude behind `!` and `p`) is as large as the difference you "
+        f"are reading is not evidence of a regression."
     )
 
 
@@ -666,13 +676,16 @@ def render(manifest, suite, rows, run_dir):
             'between-start variation can exceed the difference being compared.',
             *( [] if not report.get('verdicts', True) else [
                 'The `vs` columns mark only differences larger than the spread this run recorded for those',
-                'two rows (combined between-start SD, floored at 5%), larger than the sum of the two rows\' `±`',
-                'and larger than each row\'s `W`, always with the measured library as the subject:',
+                'two rows (combined between-start SD, floored at 5%), larger than the sum of the two rows\' `±`,',
+                'larger than each row\'s `W` and larger than each row\'s between-start range (max - min of',
+                'its per-start medians, the magnitude behind `!` and `p`), always with the measured library',
+                'as the subject:',
                 '`🔵 <row> X faster than <row>` / `🔴 <row> X slower than <row>` '
                 '(the subject is the first column of the table, the compared row is named in',
-                'the cell, not only in the column header), `·` inside the band or within the rows\' `±`, `?` a row\'s',
-                '`W` is as large as the difference (not evidence either way; rerun the cell), `(marginal: …)` a',
-                f'verdict whose largest spread is at least {MARGINAL:.0%} of its difference, `-` that row is not',
+                'the cell, not only in the column header), `·` inside the band, within the rows\' `±` or a',
+                'row\'s between-start range, `?` a row\'s `W` is as large as the difference (not evidence',
+                'either way; rerun the cell), `(marginal: …)` a verdict whose largest spread is at least',
+                f'{MARGINAL:.0%} of its difference, `-` that row is not',
                 'measured in this arm. `notes` carries the cell warnings (`*` a declared row has no measurement,',
             ]),
 

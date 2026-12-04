@@ -1,7 +1,8 @@
 """The `vs` verdict: a difference is annotated only when it beats the spread the run recorded.
 
-The page tells its reader that a cell whose `±` is as large as the difference is not evidence; these
-cases hold the verdict to that sentence in the cell's own unit, not only in the relative band.
+The page tells its reader that a cell whose `±`, `W` or between-start range (the magnitude behind
+`!` and `p`) is as large as the difference is not evidence; these cases hold the verdict to that
+sentence in the cell's own unit, not only in the relative band.
 """
 import pathlib
 import sys
@@ -38,13 +39,39 @@ class Verdict(unittest.TestCase):
         ratio, _, _ = verdict([104.326464, 104.238772], [177.970707, 158.141467])
         self.assertLess(ratio, 1)          # faer faster: 104.28 vs 168.06 +/- 14.02
 
-    def test_a_difference_equal_to_the_spread_is_not_a_verdict(self):
-        # The other row's `±` is exactly 100 and so is the difference: "as large as" is not
-        # "larger than". |log 101| = 4.6 clears the relative band (0.99), so only the absolute
-        # rule decides; shifting the row by 0.5 keeps its SD and makes the difference 100.5.
-        self.assertIs(verdict([1.0, 1.0, 1.0], [1.0, 101.0, 201.0]), False)
-        ratio, _, _ = verdict([1.0, 1.0, 1.0], [1.5, 101.5, 201.5])
+    def test_a_difference_equal_to_the_sum_of_the_printed_spreads_is_not_a_verdict(self):
+        # Two rows whose two process medians each span 10 ms: each printed `±` is 7.071, their
+        # sum is 14.142, and each between-start range is 10. A 14.142 ms difference is inside
+        # the sum (the median ± SD intervals overlap) but beyond both ranges, so only the sum
+        # rule withholds it; 0.1 ms more clears every rule. The earlier asymmetric case used a
+        # row whose range (200 ms) was itself larger than the difference, so #87's range rule
+        # would have withheld it for a second reason.
+        fork = [95.0, 105.0]                    # median 100, `±` 7.071, range 10
+        self.assertIs(verdict(fork, [109.14213562373095, 119.14213562373095]), False)
+        ratio, _, _ = verdict(fork, [109.24213562373095, 119.24213562373095])
         self.assertLess(ratio, 1)
+
+    def test_a_difference_equal_to_a_rows_between_start_range_is_not_a_verdict(self):
+        # A row whose two process medians span exactly the difference (1 ms): the ± sum is
+        # 0.707, so that rule passes; the range says "as large as" is not "larger than".
+        # Shifting the row by 0.5 ms keeps its range and makes the difference 1.5 ms.
+        self.assertIs(verdict([1.0, 1.0], [1.5, 2.5]), False)       # median 2, range 1, diff 1
+        ratio, _, _ = verdict([1.0, 1.0], [2.0, 3.0])               # median 2.5, range 1, diff 1.5
+        self.assertLess(ratio, 1)
+
+    def test_the_forks_between_start_range_is_checked_too(self):
+        # Mirror: the row whose starts disagree is the fork, not the compared row.
+        self.assertIs(verdict([1.5, 2.5], [1.0, 1.0]), False)       # fork range 1 == diff 1
+
+    def test_a_difference_inside_a_rows_between_start_range_is_not_a_verdict(self):
+        # campaign-toolkit#87 (colmat-benchmark zen5 qr_factor/n64/b1 1T): the page printed `!` and
+        # "fork 3.44x faster than lapack-mkl" for a 0.2115 ms difference while the MKL
+        # per-start medians spanned 0.2325 ms. The `±` sum (0.164) and the relative band
+        # (0.55) both cleared; the row's own between-start range did not.
+        fork = 0.2115 / (3.44 - 1)
+        other = fork + 0.2115
+        starts = [other - 0.2325 / 2, other + 0.2325 / 2]
+        self.assertIs(verdict(two_starts(fork, 0.0001), starts, 0.0001, 0.0001), False)
 
     def test_a_difference_inside_the_sum_of_the_printed_spreads_is_not_a_verdict(self):
         # colmat-benchmark zen5 candidate-tall-guard-mkl qr/4096x256 4T: 33.4992 +/- 2.79222 vs
@@ -90,6 +117,16 @@ class Verdict(unittest.TestCase):
         self.assertIn('(marginal: spread 0.80 of the difference)',
                       report_run.verdict_text((ratio, 0.05, marginal), 19.0, 'lapack-mkl'))
 
+    def test_a_between_start_range_near_the_difference_is_marginal(self):
+        # #87: once the range rule passes, the range is the largest spread and sets the share.
+        # 10.0 vs 11.0, fork starts spanning 0.65: the 1.0 difference clears the 0.46 `±` sum
+        # and the 0.65 range, but 0.65 is above `MARGINAL` of it, so the verdict is marginal.
+        ratio, _, marginal = verdict([9.675, 10.325], [11.0, 11.0])
+        self.assertLess(ratio, 1)
+        self.assertAlmostEqual(marginal, 0.65, places=6)
+        self.assertIn('(marginal: spread 0.65 of the difference)',
+                      report_run.verdict_text((ratio, 0.05, marginal), 10.0, 'lapack-mkl'))
+
     def test_a_noisy_fork_row_is_checked_too(self):
         # The fork's own `±` counts: zen5 325e482 OpenBLAS gemm/64x64x64 8T printed "89x slower"
         # for a fork row of 1.504 +/- 2.444 ms. Mirror of the boundary case above, fork side.
@@ -101,6 +138,12 @@ class Verdict(unittest.TestCase):
 
     def test_a_row_without_two_starts_has_no_verdict(self):
         self.assertIsNone(verdict([1.0, 1.0], [2.0]))
+
+    def test_the_spread_guide_names_the_range_as_the_magnitude_behind_bang_and_p(self):
+        best = {KEY: {'faer-fork': [1.0, 1.1], 'lapack-mkl': [2.0, 2.2]}}
+        within = {KEY: {'faer-fork': [0.01], 'lapack-mkl': [0.02]}}
+        text = report_run.spread_guide_text(best, within)
+        self.assertIn('`±`, `W` or between-start range (the magnitude behind `!` and `p`)', text)
 
 
 class BelowTimingBaseline(unittest.TestCase):
@@ -132,10 +175,11 @@ class BelowTimingBaseline(unittest.TestCase):
 
     def test_a_ratio_inside_the_margin_is_not_a_verdict_below_the_baseline(self):
         # ohtaka-fat gemm 2048^3 64T (100 ms priming, 3 reps): faer 10.8219 against MKL 11.5082
-        # +/- 0.646 prints `1.06x faster` without the margin. Process medians rebuilt to that
-        # median and `±`, with a fork `±` of 0.01 so the 0.686 ms difference clears the `±` sum
-        # (0.656) and only the margin decides; a 1.06x is inside what too little priming can create.
-        best = {KEY: {'faer-fork': two_starts(10.8219, 0.01), 'lapack-mkl': two_starts(11.5082, 0.646)}}
+        # +/- 0.646 prints `1.06x faster` without the margin. The recorded row's `±` 0.646
+        # makes its between-start range 0.914 ms, which #87 withholds before the margin; a
+        # narrower row whose `±` is 0.40 keeps the range below the 0.686 ms difference, so only
+        # the margin decides.
+        best = {KEY: {'faer-fork': two_starts(10.8219, 0.01), 'lapack-mkl': two_starts(11.5082, 0.40)}}
         ratio, _, _ = report_run.comparison_verdict(best, {}, KEY, ROWS)['lapack-mkl']
         self.assertAlmostEqual(1 / ratio, 1.06, places=2)
         self.assertIs(report_run.comparison_verdict(best, {}, KEY, ROWS, 1.10)['lapack-mkl'], False)
