@@ -347,6 +347,38 @@ def short_label(label, limit=CASE_LABEL_CHARS):
     return label[:head] + '…' + label[len(label) - (limit - 1 - head):]
 
 
+CASE_SENTINEL = '/n1/b1'    # the size/batch suffix of a case with neither: noise when on every row
+
+
+def short_labels(labels, limit=CASE_LABEL_CHARS):
+    """`short_label` for a set of labels, so that distinct labels stay distinct.
+
+    What every label shares is dropped first (a `campaign:` prefix, the `/n1/b1` sentinel); the
+    budget is `limit` or the longest remaining label, whichever is smaller; labels that still
+    collide after the cut keep a longer middle, only those, until they differ.
+    """
+    labels = list(labels)
+    stripped = labels
+    if len(set(labels)) > 1:
+        prefixes = {m.group(0) if (m := re.match(r'[^:\s]+:', s)) else None for s in labels}
+        if len(prefixes) == 1 and None not in prefixes:
+            stripped = [s[len(next(iter(prefixes))):] for s in stripped]
+        if all(CASE_SENTINEL in s for s in stripped):
+            stripped = [s.replace(CASE_SENTINEL, '', 1) for s in stripped]
+    budget = min(limit, max((len(s) for s in stripped), default=1))
+    sizes = {s: budget for s in stripped}
+    while True:
+        cut = {}
+        for s in sizes:
+            cut.setdefault(short_label(s, sizes[s]), []).append(s)
+        clashes = [group for group in cut.values() if len(group) > 1]
+        if not clashes:
+            return [short_label(s, sizes[s]) for s in stripped]
+        for group in clashes:
+            for s in group:
+                sizes[s] = min(sizes[s] + 1, len(s))
+
+
 def dot_plot(title, cases, engines, values, panels, unit='ms'):
     """Cases (rows) x engines (markers) on a log value axis, one panel per entry of `panels`.
 
@@ -355,7 +387,7 @@ def dot_plot(title, cases, engines, values, panels, unit='ms'):
     """
     font = FONT['tick']
     row_h = 1.6 * font
-    labels = [short_label(c) for c in cases]
+    labels = short_labels(cases)
     lead_w = 0.62 * font * max((len(label) for label in labels), default=1) + 20
     top_pad, bottom = 24 + FONT['panel'], 80
     panel_h = top_pad + row_h * max(len(cases), 1) + bottom
