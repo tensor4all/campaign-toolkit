@@ -399,6 +399,11 @@ Throughput chart sets are one per `(dtype, order)` the chart config declares (`v
 the legacy `orders:` at `f64`), filed under `figures/throughput/<profile>/<dtype>-<order>/`
 (a single declared variant keeps the profile directory flat, as before), and each set's entry
 names its dataset in its `title` and carries the runs behind it in `revisions`.
+A row's time covers its whole batch, so a throughput point counts `batch * n^3` (times the
+family's coefficient), not one item; each batch extent is drawn as its own line and named in the
+legend and data table when a family has more than one (or the extent is not 1). A CSV with no
+`order` column has no order axis and matches any declared `(dtype, order)` variant; a missing
+`batch` column is one item.
 Every chart is drawn by `campaign_toolkit.charts`: log axes always carry minor ticks (2..9 times
 each decade), panels sit side by side (three to a row), the legend sits above the panels, and
 every tick and legend label is at least 12 px when the chart is shown 72rem wide (a test checks

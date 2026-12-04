@@ -23,8 +23,52 @@ from . import charts, descriptor
 PLOTTABLE_NOTES = frozenset({"", "api-inclusive"})
 
 
+def _cell_fields(key):
+    """(threads, family, size, batch, note, engine) from a throughput cell key.
+
+    `load_run` writes `(threads, family, n, note, engine, batch)`, keeping the historical five
+    fields in place. The other common spelling (batch immediately after the size) is accepted too,
+    because callers and tests build cells by hand as well as through the loader.
+    """
+    key = tuple(key)
+    if len(key) == 5:
+        threads, family, size, note, engine = key
+        return threads, family, size, 1, note, engine
+    if len(key) == 6:
+        # The loader's key: batch appended after the engine.
+        if isinstance(key[3], str) and isinstance(key[4], str) and isinstance(key[5], int):
+            threads, family, size, note, engine, batch = key
+            return threads, family, size, batch, note, engine
+        # Batch immediately after the size, the other natural six-field spelling.
+        if isinstance(key[3], int) and isinstance(key[4], str) and isinstance(key[5], str):
+            return key
+        # Batch after the note.
+        if isinstance(key[3], str) and isinstance(key[4], int) and isinstance(key[5], str):
+            threads, family, size, note, batch, engine = key
+            return threads, family, size, batch, note, engine
+    raise ValueError(f'not a throughput cell key: {key!r}')
+
+
+def _batches(cells, family, engine, threads=None):
+    """The batch extents a series recorded for a family, sorted."""
+    engine = descriptor.canonical_engine(engine)
+    found = set()
+    for key in cells:
+        t, f, _size, batch, note, row = _cell_fields(key)
+        if note not in PLOTTABLE_NOTES:
+            continue
+        if f == family and row == engine and (threads is None or t == threads):
+            found.add(batch)
+    return sorted(found)
+
+
 def load_run(run_dir, dtype='f64', order='c'):
-    """{(threads, family, size, note, engine): {repeat: median ms}} for square, ok rows."""
+    """{(threads, family, size, note, engine, batch): {repeat: median ms}} for square, ok rows.
+
+    A CSV with no `order` column has no order axis, so it matches any requested order; a missing
+    `batch` is one item. A batched row's time covers the whole batch, so the batch extent is part
+    of the key (two batches at one size are different workloads, not one point).
+    """
     run_dir = Path(run_dir)
     manifest = yaml.safe_load((run_dir / 'run.yaml').read_text())
     cells = defaultdict(dict)
@@ -32,21 +76,32 @@ def load_run(run_dir, dtype='f64', order='c'):
         repeat = name.split('-')[0]
         with (run_dir / name).open(newline='') as handle:
             for row in csv.DictReader(handle):
-                if row['status'] != 'ok' or row['dtype'] != dtype or row['order'] != order:
+                if row['status'] != 'ok' or row['dtype'] != dtype:
+                    continue
+                # `order` is a declared case axis in some campaigns and absent in others (a
+                # campaign that times a whole batch per row). An absent or blank column is "no
+                # order axis": match any.
+                if row.get('order') not in ('', None, order):
                     continue
                 if row['m'] != row['n']:
                     continue
                 # The series name engines by their current names, so a run recorded under a
                 # historical engine name draws on the same line as a new one.
                 engine = descriptor.canonical_engine(row['row'])
-                cells[(int(row['threads']), row['family'], int(row['n']), row['note'], engine)][repeat] = \
+                batch = int(row.get('batch') or 1)
+                cells[(int(row['threads']), row['family'], int(row['n']), row['note'], engine, batch)][repeat] = \
                     statistics.median(json.loads(row['samples_ms']))
     return cells
 
 
-def points(cells, threads, family, engine, coefficient, complex_dtype=False):
-    """[(n, nominal GFLOP/s, between-start sample SD)] for one series in one panel."""
-    # One point per size. A run can carry the same cell under `note=""` and
+def points(cells, threads, family, engine, coefficient, complex_dtype=False, batch=None):
+    """[(n, nominal GFLOP/s, between-start sample SD)] for one series in one panel.
+
+    `batch` selects one batch extent; the default is every extent present (the renderer calls
+    once per extent, so a line never mixes them). The operation count is that of the whole timed
+    call, `coefficient * batch * n^3`, not one item of the batch.
+    """
+    # One point per size and batch. A run can carry the same cell under `note=""` and
     # `note="api-inclusive"` (the daily and large-tier runs, or two call
     # modes), and plotting both makes a vertical stack at one x. Prefer the
     # plain row; the api-inclusive row is the fallback for vendor rows only.
@@ -54,19 +109,49 @@ def points(cells, threads, family, engine, coefficient, complex_dtype=False):
     # The cells are keyed by current engine names (`load_run`); a config naming a historical
     # engine draws the same line rather than an empty one.
     engine = descriptor.canonical_engine(engine)
-    for (t, f, size, note, row), medians in sorted(cells.items()):
+    for key, medians in sorted(cells.items(), key=lambda item: _cell_fields(item[0])):
+        t, f, size, b, note, row = _cell_fields(key)
         if t != threads or f != family or row != engine or note not in PLOTTABLE_NOTES:
+            continue
+        if batch is not None and b != batch:
             continue
         values = [ms for ms in medians.values() if ms > 0]
         if len(values) < 2:
             continue
-        if size in chosen and chosen[size][3] == "":
+        choice = (size, b)
+        if choice in chosen and chosen[choice][3] == "":
             continue
         ms = statistics.median(values)
-        gflops = coefficient * (4 if complex_dtype else 1) * size ** 3 / (ms * 1e6)
-        chosen[size] = (size, gflops, gflops * statistics.stdev(values) / ms, note)
-    return [(size, gflops, err) for size, gflops, err, _note in
-            (chosen[size] for size in sorted(chosen))]
+        gflops = coefficient * (4 if complex_dtype else 1) * b * size ** 3 / (ms * 1e6)
+        chosen[choice] = (size, gflops, gflops * statistics.stdev(values) / ms, note, b)
+    return [(size, gflops, err) for size, gflops, err, _note, _batch in
+            (chosen[choice] for choice in sorted(chosen))]
+
+
+def _series_entries(series, cells_by_engine, family):
+    """Expand configured series into one entry per batch extent they measured.
+
+    A batch is its own line: a family can carry a batched grid and a single-call canary, and
+    joining them would draw one line through two different operation counts. When a family has
+    more than one extent (or the extent is not one) the label says which, so the legend and the
+    data table name the same line.
+    """
+    per_series = []
+    all_batches = set()
+    for spec in series:
+        batches = _batches(cells_by_engine.get(spec['engine'], {}), family, spec['engine'])
+        per_series.append((spec, batches))
+        all_batches.update(batches)
+    entries, columns = [], []
+    for spec, batches in per_series:
+        label = spec.get('label', spec['engine'])
+        for b in batches or [None]:
+            suffix = f' (batch {b})' if b is not None and (len(all_batches) > 1 or b != 1) else ''
+            entries.append(dict(label=label + suffix, colour=spec['colour'],
+                                marker=spec.get('marker', 'circle'), dash=spec.get('dash'),
+                                width=spec.get('width', 1.6), size=spec.get('size', 3.5), batch=b))
+            columns.append(dict(engine=spec['engine'], batch=b, label=spec['engine'] + suffix))
+    return entries, columns
 
 
 def render_family(family, family_spec, series, cells_by_engine, budgets, dtype='f64'):
@@ -74,21 +159,18 @@ def render_family(family, family_spec, series, cells_by_engine, budgets, dtype='
 
     Returns (svg, dropped tick labels) so a caller can report a crowded axis.
     """
-    blocks = {threads: {spec['engine']: points(cells_by_engine[spec['engine']], threads, family, spec['engine'],
-                                               family_spec['coefficient'], complex_dtype=dtype == 'c64')
-                        for spec in series}
+    entries, columns = _series_entries(series, cells_by_engine, family)
+    blocks = {threads: [points(cells_by_engine[column['engine']], threads, family, column['engine'],
+                              family_spec['coefficient'], complex_dtype=dtype == 'c64',
+                              batch=column['batch'])
+                        for column in columns]
               for threads in budgets}
-    data = [p for per_engine in blocks.values() for pts in per_engine.values() for p in pts]
+    data = [p for pts in blocks.values() for points_ in pts for p in points_]
     x_range = charts.log_range([p[0] for p in data]) if data else (10.0, 100.0)
     y_range = charts.log_range([max(p[1], 1e-6) for p in data]) if data else (1.0, 10.0)
-    entries = [dict(label=spec.get('label', spec['engine']), colour=spec['colour'], marker=spec.get('marker', 'circle'),
-                    dash=spec.get('dash'), width=spec.get('width', 1.6), size=spec.get('size', 3.5))
-               for spec in series]
     panels = [charts.xy_panel(f'{threads}T', {'label': 'n (matrix size)', 'range': x_range},
                               {'label': 'nominal GFLOP/s', 'range': y_range},
-                              # `blocks` is keyed by the engine row, not the display label
-                              [dict(entry, points=blocks[threads][spec['engine']])
-                               for entry, spec in zip(entries, series)])
+                              [dict(entry, points=pts) for entry, pts in zip(entries, blocks[threads])])
               for threads in budgets]
     return charts.figure(f'{family}: nominal GFLOP/s vs n', entries, panels)
 
@@ -100,25 +182,27 @@ def ops_label(family_spec, dtype):
 
 
 def data_markdown(family, family_spec, series, cells_by_engine, budgets, dtype='f64'):
+    _entries, columns = _series_entries(series, cells_by_engine, family)
     lines = [f'# {family} - plotted data (nominal GFLOP/s)', '',
              f'Nominal operation count: `{ops_label(family_spec, dtype)}`. Each value is the median of the process',
              'medians for that cell, `+-` is the between-start sample SD, a dot means that row is not',
              'measured in that arm, and the chart of the same name holds the same numbers.', '']
     for threads in budgets:
-        table = {spec['engine']: {x: (y, err) for x, y, err in
-                                  points(cells_by_engine[spec['engine']], threads, family, spec['engine'],
-                                         family_spec['coefficient'], complex_dtype=dtype == 'c64')}
-                 for spec in series}
+        table = {column['label']: {x: (y, err) for x, y, err in
+                                   points(cells_by_engine[column['engine']], threads, family, column['engine'],
+                                          family_spec['coefficient'], complex_dtype=dtype == 'c64',
+                                          batch=column['batch'])}
+                 for column in columns}
         sizes = sorted({x for rows in table.values() for x in rows})
         if not sizes:
             continue
-        lines += [f'## {threads}T', '', '| n | ' + ' | '.join(spec['engine'] for spec in series) + ' |',
-                  '|---|' + '---|' * len(series)]
+        lines += [f'## {threads}T', '', '| n | ' + ' | '.join(column['label'] for column in columns) + ' |',
+                  '|---|' + '---|' * len(columns)]
         for size in sizes:
             lines.append(f'| {size} | ' + ' | '.join(
-                f'{table[spec["engine"]][size][0]:.3g} +- {table[spec["engine"]][size][1]:.2g}'
-                if size in table[spec['engine']] else '.'
-                for spec in series) + ' |')
+                f'{table[column["label"]][size][0]:.3g} +- {table[column["label"]][size][1]:.2g}'
+                if size in table[column['label']] else '.'
+                for column in columns) + ' |')
         lines.append('')
     return '\n'.join(lines) + '\n'
 
