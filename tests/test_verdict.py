@@ -5,6 +5,7 @@ The page tells its reader that a cell whose `±`, `W` or between-start range (th
 sentence in the cell's own unit, not only in the relative band.
 """
 import pathlib
+import statistics
 import sys
 import unittest
 
@@ -44,11 +45,15 @@ class Verdict(unittest.TestCase):
         # sum is 14.142, and each between-start range is 10. A 14.142 ms difference is inside
         # the sum (the median ± SD intervals overlap) but beyond both ranges, so only the sum
         # rule withholds it; 0.1 ms more clears every rule. The first assertion sits on the exact
-        # floating-point boundary (`difference <= sum`), not an approximate one. The earlier
-        # asymmetric case used a row whose range (200 ms) was itself larger than the difference,
-        # so #87's range rule would have withheld it for a second reason.
+        # floating-point boundary (`difference <= sum`); the assertion below makes that
+        # coincidence explicit rather than leaving it to the literal. The earlier asymmetric case
+        # used a row whose range (200 ms) was itself larger than the difference, so #87's range
+        # rule would have withheld it for a second reason.
         fork = [95.0, 105.0]                    # median 100, `±` 7.071, range 10
-        self.assertIs(verdict(fork, [109.14213562373095, 119.14213562373095]), False)
+        other = [109.14213562373095, 119.14213562373095]
+        self.assertEqual(abs(statistics.median(other) - statistics.median(fork)),
+                         statistics.stdev(fork) + statistics.stdev(other))
+        self.assertIs(verdict(fork, other), False)
         ratio, _, _ = verdict(fork, [109.24213562373095, 119.24213562373095])
         self.assertLess(ratio, 1)
 
@@ -63,6 +68,14 @@ class Verdict(unittest.TestCase):
     def test_the_forks_between_start_range_is_checked_too(self):
         # Mirror: the row whose starts disagree is the fork, not the compared row.
         self.assertIs(verdict([1.5, 2.5], [1.0, 1.0]), False)       # fork range 1 == diff 1
+
+    def test_the_w_rule_takes_precedence_over_the_range_rule(self):
+        # A cell can fail both: the other row's starts span 1.2 ms around median 2 (range > the
+        # 1 ms difference), and a row's W is 1.5. `?` (rerun) is the more actionable marker, so
+        # the W rule is tested first; the range-only case (first assertion) returns `False`,
+        # which renders `·`.
+        self.assertIs(verdict([1.0, 1.0], [1.4, 2.6]), False)
+        self.assertEqual(verdict([1.0, 1.0], [1.4, 2.6], 1.5, 0.1), 'unresolved')
 
     def test_a_difference_inside_a_rows_between_start_range_is_not_a_verdict(self):
         # campaign-toolkit#87 (colmat-benchmark zen5 qr_factor/n64/b1 1T): the page printed `!` and
