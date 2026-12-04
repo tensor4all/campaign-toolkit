@@ -20,7 +20,7 @@ import sys
 
 import yaml
 
-from . import descriptor
+from . import allocation, descriptor
 from .campaign import below_timing_baseline, case_dims, load, provider_of, same_name
 
 
@@ -340,31 +340,72 @@ def harness_env_line(manifest):
         f"`{name}={value}`" if value is not None else f"`{name}` unset" for name, value in env.items())]
 
 
-def allocation_tag(manifest, threads):
+def allocation_from_sidecars(manifest, run_dir):
+    """The `threads.allocation` record the committed `<csv>.affinity` sidecars support.
+
+    A manifest recorded before the judge existed (#102) has no `threads.allocation`, but the harness
+    still wrote a sidecar beside every CSV. Rebuild the record from those files -- the row's thread
+    count from its CSV, the declaration from `threads.cpu_sets`, the NUMA layout from `host.numa` --
+    so an old dataset can be re-scored without re-measuring. None when no listed CSV has a sidecar.
+    """
+    threads = manifest["threads"]
+    if threads.get("pinned") is False or not threads.get("cpu_sets"):
+        return None
+    cells_by_threads = {}
+    found = False
+    for name in manifest.get("result_files") or []:
+        path = pathlib.Path(run_dir) / name
+        sidecar = allocation.read_sidecar(path)
+        if sidecar is not None:
+            found = True
+        try:
+            with open(path) as handle:
+                first = next(csv.DictReader(handle), None)
+        except OSError:
+            first = None
+        if not first or not first.get("threads"):
+            continue
+        cells_by_threads.setdefault(int(first["threads"]), []).append(sidecar)
+    if not found:
+        return None
+    # An old manifest does not say which placement its profile required. The sidecars do say what
+    # each cell was; when all of them agree, that is the placement the dataset exercised. Rows that
+    # disagree keep their per-row finding, and an absent placement stays the schema's default.
+    placements = {cell.get("placement") for cells in cells_by_threads.values()
+                  for cell in cells if cell and cell.get("placement") in allocation.PLACEMENTS}
+    required = next(iter(placements)) if len(placements) == 1 else "allocated"
+    numa = (manifest.get("host") or {}).get("numa") or {}
+    return allocation.judge(threads["cpu_sets"], cells_by_threads, numa.get("cpulists"), required)
+
+
+def allocation_tag(manifest, threads, allocation_record=None):
     """`, declared` / `, allocated` (and `, UNVERIFIED`/`, MISMATCH`) after a section's CPU set (#172)."""
-    allocation = manifest["threads"].get("allocation")
-    if not allocation:
+    allocation_record = allocation_record or manifest["threads"].get("allocation")
+    if not allocation_record:
         return ""
-    row = allocation["rows"].get(str(threads))
+    row = allocation_record["rows"].get(str(threads))
     if row is None or row["problems"]:
         return f", {(row or {}).get('placement') or 'unverified'} - NOT AS DECLARED"
     return f", {row['placement']}, verified in the measured process"
 
 
-def allocation_lines(manifest):
+def allocation_lines(manifest, run_dir=None, allocation_record=None):
     """The page lines for `threads.allocation`: per row, who named the CPUs, what the measured process
     reported, the per-node counts, and a warning for every row whose allocation is not its declaration.
-    A manifest without the field says that its CPU sets are claims nobody read back."""
-    allocation = manifest["threads"].get("allocation")
-    if not allocation:
+    A manifest without the field reads the committed sidecars when `run_dir` is given; otherwise it says
+    that its CPU sets are claims nobody read back."""
+    allocation_record = allocation_record or manifest["threads"].get("allocation")
+    if not allocation_record and run_dir is not None:
+        allocation_record = allocation_from_sidecars(manifest, run_dir)
+    if not allocation_record:
         if manifest["threads"].get("pinned") is False:
             return []
         return ["- CPU allocation: **not recorded** - the CPU sets above are the declared ones, "
                 "never read back from the measured process"]
-    out = [f"- CPU allocation: read from {allocation['source']}; **declared** = the wrapper pinned the "
+    out = [f"- CPU allocation: read from {allocation_record['source']}; **declared** = the wrapper pinned the "
            f"process to the profile's list, **allocated** = the scheduler placed it and the list is its "
            f"answer"]
-    for key, row in sorted(allocation["rows"].items(), key=lambda kv: int(kv[0])):
+    for key, row in sorted(allocation_record["rows"].items(), key=lambda kv: int(kv[0])):
         flag = "  **WARNING: " + "; ".join(row["problems"]) + "**" if row["problems"] else ""
         out.append(f"  - {key}T: **{row.get('placement') or 'unverified'}**, process allowed "
                    f"`{row['recorded'] or '-'}` ({row.get('recorded_count') or 0} CPUs"
@@ -372,7 +413,7 @@ def allocation_lines(manifest):
                    + f", {row['cells']} cell(s) reported)"
                    + ("; matches the declaration" if row["matches_declaration"] and not row["problems"] else "")
                    + flag)
-    required = allocation.get("required_placement")
+    required = allocation_record.get("required_placement")
     if required == "allocated":
         out.append("- CPU placement of this dataset: **(a) allocated** - every row was launched through the "
                    "site's placement (`srun -c <threads>`); the CPU set printed is the scheduler's answer.")
@@ -380,7 +421,7 @@ def allocation_lines(manifest):
         out.append("- CPU placement of this dataset: **(b) declared set** - the wrapper pinned each row to "
                    "the profile's list; the site did not allocate it, and the set is a claim this harness "
                    "enforced and read back.")
-    if not allocation["ok"]:
+    if not allocation_record["ok"]:
         out.append("  - **This run measured something other than its labels; it is not published.**")
     return out
 
@@ -456,6 +497,10 @@ def render(manifest, suite, rows, run_dir):
         # the page publishes none and says so (the group is told apart from a measured one).
         rows = [r for r in rows if (r['regime'], int(r['threads'])) not in thin_groups(manifest)]
     best, skipped, within, series = best_per_case(rows, manifest['timing_policy'])
+    # A manifest from before the allocation judge (#102) can still be scored from the sidecars the
+    # harness committed beside its CSVs, on the header line and on every section's CPU set.
+    allocation_record = (manifest["threads"].get("allocation")
+                         or allocation_from_sidecars(manifest, run_dir))
     # A run with no CPU outside the measured L3 domains (a node measured whole, or a host with a
     # single L3 domain) was recorded from the measured cores themselves. Its idle gate still ran,
     # but it sampled cores the recorder shares, and the observer audit had no side to audit, so
@@ -589,7 +634,7 @@ def render(manifest, suite, rows, run_dir):
         "- CPU sets: " + ", ".join(f"{t}T -> `{c}`"
                                    for t, c in sorted(manifest["threads"]["cpu_sets"].items(),
                                                       key=lambda kv: int(kv[0]))),
-        *allocation_lines(manifest),
+        *allocation_lines(manifest, run_dir, allocation_record),
         "",
         *(narrowed_note + [""] * bool(narrowed_note) + verify_note.splitlines() if not v2 else [
             ('Every verified cell matches a successful verification census, including operation '
@@ -679,7 +724,7 @@ def render(manifest, suite, rows, run_dir):
                         continue
                     out.append(f"## {section} "
                                f"(CPU {manifest['threads']['cpu_sets'].get(str(threads), '?')}"
-                               f"{allocation_tag(manifest, threads)})")
+                               f"{allocation_tag(manifest, threads, allocation_record)})")
                     out.append("")
                     if broke:
                         out += [f"**Incomplete: process set(s) "
