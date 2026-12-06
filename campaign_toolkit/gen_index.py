@@ -133,6 +133,12 @@ def _unique(items):
     return out
 
 
+def boost_on(manifest):
+    """True when the run was recorded with CPU boost on (`host.power.cpufreq_boost: '1'`)."""
+    power = (manifest.get("host") or {}).get("power") or {}
+    return str(power.get("cpufreq_boost")) == "1"
+
+
 def collect():
     """The published pages, plus the declared cells.
 
@@ -190,7 +196,7 @@ def collect():
                     date=m["timestamp"][:10], timestamp=m["timestamp"],
                     coverage=coverage_of(suite, m),
                     status=status, behind=distance, stale_after=suite["stale_after"],
-                    below_baseline=below_timing_baseline(m),
+                    below_baseline=below_timing_baseline(m), boost_on=boost_on(m),
                     page=rel, unattributed=source is None, run_dir=mf.parent,
                     sort_key=(m["timestamp"], m["library"]["commit"][:12], upstream.get("commit", "")[:12]),
                 )
@@ -221,7 +227,7 @@ def collect():
             upstream_ref=upstream.get("ref") or "", version=m["library"].get("version"),
             upstream_version=upstream.get("version"), date=m["timestamp"][:10], timestamp=m["timestamp"],
             coverage="suite-removed", status="retired", behind=None, stale_after=None,
-            below_baseline=below_timing_baseline(m),
+            below_baseline=below_timing_baseline(m), boost_on=boost_on(m),
             page=rel, unattributed=source is None, run_dir=mf.parent, retired=True,
             sort_key=(m["timestamp"], m["library"]["commit"][:12], upstream.get("commit", "")[:12]),
         )
@@ -380,6 +386,9 @@ def _row(r, dual, profile_mark=""):
         # Not a currency state, so it does not replace `status`: a page can be current and still
         # not comparable with the pages that met the frozen timing settings.
         status += f"; **not comparable with the timing baseline** ({'; '.join(r['below_baseline'])})"
+    if r.get('boost_on'):
+        # Independent of currency and of the timing baseline, so it is appended, never substituted.
+        status += "; **boost-on** (CPU boost was enabled: not comparable with boost-off pages)"
     return (f"| `{r['suite']}` | `{r['profile']}`{profile_mark} | {vendor} | {revision} | "
             f"{r['version'] or '-'} | {r['date']} | {r['coverage']} | {status} | {page_link} |")
 
@@ -394,6 +403,15 @@ def baseline_note(rows):
             f"priming or fewer repetitions than the campaign's frozen {baseline['prime_ms']} ms /",
             f"{baseline['reps']} reps{reference}: too little priming reads a few percent fast, so its",
             "cells are compared only with runs recorded the same way, never with the other pages here."]
+
+
+def boost_note(rows):
+    """The index's sentence on rows recorded with CPU boost on, when there are any."""
+    if not any(r.get('boost_on') for r in rows if r):
+        return []
+    return ["A `status` marked **boost-on** is a page recorded with `cpufreq_boost` enabled: clocks",
+            "float above the campaign's fixed-frequency setting, so its cells are compared only with",
+            "other boost-on runs, never with the boost-off pages here."]
 
 
 def _references_lines(references, generated, dual):
@@ -466,6 +484,7 @@ def render(pages, declared, references, generated, resolved=None):
         "subset, and `declaration-changed` when the declaration itself changed after the",
         "measurement. A partial or declaration-changed page never displaces a full-coverage one.",
         *baseline_note([cell["page"] for cell in current]),
+        *boost_note([cell["page"] for cell in current]),
     ]
     return "\n".join(out).rstrip("\n") + "\n"
 
@@ -510,6 +529,7 @@ def render_history(pages, declared, references, generated, resolved=None):
         out += [_row(r, dual) for r in sorted(rows, key=lambda r: (r["suite"], r["profile"], r["vendor"] or ""))]
         out.append("")
     out += baseline_note(history)
+    out += boost_note(history)
     return "\n".join(out).rstrip("\n") + "\n"
 
 

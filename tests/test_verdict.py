@@ -257,6 +257,16 @@ class BelowTimingBaseline(unittest.TestCase):
                       '(priming 100 ms < 250 ms; 3 reps < 5) |', line)
         self.assertIn('| current |', gen_index._row(dict(row, below_baseline=[]), dual=False))
 
+    def test_the_index_marks_boost_on_rows(self):
+        from campaign_toolkit import gen_index
+        row = dict(suite='s', profile='p', vendor='mkl', commit='a' * 12, version='1', date='d',
+                   coverage='full', status='current', page=None, below_baseline=[])
+        self.assertTrue(gen_index.boost_on({'host': {'power': {'cpufreq_boost': '1'}}}))
+        self.assertFalse(gen_index.boost_on({'host': {'power': {'cpufreq_boost': '0'}}}))
+        self.assertFalse(gen_index.boost_on({}))
+        self.assertIn('| current; **boost-on** (', gen_index._row(dict(row, boost_on=True), dual=False))
+        self.assertIn('| current |', gen_index._row(dict(row, boost_on=False), dual=False))
+
 
 class HarnessEnvironment(unittest.TestCase):
     def test_the_recorded_variables_are_printed(self):
