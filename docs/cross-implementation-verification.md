@@ -30,6 +30,11 @@ h = splitmix64(i * 0x9E3779B97F4A7C15)
 w = (h >> 11) * 2^-53
 ```
 
+`splitmix64(x)` is the standard generator step from state `x` (`z = x + 0x9E3779B97F4A7C15`, then
+the two xor-shift-multiply rounds with `0xBF58476D1CE4E5B9` and `0x94D049BB133111EB`, all mod 2^64);
+`splitmix64(0) = 0xE220A8397B1DCDAF`. `campaign_toolkit/diagnostics.py` is the reference
+implementation (weights, the four scalars, the agreement rule, `compare_csvs`).
+
 The constants and the shift are part of the contract: every arm must produce the same `w_i` for
 the same `i`, or the comparison is meaningless. Position matters here precisely because these
 benchmarks are about strides, layouts, batch axes and transposes - a plain `sum` is invariant
@@ -79,7 +84,7 @@ cross-language comparison needs.
 
 ## Test the contract itself
 
-`tests/test_toolkit.py` carries a unit test: two fake arms whose outputs differ by a permutation
+`tests/test_diagnostics.py` carries a unit test: two fake arms whose outputs differ by a permutation
 must agree on `sum` and `sum_sq` and disagree on `weighted`. A contract that cannot fail is not a
 check.
 
