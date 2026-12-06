@@ -546,13 +546,25 @@ def render(manifest, suite, rows, run_dir):
                       + (" and had to succeed" if v2 else "")
                       + ", but no verification checked them; a population the grid does not name "
                       "was verified at every shape."] if narrowed_n else [])
+    # `verify.threads` (#28): the verify ran at one budget; the cells at the other measured budgets
+    # were timed without it, and the page says which, whatever the shapes were.
+    grid_threads = ((manifest.get("verification") or {}).get("grid") or {}).get("threads")
+    timed_only_threads = ([str(t) for t in manifest["threads"]["counts"] if str(t) != str(grid_threads)]
+                          if grid_threads is not None else [])
+    if timed_only_threads:
+        narrowed_note.append(
+            f"Verification ran at {grid_threads}T only (`verification.grid.threads`): cells at "
+            f"{', '.join(t + 'T' for t in timed_only_threads)} were timed"
+            + (" and had to succeed" if v2 else "")
+            + ", but no verification checked them at that budget.")
     # from the merged `report`, so `aliases.report` can restore a pre-rename verify note too
     verify_note = (report.get("verify_note") or descriptor.DEFAULT_VERIFY_NOTE).replace(
         "{binary}", d.measured["binary"])
-    if narrowed_n:
+    if narrowed_n or timed_only_threads:
         # The campaign's note describes the pass; on a narrowed run its "every row ... on the same
         # grid" opening would contradict the line above it, so it is scoped to the verified shapes.
-        verify_note = (verify_note.replace("Every row below passed", "Every row below at a verified shape passed")
+        verify_note = (verify_note.replace("Every row below passed", "Every row below at a verified "
+                                            + ("shape" if narrowed_n else "budget") + " passed")
                        .replace(" on the same grid", "").replace("\non the same grid", "\n"))
     out = [
         f"# `{manifest['suite_id']}` on `{manifest['target_profile']}`",
@@ -659,7 +671,7 @@ def render(manifest, suite, rows, run_dir):
         "",
         *(narrowed_note + [""] * bool(narrowed_note) + verify_note.splitlines() if not v2 else [
             ('Every verified cell matches a successful verification census, including operation '
-             'variants.' if narrowed_n else
+             'variants.' if narrowed_n or timed_only_threads else
              'Every timed cell matches a successful verification census, including operation variants.'),
             *narrowed_note,
             'Each cell is median of process medians ± sample SD of those medians; W is the median',

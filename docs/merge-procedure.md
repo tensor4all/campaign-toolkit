@@ -47,7 +47,7 @@ Declare the target and guard grids from the changed paths before the runs: the a
 every declared shape, dtype, order and thread budget, the target cells, and two or three collateral
 cells of families the change cannot reach.
 
-1. Build and verify before timing; the recorder holds one campaign-level lock across build, verify
+1. Build and verify before timing (a suite may declare `verify: {threads, n}` so the verify runs once, at one budget, over a stated grid; the page then says what was only timed - see `docs/cross-implementation-verification.md`); the recorder holds one campaign-level lock across build, verify
    and timing, so nothing else builds or measures meanwhile.
 2. Record the baseline at `main` and the candidate at the branch head, interleaved in time, with the
    campaign's frozen policy.

@@ -293,10 +293,15 @@
     "verify": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The shapes the untimed verify runs on; narrowed, never widened. Every timed budget is still verified.",
+      "description": "The grid the untimed verify runs on; narrowed, never widened. Without this block the verify covers every population at every thread budget. With `threads`, one verify per population runs at that single budget and the run states which budgets were only timed.",
       "properties": {
         "n": {
           "type": "array"
+        },
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The one thread budget the verify runs at; must be one of the measured budgets."
         }
       }
     }

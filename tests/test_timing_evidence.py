@@ -336,6 +336,46 @@ class TimingEvidenceTest(unittest.TestCase):
                               for engine in order for note in notes])
         return manifest
 
+    def test_a_verify_at_one_budget_leaves_the_other_budgets_timed_only(self):
+        # #28: one verify at 2 threads; the 1T cells are timed and must succeed, nothing more.
+        manifest = copy.deepcopy(self.manifest)
+        manifest['threads'] = {'counts': [1, 2]}
+        manifest['verification'] = {'grid': {'threads': 2}}
+        manifest['verification_files'] = ['verify-small-2t.csv']
+        manifest['result_files'] = [f'run{i}-small-{t}t.csv' for i in range(3) for t in (1, 2)]
+
+        def row(engine, threads, **extra):
+            return (dict(zip(timing_evidence.BASE,
+                             ('small', 'mul', 'f64', 'c', '2', '2', '', '1', engine, str(threads))))
+                    | {'note': 'block', 'status': 'ok', 'samples_ms': '', 'total_ms': '',
+                       'per_item_us': '', 'rayon_threads': str(threads),
+                       'vendor_threads': str(threads)} | extra)
+
+        self.write('verify-small-2t.csv', [row(e, 2) for e in self.engines])
+        for repeat in range(3):
+            order = self.engines[repeat:] + self.engines[:repeat]
+            timed = {'samples_ms': json.dumps([1 + repeat, 3 + repeat]),
+                     'total_ms': str(2 + repeat), 'per_item_us': str((2 + repeat) * 1000)}
+            for t in (1, 2):
+                self.write(f'run{repeat}-small-{t}t.csv', [row(e, t, **timed) for e in order])
+        self.validate(manifest)
+        # A census at a budget other than the declared one is not the check the run claims.
+        wrong = copy.deepcopy(manifest)
+        wrong['verification']['grid']['threads'] = 1
+        with self.assertRaisesRegex(ValueError, 'declared run grid'):
+            self.validate(wrong)
+        unknown = copy.deepcopy(manifest)
+        unknown['verification']['grid']['threads'] = 8
+        with self.assertRaisesRegex(ValueError, 'not a measured budget'):
+            self.validate(unknown)
+        # The timed-only budget must still succeed.
+        skipped = self.rows('run0-small-1t.csv')
+        skipped[0]['status'] = 'skipped'
+        skipped[0]['samples_ms'] = ''
+        self.write('run0-small-1t.csv', skipped)
+        with self.assertRaisesRegex(ValueError, 'missing, unexpected or status-changed'):
+            self.validate(manifest)
+
     def test_an_unverified_shape_is_compared_on_its_base_cell_not_on_a_guessed_note(self):
         # The checked n=2 emits a plain and an `api-inclusive` row; the unchecked n=4 emitting only
         # the plain row is still a complete run. Copying the checked shape's notes onto n=4 would

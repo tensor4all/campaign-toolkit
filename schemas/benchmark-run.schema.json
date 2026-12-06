@@ -895,6 +895,22 @@
       "properties": {
         "grid": {
           "type": "object"
+        },
+        "threads": {
+          "type": "integer",
+          "description": "The one thread budget the verify ran at; cells at the other budgets were timed only."
+        },
+        "populations": {
+          "type": "array",
+          "description": "Per covered population, the shapes the verify actually ran.",
+          "items": {"type": "object"}
+        },
+        "timed_only": {
+          "type": "array",
+          "description": "Declared shapes that were timed in some population without being verified there."
+        },
+        "status": {
+          "enum": ["clean"]
         }
       }
     }
