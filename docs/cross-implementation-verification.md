@@ -97,8 +97,25 @@ verify:
 
 The block **narrows** the declared grid - the recorder refuses a value the declaration itself does
 not cover - and the validator compares the census with the cells the run claims to have checked
-rather than with the whole timing grid. Only the shape axis can be narrowed: a timed cell at a
-budget the verify skipped would be an unchecked number on a page, so `verify.threads` is refused
-outright. A population the block does not name (a canary with one shape) keeps its own. `run.yaml` records the grid under
-`verification.grid`, so a page can say what was checked instead of implying it checked everything.
-Leaving the block out keeps the old behaviour, which is what every campaign did before.
+rather than with the whole timing grid. A population the block does not name (a canary with one
+shape) keeps its own shapes.
+
+`verify.threads` names **one** thread budget (it must be one of the measured budgets). The
+recorder then runs one verify per population at that budget instead of one per budget; the widest
+budget covers the most threaded code paths. The cells at the other budgets are timed only: they
+must still appear and succeed, but nothing checked them, and the page says so
+("Verification ran at 8T only ... cells at 1T, 4T were timed ... but no verification checked them").
+This replaces the earlier rule that refused `verify.threads`: an unchecked number on a page is
+acceptable when the page states it, and not acceptable when it is implied to be checked.
+
+```yaml
+verify:
+  threads: 8
+  n: ["32", "64", "512"]
+```
+
+`run.yaml` records what was verified under `verification`: `grid` (the declaration), `threads`,
+`populations` (the shapes each population's verify ran), `timed_only` (declared shapes no verify
+covered) and `status: clean`. The census CSVs stay in `verification_files`. The `verify.families`
+axis proposed in #28 is not implemented. Leaving the block out keeps the old behaviour, which is
+what every campaign did before.

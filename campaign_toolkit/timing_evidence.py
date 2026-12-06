@@ -94,6 +94,12 @@ def validate(manifest, run_dir):
     grid = (manifest.get('verification') or {}).get('grid') or {}
     narrowed = {str(v) for v in grid.get('n', [])}
     checked = expected
+    # `verify.threads`: one verify budget; the cells at the other budgets are timed only (#28).
+    verify_budget = grid.get('threads')
+    if verify_budget is not None:
+        if str(verify_budget) not in {str(t) for t in manifest['threads']['counts']}:
+            raise ValueError('verification.grid.threads is not a measured budget')
+        checked = {k for k in expected if k[BASE.index('threads')] == str(verify_budget)}
     if narrowed:
         # The recorder narrows a population only if the narrowed shapes name some of it; a
         # population the grid does not name keeps its own (a canary with one shape), so the same
@@ -102,7 +108,7 @@ def validate(manifest, run_dir):
         for k in expected:
             by_regime.setdefault(k[0], set()).add(k[BASE.index('n')])
         checked = {
-            k for k in expected
+            k for k in checked
             if k[BASE.index('n')] in narrowed
             or not (by_regime[k[0]] & narrowed)
         }

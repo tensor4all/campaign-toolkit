@@ -9,7 +9,8 @@ Order matters and is enforced here:
    would let a second recorder build another revision during this one;
 2. the harness is built out of the measured checkout (or this repository, when
    the campaign owns the harness), into a target directory keyed by revision;
-3. the harness's `verify` runs over every population and thread budget before any
+3. the harness's `verify` runs over every population and thread budget (or, when the suite
+   declares `verify.threads`, once per population at that one budget) before any
    timing, and a mismatch aborts the run (nothing is published from an
    unverified run);
 4. each measurement goes through the pinned, idle-checked protocol script;
@@ -1174,22 +1175,28 @@ def main(argv=None, root=None):
     # whole declared grid, which is what every campaign did before.
     verify_grid = suite.get("verify") or {}
     declared_n = {str(n) for population in covered for n in population["n"]}
-    if "threads" in verify_grid:
-        sys.exit("ERROR: verify.threads would publish a budget nothing verified; a check may "
-                 "narrow the shapes it runs on, not the budgets, because a timed cell at a "
-                 "budget the verify skipped is an unchecked number")
+    # `verify.threads` names the one budget the verify runs at (#28): correctness does not need
+    # every measured budget, and the widest one covers the most threaded code paths. The cells at
+    # the other budgets are timed only, and the run records and prints that.
+    verify_budget = verify_grid.get("threads")
+    if verify_budget is not None and str(verify_budget) not in {str(t) for t in threads}:
+        sys.exit(f"ERROR: verify.threads is {verify_budget}, which is not a measured budget "
+                 f"({', '.join(str(t) for t in threads)}); a check cannot run at a budget the run "
+                 f"does not measure")
     narrow_n = {str(v) for v in verify_grid.get("n", [])}
     if narrow_n:
         unknown = narrow_n - declared_n
         if unknown:
             sys.exit(f"ERROR: verify.n names {sorted(unknown)}, which the declaration does not "
                      f"cover; a check may narrow the grid, never widen it")
-    verify_threads = threads
+    verify_threads = [t for t in threads if str(t) == str(verify_budget)] if verify_budget is not None else threads
+    verified_n = []
     for population in covered:
         # A population the narrowed grid does not name keeps its own shapes: a canary with one shape
         # is not what the narrowing is for, and an empty list would ask the harness for no shape at
         # all (`invalid shape ""`).
         population_n = ([n for n in population["n"] if str(n) in narrow_n] or list(population["n"]))
+        verified_n.append({"regime": population["regime"], "shapes": [str(n) for n in population_n]})
         for t in verify_threads:
             stem = f"verify-{population['regime']}-{t}t"
             out = run_dir / f"{stem}.txt"
@@ -1380,7 +1387,15 @@ def main(argv=None, root=None):
         "providers": providers_for(engines, identity,
                                    lock_providers(pathlib.Path(pin[pin_env["dir"]]) / "Cargo.lock"),
                                    external),
-        **({"verification": {"grid": verify_grid}} if verify_grid else {}),
+        **({"verification": {
+            "grid": verify_grid,
+            **({"threads": int(verify_budget)} if verify_budget is not None else {}),
+            "populations": verified_n,
+            "timed_only": sorted({str(n) for population in covered for n in population["n"]}
+                                 - {str(n) for v in verified_n for n in v["shapes"]},
+                                 key=lambda v: [int(x) if x.isdigit() else 0 for x in v.split("x")]),
+            "status": "clean",
+        }} if verify_grid else {}),
         "invalidated_by": suite.get("invalidated_by", d.default_invalidated_by),
         "result_files": [pathlib.Path(c).name for c in csvs],
         **({"failed_cells": failed_cells} if failed_cells else {}),

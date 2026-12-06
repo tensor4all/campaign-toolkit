@@ -1176,6 +1176,21 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertNotIn('Verification was narrowed', report)
         self.assertIn('passed `fixturebench verify` on the same grid', report)
 
+    def test_a_verify_at_one_budget_is_stated_on_the_page(self):
+        # #28: the page must not say every row passed verify when only one budget was verified.
+        run = self.root / RUN_A_REL
+        manifest = yaml.safe_load((run / 'run.yaml').read_text())
+        manifest['threads']['counts'] = [1, 2]
+        manifest['threads']['cpu_sets'] = {'1': '0', '2': '0-1'}
+        manifest['verification'] = {'grid': {'threads': 2}}
+        (run / 'run.yaml').write_text(yaml.safe_dump(manifest, sort_keys=False))
+        self.assertEqual(report_run.main(['--run-dir', str(run)], root=self.root), 0)
+        report = (run / 'report.md').read_text()
+        self.assertIn('Verification ran at 2T only', report)
+        self.assertIn('cells at 1T were timed', report)
+        self.assertNotIn('on the same grid', report)
+        self.assertIn('Every row below at a verified budget passed', report)
+
     def test_spanning_domains_warns_instead_of_refusing(self):
         with mock.patch.object(record_run, 'l3_domain', return_value={4, 5, 6, 7, 16, 17, 18, 19}):
             with mock.patch('sys.stderr', new_callable=io.StringIO) as quiet:
