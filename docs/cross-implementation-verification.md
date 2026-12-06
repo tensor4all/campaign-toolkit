@@ -8,7 +8,9 @@ against torch - the rows live in different processes and that comparison does no
 
 This document is the contract for the substitute. It is what the Julia arms
 (`cpueinsum-benchmark#3`) and the torch arm (`tlinalg-benchmark#17`) will emit, and what
-`campaign-toolkit#29` implements.
+`campaign-toolkit#29` is for. The toolkit has the reference implementation and the comparison
+(below); the recorder does not call them yet - it reads no other arm's `verify-*.csv` and records
+no `verification.diagnostics` - so until it does, no page may claim a cross-implementation check.
 
 ## The five columns
 
@@ -30,6 +32,17 @@ h = splitmix64(i * 0x9E3779B97F4A7C15)
 w = (h >> 11) * 2^-53
 ```
 
+`splitmix64(x)` is the standard generator step from state `x` (`z = x + 0x9E3779B97F4A7C15`, then
+the two xor-shift-multiply rounds with `0xBF58476D1CE4E5B9` and `0x94D049BB133111EB`, all mod 2^64);
+`splitmix64(0) = 0xE220A8397B1DCDAF`. `campaign_toolkit/diagnostics.py` is the reference
+implementation (weights, the four scalars, the agreement rule, `compare_csvs`).
+
+`compare_csvs` matches two arms' cells by key columns (`regime family dtype order m n k batch
+threads` by default) and reports, per cell, `status` (in one file only, or not `ok`),
+`malformed:<name>` (a diagnostic that is absent, blank or not a number - reported, never raised)
+or the name of every value that disagrees. A file whose header lacks a key column, or that has
+two rows for one cell, is refused: either would merge distinct cells and lose their disagreements.
+
 The constants and the shift are part of the contract: every arm must produce the same `w_i` for
 the same `i`, or the comparison is meaningless. Position matters here precisely because these
 benchmarks are about strides, layouts, batch axes and transposes - a plain `sum` is invariant
@@ -41,7 +54,7 @@ under exactly the mistakes the benchmarks are looking for.
 |a - b| / max(|a|, |b|, 1) <= 1e-9      for each of the four values
 ```
 
-Any disagreement fails the verify, and the recorder names the value and the cell. The `1` in the
+Any disagreement fails the verify, and the comparison names the value and the cell. The `1` in the
 denominator keeps a near-zero value from making the tolerance infinite.
 
 ## The full comparison, for small outputs
@@ -79,7 +92,7 @@ cross-language comparison needs.
 
 ## Test the contract itself
 
-`tests/test_toolkit.py` carries a unit test: two fake arms whose outputs differ by a permutation
+`tests/test_diagnostics.py` carries a unit test: two fake arms whose outputs differ by a permutation
 must agree on `sum` and `sum_sq` and disagree on `weighted`. A contract that cannot fail is not a
 check.
 
