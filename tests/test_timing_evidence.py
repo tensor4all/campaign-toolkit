@@ -65,6 +65,37 @@ class TimingEvidenceTest(unittest.TestCase):
     def validate(self, manifest=None):
         timing_evidence.validate(manifest or self.manifest, self.root)
 
+    def test_a_declared_omission_is_evidence_and_validates(self):
+        # The suite declares a cell omitted, so the harness writes one `skipped` row carrying the
+        # reason instead of running it. That row is declared evidence, not a gap: the run must
+        # validate, and the row must be the only thing recorded for that cell.
+        self.manifest['harness_env'] = {
+            'FBENCH_CELL_OMIT': "mul|2|1|candidate=declared not run: synthetic"
+        }
+        omitted = dict(zip(timing_evidence.BASE,
+                           ('small', 'mul', 'f64', 'c', '2', '2', '', '1', 'candidate', '1')))
+        for name in self.manifest['result_files']:
+            # The rotation still records the engine; only the cell becomes one `skipped` row.
+            rows, seen = [], False
+            for row in self.rows(name):
+                if row['row'] != 'candidate':
+                    rows.append(row)
+                elif not seen:  # one `skipped` row per omitted cell, whatever variants it had
+                    seen = True
+                    rows.append(omitted | {'note': "omitted by the suite's declaration: synthetic",
+                                           'status': 'skipped', 'samples_ms': '', 'total_ms': '',
+                                           'per_item_us': '', 'rayon_threads': '1',
+                                           'vendor_threads': '1'})
+            self.write(name, rows)
+        self.validate()
+
+    def test_a_declared_omission_that_is_not_one_skipped_row_is_rejected(self):
+        self.manifest['harness_env'] = {
+            'FBENCH_CELL_OMIT': "mul|2|1|candidate=declared not run: synthetic"
+        }
+        with self.assertRaisesRegex(ValueError, 'declared omission'):
+            self.validate()
+
     def test_complete_process_sets_preserve_variants(self):
         self.validate()
         self.assertEqual(timing_evidence.samples(self.rows('run0-small-1t.csv')[0], 2), [1, 3])
