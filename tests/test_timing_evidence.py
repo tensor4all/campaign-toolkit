@@ -484,3 +484,196 @@ class TimingEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'another process set'):
             self.validate(manifest)
         # the same variant in every process set is accepted: test_an_unverified_shape_may_carry_separately_timed_variants
+
+    def _omitted_unverified_fixture(self):
+        """A narrowed-verify v2 run matching colmat-benchmark#209 (full_piv_lu at 8192, lapack-* omitted)."""
+        engines = ['colmat', 'lapack-mkl']
+        reason = 'vendor full_piv_lu (?getc2, unblocked) at 8192 is not run'
+        manifest = {
+            **{name: {'commit': 'abc', 'dirty': False}
+               for name in ('library', 'harness', 'toolkit')},
+            'binary': {'path': '/synthetic/not-executed', 'sha256': '0' * 64},
+            'timing_policy': {'version': 2, 'statistic': 'median', 'repetitions': 2,
+                              'row_rotation_step': 1},
+            'run_spec': {'aa': 2, 'dtypes': ['f64'], 'order': ['f'], 'engines': engines,
+                         'populations': [{'regime': 'linalg-ohtaka', 'families': ['full_piv_lu'],
+                                          'n': ['4096', '8192'], 'batch': [1]}]},
+            'threads': {'counts': [128]},
+            'verification': {'grid': {'n': ['4096']}},
+            'verification_files': ['verify-linalg-ohtaka-128t.csv'],
+            'result_files': ['run0-linalg-ohtaka-128t.csv', 'run1-linalg-ohtaka-128t.csv'],
+            'harness_env': {'FBENCH_CELL_OMIT': f'full_piv_lu|8192|*|lapack-*={reason}'},
+        }
+
+        def row(n, engine, **extra):
+            return (dict(zip(timing_evidence.BASE,
+                             ('linalg-ohtaka', 'full_piv_lu', 'f64', 'f', n, n, '', '1', engine, '128')))
+                    | {'note': '', 'status': 'ok', 'samples_ms': '', 'total_ms': '',
+                       'per_item_us': '', 'rayon_threads': '128', 'vendor_threads': '128'} | extra)
+
+        self.write('verify-linalg-ohtaka-128t.csv', [row('4096', e) for e in engines])
+        for repeat, name in enumerate(manifest['result_files']):
+            order = engines[repeat:] + engines[:repeat]
+            timed = {'samples_ms': json.dumps([10 + repeat, 30 + repeat]),
+                     'total_ms': str(20 + repeat), 'per_item_us': str((20 + repeat) * 1000)}
+            rows = []
+            for n in ('4096', '8192'):
+                for engine in order:
+                    if n == '8192' and engine == 'lapack-mkl':
+                        rows.append(row(n, engine, status='skipped',
+                                        note=f"omitted by the suite's declaration: {reason}"))
+                    else:
+                        rows.append(row(n, engine, **timed))
+            self.write(name, rows)
+        return manifest
+
+    def test_a_declared_omission_skipped_row_passes_on_an_unverified_shape(self):
+        # colmat-benchmark#209: a skipped row declared in harness_env passes v2 validation;
+        # undeclared skips and missing numbers on ordinary rows still fail.
+        manifest = self._omitted_unverified_fixture()
+        self.validate(manifest)
+
+        # Removing the declaration makes the exact same skipped row fail validation.
+        undeclared = copy.deepcopy(manifest)
+        undeclared['harness_env']['FBENCH_CELL_OMIT'] = None
+        with self.assertRaisesRegex(ValueError, 'missing, unexpected or status-changed'):
+            self.validate(undeclared)
+
+        # The declaration omits lapack-* only: skipping colmat at the same cell is still refused.
+        name = 'run0-linalg-ohtaka-128t.csv'
+        original = self.rows(name)
+        wrong_engine = [r | ({'status': 'skipped', 'samples_ms': '', 'total_ms': '', 'per_item_us': '',
+                              'note': "omitted by the suite's declaration: fake"}
+                             if r['n'] == '8192' and r['row'] == 'colmat' else {}) for r in original]
+        self.write(name, wrong_engine)
+        with self.assertRaisesRegex(ValueError, 'missing, unexpected or status-changed'):
+            self.validate(manifest)
+
+        # An ordinary ok row missing its numbers without being declared skipped still fails clearly.
+        missing_samples = [r | ({'samples_ms': '', 'total_ms': '', 'per_item_us': ''}
+                                if r['n'] == '8192' and r['row'] == 'colmat' else {}) for r in original]
+        self.write(name, missing_samples)
+        with self.assertRaisesRegex(ValueError, 'missing raw samples'):
+            self.validate(manifest)
+
+        # A declared-omitted row must stay skipped without timing samples, and cannot be absent.
+        with_samples = [r | ({'samples_ms': '[1, 3]'}
+                             if r['n'] == '8192' and r['row'] == 'lapack-mkl' else {}) for r in original]
+        self.write(name, with_samples)
+        with self.assertRaisesRegex(ValueError, 'skipped row carries timing samples'):
+            self.validate(manifest)
+
+        dropped = [r for r in original if not (r['n'] == '8192' and r['row'] == 'lapack-mkl')]
+        self.write(name, dropped)
+        with self.assertRaisesRegex(ValueError, 'declared omission'):
+            self.validate(manifest)
+
+        measured_instead = [r | ({'status': 'ok', 'samples_ms': '[10, 30]', 'total_ms': '20',
+                                  'per_item_us': '20000'}
+                                 if r['n'] == '8192' and r['row'] == 'lapack-mkl' else {}) for r in original]
+        self.write(name, measured_instead)
+        with self.assertRaisesRegex(ValueError, 'declared omission'):
+            self.validate(manifest)
+
+        self.write(name, original)
+        self.validate(manifest)
+
+    def test_a_declared_omission_skipped_row_passes_on_a_checked_shape(self):
+        # Even when the omitted cell is in the verify census (carrying a different note or status),
+        # a declared omission passes when every timing process set records it as skipped.
+        manifest = copy.deepcopy(self.manifest)
+        manifest['harness_env'] = {'FBENCH_CELL_OMIT': 'mul|2|*|vendor=omitted for timing'}
+        omit_note = "omitted by the suite's declaration: omitted for timing"
+        for name in manifest['result_files']:
+            rows = []
+            seen_vendor = False
+            for r in self.rows(name):
+                if r['row'] == 'vendor':
+                    if not seen_vendor:
+                        seen_vendor = True
+                        rows.append(r | {'note': omit_note, 'status': 'skipped',
+                                         'samples_ms': '', 'total_ms': '', 'per_item_us': ''})
+                else:
+                    rows.append(r)
+            self.write(name, rows)
+        self.validate(manifest)
+
+        # Without the declaration, the census mismatch is still refused.
+        undeclared = copy.deepcopy(manifest)
+        undeclared.pop('harness_env')
+        with self.assertRaisesRegex(ValueError, 'missing, unexpected or status-changed'):
+            self.validate(undeclared)
+
+        # Inconsistent omission notes across process sets are refused.
+        run1 = self.rows('run1-small-1t.csv')
+        changed = [r | ({'note': 'different note'} if r['row'] == 'vendor' else {}) for r in run1]
+        self.write('run1-small-1t.csv', changed)
+        with self.assertRaisesRegex(ValueError, 'another process set'):
+            self.validate(manifest)
+        self.write('run1-small-1t.csv', run1)
+
+        # When the verify census itself also recorded the omission as skipped, validation passes too.
+        census = []
+        seen_vendor = False
+        for r in self.rows('verify-small-1t.csv'):
+            if r['row'] == 'vendor':
+                if not seen_vendor:
+                    seen_vendor = True
+                    census.append(r | {'note': omit_note, 'status': 'skipped'})
+            else:
+                census.append(r)
+        self.write('verify-small-1t.csv', census)
+        self.validate(manifest)
+
+        # Rendering the v2 page for a run with a declared omission succeeds without crashing
+        # and leaves the omitted engine cell blank (`-`).
+        fixture = pathlib.Path(__file__).parent / 'fixture'
+        shutil.copytree(fixture / 'benchmarks', self.root / 'benchmarks')
+        descriptor.set_root(self.root)
+        source = next((fixture / 'data/results').glob('*/*/*/run.yaml'))
+        page_manifest = yaml.safe_load(source.read_text())
+        page_manifest.update({key: value for key, value in manifest.items()
+                              if key not in ('library', 'harness', 'threads')})
+        page_manifest['timing_policy']['minimum_untimed_priming_ms'] = 3000
+        suite = yaml.safe_load((fixture / 'benchmarks/suites/fixture-kernels.yaml').read_text())
+        rows = report_run.read_rows([self.root / name for name in manifest['result_files']])
+        text = report_run.render(page_manifest, suite, rows, self.root)
+        self.assertIn('FBENCH_CELL_OMIT=mul|2|*|vendor=omitted for timing', text)
+        self.assertIn('`*` one row has no measurement here', text)
+
+    def test_declared_omission_policy_matching_and_malformed_entries(self):
+        manifest = {'harness_env': {
+            'FBENCH_ORDER': 'f',
+            'FBENCH_CELL_CAPS': '*|*|*=1500',
+            'FBENCH_CELL_OMIT': (
+                'full_piv_lu|8192|*|lapack-*=vendor too slow (n=8192); '
+                'lu|8192x512|128=tall too slow; '
+                'gemm|128x64x256|*=non-square gemm;'
+            ),
+            'OTHER_CELL_OMIT': None,
+        }}
+        rules = timing_evidence.declared_omissions(manifest)
+        self.assertEqual(rules, [
+            ('full_piv_lu', '8192', '*', 'lapack-*', 'vendor too slow (n=8192)'),
+            ('lu', '8192x512', '128', '*', 'tall too slow'),
+            ('gemm', '128x64x256', '*', '*', 'non-square gemm'),
+        ])
+        def base(fam, m, n, k, row, t):
+            return ('r', fam, 'f64', 'f', m, n, k, '1', row, t)
+        self.assertEqual(
+            timing_evidence.omitted_reason(base('full_piv_lu', '8192', '8192', '', 'lapack-mkl', '128'), rules),
+            'vendor too slow (n=8192)')
+        self.assertIsNone(
+            timing_evidence.omitted_reason(base('full_piv_lu', '8192', '8192', '', 'colmat', '128'), rules))
+        self.assertEqual(
+            timing_evidence.omitted_reason(base('lu', '8192', '512', '', 'colmat', '128'), rules),
+            'tall too slow')
+        self.assertIsNone(
+            timing_evidence.omitted_reason(base('lu', '8192', '512', '', 'colmat', '64'), rules))
+        self.assertEqual(
+            timing_evidence.omitted_reason(base('gemm', '128', '256', '64', 'colmat', '1'), rules),
+            'non-square gemm')
+        for bad in ('lu|8192=why', 'lu|8192|*=', 'no-equals', 'lu|8192|*|a|b=why', 'lu||*=why'):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'malformed declared omission'):
+                    timing_evidence.declared_omissions({'harness_env': {'FBENCH_CELL_OMIT': bad}})
