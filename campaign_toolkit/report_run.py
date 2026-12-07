@@ -64,12 +64,16 @@ def report_axes(rows, policy):
     return axes
 
 
-def best_per_case(rows, policy=None):
+def best_per_case(rows, policy=None, omissions=()):
     """(regime, case, dtype, *axes, threads) -> engine row -> times, and skipped cases.
 
     A declared case axis is part of the key, so a cell of one order is never pooled with
-    the same shape of another.
+    the same shape of another. A skipped row of a cell the manifest declares omitted
+    (`timing_evidence.declared_omissions`) is dropped by its base cell, whatever note it carries:
+    the omission is already declared on the page, and it is neither a case of its own nor a
+    "not applicable" skip.
     """
+    from .timing_evidence import BASE, omitted_reason
     axes = report_axes(rows, policy)
     best, skipped, within, series = {}, {}, {}, {}
     v2 = policy is not None and policy['version'] == 2
@@ -77,6 +81,8 @@ def best_per_case(rows, policy=None):
         key = (row["regime"], case_name(row, variants=v2), row["dtype"],
                *(row[a] for a in axes), int(row["threads"]))
         if row["status"] == "skipped":
+            if omissions and omitted_reason(tuple(row[c] for c in BASE), omissions) is not None:
+                continue
             skipped.setdefault((row["regime"], int(row["threads"])), set()).add(
                 f"{row['family']}/{row['m']}x{row['n']}")
             continue
@@ -517,7 +523,11 @@ def render(manifest, suite, rows, run_dir):
         # would print an SD of nothing, and the statistics below need two. They stay in the CSV, but
         # the page publishes none and says so (the group is told apart from a measured one).
         rows = [r for r in rows if (r['regime'], int(r['threads'])) not in thin_groups(manifest)]
-    best, skipped, within, series = best_per_case(rows, manifest['timing_policy'])
+    omissions = []
+    if v2:
+        from .timing_evidence import declared_omissions
+        omissions = declared_omissions(manifest)
+    best, skipped, within, series = best_per_case(rows, manifest['timing_policy'], omissions)
     # A manifest from before the allocation judge (#102) can still be scored from the sidecars the
     # harness committed beside its CSVs, on the header line and on every section's CPU set.
     allocation_record = (manifest["threads"].get("allocation")
