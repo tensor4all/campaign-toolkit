@@ -57,20 +57,29 @@ def _cell_shape(base):
     return n if m == n else f'{m}x{n}'
 
 
+class OmitRule(tuple):
+    """`(family, shape, threads, row, reason)` plus the `regime` pattern the rule is scoped to."""
+
+    regime = '*'
+
+
 def declared_omissions(manifest):
     """Parsed `(family, shape, threads, row, reason)` rules from any `*_CELL_OMIT` in `harness_env`.
 
     Uses the harness policy grammar (`family|shape|threads[|row]=reason;...`, trailing `*` prefix
-    match, absent `row` means `*`). A malformed entry raises ValueError rather than silently
-    ignoring a broken declaration.
+    match, absent `row` means `*`). A rule may be scoped to one regime/population by ending its key
+    with `@regime` (`family|shape|threads|row@regime=reason`, prefix match); without it the rule
+    applies to every regime. A malformed entry raises ValueError rather than silently ignoring a
+    broken declaration, and so does a value that is not a string under any `harness_env` key
+    (a mistyped `*_CELL_OMITS` must not be skipped).
     """
     env = manifest.get('harness_env') or {}
     rules = []
     for name, text in env.items():
+        if text is not None and not isinstance(text, str):
+            raise ValueError(f'malformed declared omission value for {name}: expected string')
         if not (name == 'CELL_OMIT' or name.endswith('_CELL_OMIT')) or text is None or text == '':
             continue
-        if not isinstance(text, str):
-            raise ValueError(f'malformed declared omission value for {name}: expected string')
         for item in text.split(';'):
             item = item.strip()
             if not item:
@@ -78,13 +87,18 @@ def declared_omissions(manifest):
             if '=' not in item:
                 raise ValueError(f'malformed declared omission entry {item!r} in {name}')
             key, reason = item.split('=', 1)
+            key, at, regime = key.partition('@')
             parts = key.split('|')
             reason = reason.strip()
+            if at and not regime.strip():
+                raise ValueError(f'malformed declared omission entry {item!r} in {name}')
             if len(parts) not in (3, 4) or any(not p for p in parts) or not reason:
                 raise ValueError(f'malformed declared omission entry {item!r} in {name}')
             family, shape, threads = parts[:3]
             row = parts[3] if len(parts) == 4 else '*'
-            rules.append((family, shape, threads, row, reason))
+            rule = OmitRule((family, shape, threads, row, reason))
+            rule.regime = regime.strip() if at else '*'
+            rules.append(rule)
     return rules
 
 
@@ -92,9 +106,10 @@ def omitted_reason(base, omissions):
     """The declared omission reason for a 10-tuple base cell, or None if not declared omitted."""
     if not omissions:
         return None
-    family, shape, row, threads = base[1], _cell_shape(base), base[8], base[9]
-    for fam_pat, shape_pat, thr_pat, row_pat, reason in omissions:
-        if (_match_policy(row_pat, row) and _match_policy(fam_pat, family)
+    regime, family, shape, row, threads = base[0], base[1], _cell_shape(base), base[8], base[9]
+    for rule in omissions:
+        fam_pat, shape_pat, thr_pat, row_pat, reason = rule
+        if (_match_policy(rule.regime, regime) and _match_policy(row_pat, row) and _match_policy(fam_pat, family)
                 and _match_policy(shape_pat, shape) and _match_policy(thr_pat, threads)):
             return reason
     return None
@@ -257,6 +272,12 @@ def validate(manifest, run_dir):
             if omitted_notes.setdefault((group, base), notes) != notes:
                 raise ValueError(f'{name}: omitted cell {base} carries notes {sorted(notes)}, '
                                  f'another process set {sorted(omitted_notes[(group, base)])}')
+            # The skipped row must carry the declared reason: a bare skip is not the recorded
+            # declaration, whatever the manifest says.
+            reason = omitted_reason(base, omissions)
+            if any(reason not in note for note in notes):
+                raise ValueError(f'{name}: declared omission cell {base} does not carry the declared '
+                                 f'reason {reason!r} in its note {sorted(notes)}')
         rotation = repeat % len(engines)
         wanted_order = engines[rotation:] + engines[:rotation]
         if any(order != wanted_order for order in order_by_case.values()):

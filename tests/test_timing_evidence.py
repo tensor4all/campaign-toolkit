@@ -82,7 +82,7 @@ class TimingEvidenceTest(unittest.TestCase):
                     rows.append(row)
                 elif not seen:  # one `skipped` row per omitted cell, whatever variants it had
                     seen = True
-                    rows.append(omitted | {'note': "omitted by the suite's declaration: synthetic",
+                    rows.append(omitted | {'note': "omitted by the suite's declaration: declared not run: synthetic",
                                            'status': 'skipped', 'samples_ms': '', 'total_ms': '',
                                            'per_item_us': '', 'rayon_threads': '1',
                                            'vendor_threads': '1'})
@@ -485,8 +485,14 @@ class TimingEvidenceTest(unittest.TestCase):
             self.validate(manifest)
         # the same variant in every process set is accepted: test_an_unverified_shape_may_carry_separately_timed_variants
 
-    def _omitted_unverified_fixture(self):
-        """A narrowed-verify v2 run matching colmat-benchmark#209 (full_piv_lu at 8192, lapack-* omitted)."""
+    def _omitted_unverified_fixture(self, regimes=('linalg-ohtaka',), omit='', skip_in=None):
+        """A narrowed-verify v2 run matching colmat-benchmark#209 (full_piv_lu at 8192, lapack-* omitted).
+
+        `regimes` are populations that differ only by regime; `omit` is the rule key suffix (e.g.
+        `@linalg-ohtaka`); `skip_in` names the regimes whose lapack-mkl 8192 cell is recorded skipped
+        (default: all of them).
+        """
+        skip_in = regimes if skip_in is None else skip_in
         engines = ['colmat', 'lapack-mkl']
         reason = 'vendor full_piv_lu (?getc2, unblocked) at 8192 is not run'
         manifest = {
@@ -496,35 +502,38 @@ class TimingEvidenceTest(unittest.TestCase):
             'timing_policy': {'version': 2, 'statistic': 'median', 'repetitions': 2,
                               'row_rotation_step': 1},
             'run_spec': {'aa': 2, 'dtypes': ['f64'], 'order': ['f'], 'engines': engines,
-                         'populations': [{'regime': 'linalg-ohtaka', 'families': ['full_piv_lu'],
-                                          'n': ['4096', '8192'], 'batch': [1]}]},
+                         'populations': [{'regime': regime, 'families': ['full_piv_lu'],
+                                          'n': ['4096', '8192'], 'batch': [1]}
+                                         for regime in regimes]},
             'threads': {'counts': [128]},
             'verification': {'grid': {'n': ['4096']}},
-            'verification_files': ['verify-linalg-ohtaka-128t.csv'],
-            'result_files': ['run0-linalg-ohtaka-128t.csv', 'run1-linalg-ohtaka-128t.csv'],
-            'harness_env': {'FBENCH_CELL_OMIT': f'full_piv_lu|8192|*|lapack-*={reason}'},
+            'verification_files': [f'verify-{regime}-128t.csv' for regime in regimes],
+            'result_files': [f'run{repeat}-{regime}-128t.csv'
+                             for regime in regimes for repeat in range(2)],
+            'harness_env': {'FBENCH_CELL_OMIT': f'full_piv_lu|8192|*|lapack-*{omit}={reason}'},
         }
 
-        def row(n, engine, **extra):
+        def row(regime, n, engine, **extra):
             return (dict(zip(timing_evidence.BASE,
-                             ('linalg-ohtaka', 'full_piv_lu', 'f64', 'f', n, n, '', '1', engine, '128')))
+                             (regime, 'full_piv_lu', 'f64', 'f', n, n, '', '1', engine, '128')))
                     | {'note': '', 'status': 'ok', 'samples_ms': '', 'total_ms': '',
                        'per_item_us': '', 'rayon_threads': '128', 'vendor_threads': '128'} | extra)
 
-        self.write('verify-linalg-ohtaka-128t.csv', [row('4096', e) for e in engines])
-        for repeat, name in enumerate(manifest['result_files']):
-            order = engines[repeat:] + engines[:repeat]
-            timed = {'samples_ms': json.dumps([10 + repeat, 30 + repeat]),
-                     'total_ms': str(20 + repeat), 'per_item_us': str((20 + repeat) * 1000)}
-            rows = []
-            for n in ('4096', '8192'):
-                for engine in order:
-                    if n == '8192' and engine == 'lapack-mkl':
-                        rows.append(row(n, engine, status='skipped',
-                                        note=f"omitted by the suite's declaration: {reason}"))
-                    else:
-                        rows.append(row(n, engine, **timed))
-            self.write(name, rows)
+        for regime in regimes:
+            self.write(f'verify-{regime}-128t.csv', [row(regime, '4096', e) for e in engines])
+            for repeat in range(2):
+                order = engines[repeat:] + engines[:repeat]
+                timed = {'samples_ms': json.dumps([10 + repeat, 30 + repeat]),
+                         'total_ms': str(20 + repeat), 'per_item_us': str((20 + repeat) * 1000)}
+                rows = []
+                for n in ('4096', '8192'):
+                    for engine in order:
+                        if n == '8192' and engine == 'lapack-mkl' and regime in skip_in:
+                            rows.append(row(regime, n, engine, status='skipped',
+                                            note=f"omitted by the suite's declaration: {reason}"))
+                        else:
+                            rows.append(row(regime, n, engine, **timed))
+                self.write(f'run{repeat}-{regime}-128t.csv', rows)
         return manifest
 
     def test_a_declared_omission_skipped_row_passes_on_an_unverified_shape(self):
@@ -677,3 +686,95 @@ class TimingEvidenceTest(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaisesRegex(ValueError, 'malformed declared omission'):
                     timing_evidence.declared_omissions({'harness_env': {'FBENCH_CELL_OMIT': bad}})
+
+    def test_a_declared_omission_is_scoped_to_its_regime(self):
+        # Two populations differing only by regime: the rule names one, and only that population's
+        # skipped cell is an omission; the other is still refused as a census mismatch.
+        regimes = ('linalg-ohtaka', 'linalg-other')
+        manifest = self._omitted_unverified_fixture(regimes, omit='@linalg-ohtaka',
+                                                    skip_in=('linalg-ohtaka',))
+        self.validate(manifest)  # the other regime measured its cell: nothing declared, nothing skipped
+        skipped_undeclared = self._omitted_unverified_fixture(regimes, omit='@linalg-ohtaka')
+        with self.assertRaisesRegex(ValueError, 'missing, unexpected or status-changed'):
+            self.validate(skipped_undeclared)
+        # Declared for the other regime instead: the first one is the undeclared skip.
+        swapped = self._omitted_unverified_fixture(regimes, omit='@linalg-other')
+        with self.assertRaisesRegex(ValueError, 'missing, unexpected or status-changed'):
+            self.validate(swapped)
+        # Both named: both skips are declared.
+        both = self._omitted_unverified_fixture(regimes, omit='@linalg-*')
+        self.validate(both)
+
+        base = ('linalg-other', 'full_piv_lu', 'f64', 'f', '8192', '8192', '', '1', 'lapack-mkl', '128')
+        scoped = timing_evidence.declared_omissions(manifest)
+        self.assertIsNone(timing_evidence.omitted_reason(base, scoped))
+        self.assertIsNotNone(timing_evidence.omitted_reason(('linalg-ohtaka',) + base[1:], scoped))
+        for bad in ('lu|8|*@=why', '@r|8|*=why'):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ValueError, 'malformed declared omission'):
+                    timing_evidence.declared_omissions({'harness_env': {'FBENCH_CELL_OMIT': bad}})
+
+    def test_declared_omissions_refuse_a_non_string_value_under_any_key(self):
+        for value in ({'lu|8|*': 'why'}, ['lu|8|*=why'], 3):
+            with self.subTest(value=value):
+                # an ordinary (e.g. mistyped) key: refused, and the message names the key
+                with self.assertRaisesRegex(ValueError, 'FBENCH_CELL_OMITS'):
+                    timing_evidence.declared_omissions({'harness_env': {'FBENCH_CELL_OMITS': value}})
+                with self.assertRaisesRegex(ValueError, 'FBENCH_CELL_OMIT:'):
+                    timing_evidence.declared_omissions({'harness_env': {'FBENCH_CELL_OMIT': value}})
+        # an unset (None) or empty string value on any key is still a declaration of nothing
+        self.assertEqual(timing_evidence.declared_omissions(
+            {'harness_env': {'FBENCH_CELL_OMITS': None, 'FBENCH_CELL_OMIT': ''}}), [])
+
+    def _omitted_render_fixture(self, note=True):
+        """The checked-shape fixture (vendor omitted at mul|2) with a note-carrying skipped row."""
+        manifest = copy.deepcopy(self.manifest)
+        manifest['harness_env'] = {'FBENCH_CELL_OMIT': 'mul|2|*|vendor=omitted for timing'}
+        omit_note = "omitted by the suite's declaration: omitted for timing" if note else ''
+        for name in manifest['result_files']:
+            rows, seen_vendor = [], False
+            for r in self.rows(name):
+                if r['row'] != 'vendor':
+                    rows.append(r)
+                elif not seen_vendor:
+                    seen_vendor = True
+                    rows.append(r | {'note': omit_note, 'status': 'skipped',
+                                     'samples_ms': '', 'total_ms': '', 'per_item_us': ''})
+            self.write(name, rows)
+        return manifest
+
+    def test_a_note_carrying_omitted_row_does_not_split_a_rendered_case(self):
+        manifest = self._omitted_render_fixture()
+        fixture = pathlib.Path(__file__).parent / 'fixture'
+        shutil.copytree(fixture / 'benchmarks', self.root / 'benchmarks')
+        descriptor.set_root(self.root)
+        source = next((fixture / 'data/results').glob('*/*/*/run.yaml'))
+        page = yaml.safe_load(source.read_text())
+        page.update({key: value for key, value in manifest.items()
+                     if key not in ('library', 'harness', 'threads')})
+        page['timing_policy']['minimum_untimed_priming_ms'] = 3000
+        suite = yaml.safe_load((fixture / 'benchmarks/suites/fixture-kernels.yaml').read_text())
+        rows = report_run.read_rows([self.root / n for n in manifest['result_files']])
+        with_omitted = report_run.render(page, suite, rows, self.root)
+        omissions = timing_evidence.declared_omissions(manifest)
+
+        # (i) the omitted row's note adds no case: the keys equal those of the rows without it
+        kept = [r for r in rows if r['status'] != 'skipped']
+        best, skipped, _, _ = report_run.best_per_case(rows, manifest['timing_policy'], omissions)
+        best_without, skipped_without, _, _ = report_run.best_per_case(kept, manifest['timing_policy'])
+        self.assertEqual(sorted(best), sorted(best_without))
+        self.assertEqual(skipped, {})  # a declared omission is not a "not applicable" skip either
+        self.assertEqual(skipped_without, {})
+        # ... where the same skipped row, undeclared, is a skip entry of the page
+        self.assertEqual(report_run.best_per_case(rows, manifest['timing_policy'])[1],
+                         {('small', 1): {'mul/2x2'}})
+        table_cases = [line for line in with_omitted.splitlines() if line.startswith('| `mul/')]
+        self.assertEqual(len(table_cases), len(best_without))
+        self.assertNotIn('Not applicable to these shapes', with_omitted)
+
+        # (ii) the same fixture without the note is refused, and validation refuses it before a page
+        bare = self._omitted_render_fixture(note=False)
+        with self.assertRaisesRegex(ValueError, 'does not carry the declared reason'):
+            self.validate(bare)
+        # (iii) with the note it is accepted
+        self.validate(self._omitted_render_fixture(note=True))
