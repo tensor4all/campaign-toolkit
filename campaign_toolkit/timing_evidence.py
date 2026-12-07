@@ -25,6 +25,43 @@ def samples(row, repetitions):
     return values
 
 
+def _declared_omissions(manifest):
+    """The `(family, shape, threads, row)` patterns a run declared as omitted.
+
+    `record_run` exports the suite's `benchmarks/cell_policy.yaml` omission list to the harness as
+    `FBENCH_CELL_OMIT` (`family|shape|threads|row=reason;...`) and records it in the manifest, so the
+    harness writes one `skipped` row per omitted cell instead of running it.
+    """
+    text = ((manifest.get('harness_env') or {}).get('FBENCH_CELL_OMIT') or '')
+    patterns = []
+    for item in filter(None, (part.strip() for part in str(text).split(';'))):
+        parts = [part.strip() for part in item.split('=', 1)[0].split('|')]
+        if len(parts) == 4 and all(parts):
+            patterns.append(tuple(parts))
+    return patterns
+
+
+def _omitted(family, shape, threads, row, patterns):
+    """Whether a declared grid cell is covered by one of `patterns` (`*`, and a trailing prefix)."""
+    for p_family, p_shape, p_threads, p_row in patterns:
+        ok = True
+        for pattern, value in ((p_family, family), (p_shape, shape),
+                               (p_threads, threads), (p_row, row)):
+            if pattern == '*':
+                continue
+            ok = ok and (str(value).startswith(pattern[:-1]) if pattern.endswith('*')
+                         else pattern == str(value))
+        if ok:
+            return True
+    return False
+
+
+def _shape_of(key):
+    """The suite's shape string for an expected-cell key (`m`, `mxn` or `mxkxn`)."""
+    m, n, k = key[4], key[5], key[6]
+    return f'{m}x{n}x{k}' if k else (m if m == n else f'{m}x{n}')
+
+
 def expected_cells(manifest):
     spec = manifest['run_spec']
     expected = set()
@@ -145,8 +182,14 @@ def validate(manifest, run_dir):
         # get a note comparison: which separately timed variants a cell emits is the harness's
         # business, and nothing was checked that could say which notes to expect, so they are
         # compared on the ten base cells only. Every checked cell keeps its exact census match.
-        unverified = ({key for key in expected_cells(manifest) if (key[0], key[9]) == group}
-                      - bases) if grid else set()
+        # A declared omission is neither verified nor a gap: it is checked against the declaration
+        # below, so it is removed from the unverified set here (that set must otherwise be 'ok').
+        patterns = _declared_omissions(manifest)
+        omitted_bases = {key for key in expected_cells(manifest)
+                         if (key[0], key[9]) == group
+                         and _omitted(key[1], _shape_of(key), key[9], key[8], patterns)}
+        unverified = (({key for key in expected_cells(manifest) if (key[0], key[9]) == group}
+                       - bases) - omitted_bases) if grid else set()
         actual = {}
         order_by_case = {}
         for row in rows:
@@ -177,6 +220,18 @@ def validate(manifest, run_dir):
                 raise ValueError(f'{name}: skipped row carries timing samples')
         checked_rows = {key: status for key, status in actual.items() if key[:-1] not in unverified}
         unverified_rows = {key: status for key, status in actual.items() if key[:-1] in unverified}
+        # A cell the run declared omitted is written as exactly one `skipped` row whose note is the
+        # omission reason, so it is checked against the declaration, not against the census.
+        if omitted_bases:
+            for base in sorted(omitted_bases):
+                carriers = {(key, status) for key, status in actual.items() if key[:-1] == base}
+                if carriers != {(next(iter({k for k, _ in carriers})), 'skipped')} or len(carriers) != 1:
+                    raise ValueError(f'{name}: declared omission {base[1]} at {_shape_of(base)} '
+                                     f'is not exactly one skipped row')
+            expected = {key: status for key, status in expected.items()
+                        if key[:-1] not in omitted_bases}
+            checked_rows = {key: status for key, status in checked_rows.items()
+                            if key[:-1] not in omitted_bases}
         if (checked_rows != expected or {key[:-1] for key in unverified_rows} != unverified
                 or any(status != 'ok' for status in unverified_rows.values())):
             raise ValueError(f'{name}: missing, unexpected or status-changed timed cells')
