@@ -70,18 +70,104 @@ def read(root, rel: str) -> str | None:
         return None
 
 
+def boost_per_cpu(root="/") -> dict | None:
+    """`host.power.cpufreq_boost_per_cpu`: each online CPU's own `cpuN/cpufreq/boost`.
+
+    `{"online": "0-15", "values": {"0": "0", ..., "15": "0"}, "were_all_zero": true}`: `online`
+    is `/sys/devices/system/cpu/online` as read; `values` has one key per online CPU whose `cpuN`
+    directory exists, the raw string read, or null where that CPU has no per-CPU file;
+    `were_all_zero` is true only when every one of those values is `0` (a null makes it false).
+    None when the online list is absent or no online CPU has a per-CPU file at all.
+    """
+    online = read(root, f"{CPU}/online")
+    if online is None:
+        return None
+    try:
+        cpus = parse_cpu_list(online)
+    except ValueError:
+        return None
+    base = pathlib.Path(root) / CPU
+    values = {str(cpu): read(root, f"{CPU}/cpu{cpu}/cpufreq/boost")
+              for cpu in cpus if (base / f"cpu{cpu}").is_dir()}
+    if not any(value is not None for value in values.values()):
+        return None
+    return {"online": online, "values": values,
+            "were_all_zero": all(value == "0" for value in values.values())}
+
+
+def boost_decision(power) -> dict:
+    """Whether boost/turbo is off, from a `host.power` block: the one rule the recorder's refusal,
+    the index's boost-on mark and the pages' power text all use.
+
+    When `cpufreq_boost_per_cpu` is present and every online CPU has a value, the per-CPU set
+    decides: boost is off when every value is `0`, on when any is not, and those CPUs are named.
+    Otherwise (no per-CPU block, as in every manifest recorded before it existed, or an online CPU
+    without a per-CPU file) the whole-host `cpufreq_boost` decides exactly as before: `1` is on.
+    The two are never mixed. `intel_no_turbo: '0'` is turbo on either way.
+
+    Returns `{"disabled": bool or None, "decided_by": "per_cpu" | "whole_host" | None,
+    "on": [evidence strings]}`; `disabled` is None when the host exposes none of these switches.
+    """
+    power = power or {}
+    on, decided_by = [], None
+    per_cpu = power.get("cpufreq_boost_per_cpu")
+    values = (per_cpu or {}).get("values") if isinstance(per_cpu, dict) else None
+    if values and all(value is not None for value in values.values()):
+        decided_by = "per_cpu"
+        on += [f"cpu{cpu} cpufreq/boost={value}"
+               for cpu, value in sorted(values.items(), key=lambda item: int(item[0])) if str(value) != "0"]
+    elif power.get("cpufreq_boost") is not None:
+        decided_by = "whole_host"
+        if str(power["cpufreq_boost"]) == "1":
+            on.append(f"cpufreq_boost={power['cpufreq_boost']}")
+    if power.get("intel_no_turbo") is not None:
+        decided_by = decided_by or "whole_host"
+        if str(power["intel_no_turbo"]) == "0":
+            on.append(f"intel_no_turbo={power['intel_no_turbo']}")
+    return {"disabled": None if decided_by is None else not on, "decided_by": decided_by, "on": on}
+
+
+def boost_disabled(root="/") -> dict:
+    """`boost_decision` for the host below `root`, plus the evidence it was made from."""
+    power = power_state(root)
+    return dict(boost_decision(power), cpufreq_boost=power.get("cpufreq_boost"),
+                cpufreq_boost_per_cpu=power.get("cpufreq_boost_per_cpu"),
+                intel_no_turbo=power.get("intel_no_turbo"))
+
+
+def boost_text(power) -> str | None:
+    """`boost off` / `boost on` for a page or a trend line, from `boost_decision`; None when no
+    cpufreq boost value was recorded. A whole-host value other than 0/1 reads `boost <value>`."""
+    power = power or {}
+    decision = boost_decision(power)
+    if decision["decided_by"] == "per_cpu":
+        return "boost off" if not any(e.startswith("cpu") for e in decision["on"]) else "boost on"
+    raw = power.get("cpufreq_boost")
+    if raw in (None, ""):
+        return None
+    return {"0": "boost off", "1": "boost on"}.get(str(raw), f"boost {raw}")
+
+
 def power_state(root="/") -> dict:
-    """`host.power`: the frequency and power controls that are exposed, raw strings as read."""
+    """`host.power`: the frequency and power controls that are exposed, raw strings as read, the
+    per-CPU boost values (`boost_per_cpu`) and the decision made from them (`boost_disabled`,
+    absent when the host exposes no boost switch)."""
     state = {}
     for name, rel in POWER_FILES:
         value = read(root, rel)
         if value is not None:
             state[name] = value
+    per_cpu = boost_per_cpu(root)
+    if per_cpu is not None:
+        state["cpufreq_boost_per_cpu"] = per_cpu
     smt = {key: value for key, value in (("active", read(root, f"{CPU}/smt/active")),
                                          ("control", read(root, f"{CPU}/smt/control")))
            if value is not None}
     if smt:
         state["smt"] = smt
+    disabled = boost_decision(state)["disabled"]
+    if disabled is not None:
+        state["boost_disabled"] = disabled
     return state
 
 

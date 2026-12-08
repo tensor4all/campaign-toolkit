@@ -94,7 +94,8 @@ files, so the suite declaration should be generated from them and committed, not
 - CPU sets come from `idle_cpus.py`/`descriptor` (the L3 domain of the measured CPUs) and the observer's
   affinity is checked, so a new session only has to launch the recorder pinned off the measured domain
   (`taskset -c <free cpus>`) and the toolkit refuses when it is not.
-- `host.power` records boost/governor/EPP; the recorder refuses to measure with boost on.
+- `host.power` records boost (whole-host and per-CPU values, and the `boost_disabled` decision)/governor/EPP;
+  the recorder refuses to measure with boost on.
 - Every campaign's `AGENTS.md` points at its `docs/rules.md` equivalent, and `colmat-benchmark/docs/rules.md`
   is the model for the runbook text.
 

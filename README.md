@@ -279,6 +279,23 @@ host's NPS setting) and its automatic balancing setting, the SMT sibling map, th
 and the toolchain. A missing sysfs file is `null`. `record_run` writes `host.power.smt`, `host.numa` and `build.toolchain` from it
 into every new manifest; they are optional in the schema, so older manifests still validate.
 
+Boost is judged by one function, `hostinfo.boost_decision`, which the recorder's refusal, the
+index's **boost-on** mark and the pages' power text all call. Every online CPU's own
+`cpuN/cpufreq/boost` decides when each online CPU has one: all `0` is boost off, any other value
+is boost on and the message names those CPUs. Where an online CPU has no per-CPU file (or the
+manifest predates them) the whole-host `cpufreq/boost` decides, `1` being on, as before; the two
+are never mixed. A manifest records both and the decision:
+
+```yaml
+power:
+  cpufreq_boost: '1'                  # whole host, raw, meaning unchanged
+  cpufreq_boost_per_cpu:              # absent where there is no online list or per-CPU file
+    online: 0-15                      # /sys/devices/system/cpu/online as read
+    values: {'0': '0', '1': '0', ...} # one per online CPU, raw; null where a CPU has no file
+    were_all_zero: true
+  boost_disabled: true                # the decision; absent where no boost switch is exposed
+```
+
 ## The result index, the history and the site
 
 `campaign-gen-index --write` writes two files into the result directory:

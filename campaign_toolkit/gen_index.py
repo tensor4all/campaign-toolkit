@@ -44,7 +44,7 @@ import re
 import subprocess
 import sys
 
-from . import descriptor, pin_recorded
+from . import descriptor, hostinfo, pin_recorded
 from .campaign import (below_timing_baseline, coverage_of, load, page_relative, page_source, run_spec,
                        vendor_engines)
 
@@ -134,9 +134,11 @@ def _unique(items):
 
 
 def boost_on(manifest):
-    """True when the run was recorded with CPU boost on (`host.power.cpufreq_boost: '1'`)."""
+    """True when the run was recorded with CPU boost on, by `hostinfo.boost_decision` (the
+    recorder's rule): the per-CPU values when recorded for every online CPU, else the whole-host
+    `host.power.cpufreq_boost: '1'`."""
     power = (manifest.get("host") or {}).get("power") or {}
-    return str(power.get("cpufreq_boost")) == "1"
+    return hostinfo.boost_decision(power)["disabled"] is False
 
 
 def collect():

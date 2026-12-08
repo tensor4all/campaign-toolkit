@@ -81,7 +81,7 @@ class HostinfoTest(unittest.TestCase):
         self.assertEqual(got["logical_cpus"], 24)
         self.assertEqual(got["power"], {"cpufreq_boost": "0", "amd_pstate_status": "active", "governor": "performance",
                                         "platform_profile": "performance",
-                                        "smt": {"active": "1", "control": "on"}})
+                                        "smt": {"active": "1", "control": "on"}, "boost_disabled": True})
         self.assertEqual(got["numa"], {"nodes": 1, "cpulists": {"0": "0-23"}})
         self.assertEqual(got["smt_siblings"][:2], ["0,12", "1,13"])
         self.assertEqual(len(got["smt_siblings"]), 12)
@@ -150,6 +150,98 @@ class HostinfoTest(unittest.TestCase):
         got = json.loads(out.getvalue())
         self.assertEqual(got["numa"]["nodes"], 1)
         self.assertIn("toolchain", got)
+
+
+def per_cpu_boost(root, values, online=None):
+    """Write `cpuN/cpufreq/boost` for each `{cpu: value}` and, when given, the online list."""
+    for cpu, value in values.items():
+        write(root, f"sys/devices/system/cpu/cpu{cpu}/cpufreq/boost", f"{value}\n")
+    if online is not None:
+        write(root, "sys/devices/system/cpu/online", f"{online}\n")
+
+
+EVO2 = dict(cpus=16, offset=8, l3_groups=["0-7"], nodes={0: "0-15"})
+
+
+class BoostDecisionTest(unittest.TestCase):
+    """`hostinfo.boost_decision` is the one boost rule; the recorder and the index both call it."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_every_online_cpu_zero_is_off_even_when_the_whole_host_value_is_one(self):
+        fake_sysfs(self.tmp, **EVO2, boost="1")
+        per_cpu_boost(self.tmp, {cpu: "0" for cpu in range(16)})
+        got = hostinfo.boost_disabled(self.tmp)
+        self.assertEqual((got["disabled"], got["decided_by"], got["on"]), (True, "per_cpu", []))
+        self.assertEqual(got["cpufreq_boost"], "1")
+        power = hostinfo.power_state(self.tmp)
+        self.assertEqual(power["cpufreq_boost"], "1")
+        self.assertEqual(power["cpufreq_boost_per_cpu"],
+                         {"online": "0-15", "values": {str(cpu): "0" for cpu in range(16)}, "were_all_zero": True})
+        self.assertIs(power["boost_disabled"], True)
+        record_run.require_boost_disabled(power)                               # accepted: no exit
+        from campaign_toolkit import gen_index
+        self.assertFalse(gen_index.boost_on({"host": {"power": power}}))
+        self.assertEqual(hostinfo.boost_text(power), "boost off")
+
+    def test_one_online_cpu_on_is_boost_on_and_named(self):
+        fake_sysfs(self.tmp, **EVO2, boost="0")
+        per_cpu_boost(self.tmp, {cpu: "1" if cpu == 5 else "0" for cpu in range(16)})
+        got = hostinfo.boost_disabled(self.tmp)
+        self.assertEqual((got["disabled"], got["decided_by"], got["on"]), (False, "per_cpu", ["cpu5 cpufreq/boost=1"]))
+        power = hostinfo.power_state(self.tmp)
+        self.assertIs(power["cpufreq_boost_per_cpu"]["were_all_zero"], False)
+        self.assertIs(power["boost_disabled"], False)
+        with self.assertRaisesRegex(SystemExit, r"boost/turbo is enabled \(cpu5 cpufreq/boost=1\)"):
+            record_run.require_boost_disabled(power)
+        self.assertEqual(hostinfo.boost_text(power), "boost on")
+
+    def test_without_per_cpu_values_the_whole_host_value_decides(self):
+        for whole, disabled in (("1", False), ("0", True)):
+            root = self.tmp / whole
+            fake_sysfs(root, **EVO2, boost=whole)
+            got = hostinfo.boost_disabled(root)
+            self.assertEqual((got["disabled"], got["decided_by"]), (disabled, "whole_host"))
+            self.assertIsNone(got["cpufreq_boost_per_cpu"])
+            self.assertNotIn("cpufreq_boost_per_cpu", hostinfo.power_state(root))
+        with self.assertRaisesRegex(SystemExit, r"\(cpufreq_boost=1\)"):
+            record_run.require_boost_disabled(hostinfo.power_state(self.tmp / "1"))
+        record_run.require_boost_disabled(hostinfo.power_state(self.tmp / "0"))
+
+    def test_one_online_cpu_without_a_value_falls_back_to_the_whole_host_value(self):
+        fake_sysfs(self.tmp, **EVO2, boost="1")
+        per_cpu_boost(self.tmp, {cpu: "0" for cpu in range(15)})                # cpu15 has none
+        power = hostinfo.power_state(self.tmp)
+        self.assertIsNone(power["cpufreq_boost_per_cpu"]["values"]["15"])
+        self.assertIs(power["cpufreq_boost_per_cpu"]["were_all_zero"], False)
+        got = hostinfo.boost_decision(power)
+        self.assertEqual((got["disabled"], got["decided_by"], got["on"]), (False, "whole_host", ["cpufreq_boost=1"]))
+
+    def test_offline_cpus_are_ignored(self):
+        fake_sysfs(self.tmp, **EVO2, boost="1")
+        per_cpu_boost(self.tmp, {cpu: "1" if cpu >= 12 else "0" for cpu in range(16)}, online="0-11")
+        power = hostinfo.power_state(self.tmp)
+        self.assertEqual(power["cpufreq_boost_per_cpu"]["online"], "0-11")
+        self.assertEqual(sorted(power["cpufreq_boost_per_cpu"]["values"], key=int), [str(c) for c in range(12)])
+        self.assertIs(power["boost_disabled"], True)
+        # an online CPU without a `cpuN` directory is not counted either
+        write(self.tmp, "sys/devices/system/cpu/online", "0-11,40\n")
+        self.assertIs(hostinfo.power_state(self.tmp)["boost_disabled"], True)
+
+    def test_intel_no_turbo_and_nothing_exposed(self):
+        self.assertEqual(hostinfo.boost_decision({"intel_no_turbo": "0"})["on"], ["intel_no_turbo=0"])
+        self.assertIs(hostinfo.boost_decision({"intel_no_turbo": "1"})["disabled"], True)
+        self.assertEqual(hostinfo.boost_decision({}), {"disabled": None, "decided_by": None, "on": []})
+        self.assertNotIn("boost_disabled", hostinfo.power_state(self.tmp / "nothing"))
+
+    def test_recorded_block_validates(self):
+        fake_sysfs(self.tmp, **EVO2, boost="1")
+        per_cpu_boost(self.tmp, {cpu: "0" for cpu in range(15)})
+        manifest = RunSchemaTest().load(RunSchemaTest().manifests()[0])
+        manifest["host"]["power"] = hostinfo.power_state(self.tmp)
+        jsonschema_lite.validate(manifest, schema("benchmark-run.schema.json"))
 
 
 class RunSchemaTest(unittest.TestCase):

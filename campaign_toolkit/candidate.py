@@ -23,7 +23,7 @@ import statistics
 
 import yaml
 
-from . import descriptor, timing_evidence
+from . import descriptor, hostinfo, timing_evidence
 
 IDENTITY_KEYS = ('upstream', 'harness', 'toolkit')
 HOST_KEYS = ('cpu', 'logical_cpus', 'l3', 'l3_domains', 'hostname', 'arch')
@@ -39,6 +39,17 @@ def _canonical_sha(sha):
         return descriptor.current().canonical_suite_sha(sha)
     except descriptor.DescriptorError:
         return sha
+
+
+def comparable_power(manifest):
+    """`host.power` as compared between a baseline and a candidate: the raw controls and the boost
+    decision (`hostinfo.boost_decision`), not the per-CPU evidence and recorded decision keys a
+    manifest from before them lacks, so that alone does not make two runs incomparable."""
+    power = dict((manifest.get('host') or {}).get('power') or {})
+    disabled = hostinfo.boost_decision(power)['disabled']
+    power.pop('cpufreq_boost_per_cpu', None)
+    power.pop('boost_disabled', None)
+    return power, disabled
 
 
 def identity_differences(baseline, candidate):
@@ -61,7 +72,7 @@ def identity_differences(baseline, candidate):
         one, two = (baseline.get('host') or {}), (candidate.get('host') or {})
         if one.get(key) != two.get(key):
             out.append(f'host {key}: {one.get(key)!r} vs {two.get(key)!r}')
-    if (baseline.get('host') or {}).get('power') != (candidate.get('host') or {}).get('power'):
+    if comparable_power(baseline) != comparable_power(candidate):
         out.append('host power state differs (boost/governor/epp), which is not comparable')
     if baseline['timing_policy'] != candidate['timing_policy']:
         out.append('timing policy differs')

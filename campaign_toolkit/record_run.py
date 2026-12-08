@@ -318,17 +318,8 @@ def ranges(cpus):
 
 
 def boost_state():
-    """The boost/turbo switches this host exposes, read as `{name: raw value}`."""
-    state = {}
-    for name, path in (("cpufreq_boost", "/sys/devices/system/cpu/cpufreq/boost"),
-                       ("intel_pstate_no_turbo", "/sys/devices/system/cpu/intel_pstate/no_turbo")):
-        node = pathlib.Path(path)
-        try:
-            if node.exists():
-                state[name] = node.read_text().strip()
-        except OSError:
-            pass
-    return state
+    """This host's `host.power` block (`hostinfo.power_state`), which `require_boost_disabled` judges."""
+    return hostinfo.power_state()
 
 
 def require_boost_disabled(state=None):
@@ -339,10 +330,12 @@ def require_boost_disabled(state=None):
     from 40-73% to 1.5-5% once boost was disabled, so a run with boost on is not comparable with a
     run without it. `FBENCH_ALLOW_BOOST=1` records the deviation instead of refusing, for hosts
     where the switch cannot be changed.
+
+    The rule is `hostinfo.boost_decision`: every online CPU's own `cpufreq/boost` decides when the
+    host exposes one for each of them, else the whole-host `cpufreq/boost`.
     """
     state = boost_state() if state is None else state
-    on = [f"{name}={value}" for name, value in sorted(state.items())
-          if (name == "cpufreq_boost" and value == "1") or (name == "intel_pstate_no_turbo" and value == "0")]
+    on = hostinfo.boost_decision(state)["on"]
     if not on:
         return
     if os.environ.get("FBENCH_ALLOW_BOOST") != "1":

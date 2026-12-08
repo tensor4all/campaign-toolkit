@@ -37,7 +37,7 @@ import re
 import statistics
 import sys
 
-from . import charts, descriptor, jsonschema_lite
+from . import charts, descriptor, hostinfo, jsonschema_lite
 from .campaign import below_timing_baseline, load, page_source, record_pages
 
 SCHEMA = 'trend-points.schema.json'
@@ -46,8 +46,9 @@ SCHEMA = 'trend-points.schema.json'
 CONDITIONS = ('campaign', 'profile', 'timing_policy', 'power', 'vendor')
 # How each recorded power control reads in the power string; every recorded control is kept, so two
 # runs that differ in any of them never share a line.
-POWER_TEXT = (('cpufreq_boost', {'0': 'boost off', '1': 'boost on'}, 'boost {}'),
-              ('intel_no_turbo', {'1': 'turbo off', '0': 'turbo on'}, 'no_turbo {}'),
+# `cpufreq_boost` reads through `hostinfo.boost_text` (the per-CPU values decide when recorded);
+# `cpufreq_boost_per_cpu` and `boost_disabled` are the evidence and decision behind that text.
+POWER_TEXT = (('intel_no_turbo', {'1': 'turbo off', '0': 'turbo on'}, 'no_turbo {}'),
               ('governor', {}, '{}'),
               ('energy_performance_preference', {}, 'epp {}'),
               ('scaling_max_freq_khz', {}, 'max {} kHz'),
@@ -58,8 +59,9 @@ POWER_TEXT = (('cpufreq_boost', {'0': 'boost off', '1': 'boost on'}, 'boost {}')
 def power_of(manifest):
     """Every recorded power control as one comparable, readable string, or `unrecorded`."""
     power = (manifest.get('host') or {}).get('power') or {}
-    known = {name for name, _, _ in POWER_TEXT}
-    parts = [names.get(str(power[name]), template.format(power[name]))
+    known = {name for name, _, _ in POWER_TEXT} | {'cpufreq_boost', 'cpufreq_boost_per_cpu', 'boost_disabled'}
+    boost = hostinfo.boost_text(power)
+    parts = ([boost] if boost else []) + [names.get(str(power[name]), template.format(power[name]))
              for name, names, template in POWER_TEXT if power.get(name) not in (None, '')]
     parts += [f'{name} {power[name]}' for name in sorted(power) if name not in known and power[name] not in (None, '')]
     return ', '.join(parts) or 'unrecorded'
