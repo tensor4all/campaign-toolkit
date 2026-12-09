@@ -1318,7 +1318,7 @@ class FixtureCampaignTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'boost/turbo is enabled'):
             record_run.require_boost_disabled({'cpufreq_boost': '1'})
         with self.assertRaisesRegex(SystemExit, 'boost/turbo is enabled'):
-            record_run.require_boost_disabled({'intel_pstate_no_turbo': '0'})
+            record_run.require_boost_disabled({'intel_no_turbo': '0'})
         with mock.patch.dict(os.environ, {'FBENCH_ALLOW_BOOST': '1'}), \
              mock.patch('sys.stderr', new_callable=io.StringIO) as loud:
             record_run.require_boost_disabled({'cpufreq_boost': '1'})

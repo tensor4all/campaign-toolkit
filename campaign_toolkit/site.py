@@ -30,7 +30,7 @@ import re
 import subprocess
 import sys
 
-from . import charts, figures
+from . import charts, figures, hostinfo
 from .campaign import CHART_DIRS, record_pages
 
 CSS = """
@@ -318,9 +318,9 @@ def _power(run_dir):
     """`boost off, governor performance` from the manifest's `host.power`, '' when unrecorded."""
     power = ((_load_yaml(pathlib.Path(run_dir) / 'run.yaml').get('host') or {}).get('power') or {})
     parts = []
-    boost = power.get('cpufreq_boost')
-    if boost is not None:
-        parts.append({'0': 'boost off', '1': 'boost on'}.get(str(boost), f'boost {boost}'))
+    boost = hostinfo.boost_text(power)
+    if boost:
+        parts.append(boost)
     if power.get('governor'):
         parts.append(f"governor {power['governor']}")
     return ', '.join(parts)

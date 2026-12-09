@@ -74,6 +74,16 @@ class CandidateTest(unittest.TestCase):
                          'only the measured library commit may differ')
         bad_power = make_run(self.root, 'boost', power={'cpufreq_boost': '1'})
         self.assertIn('power state', ' '.join(candidate.identity_differences(baseline, bad_power)))
+        # the per-CPU evidence and the recorded decision alone do not make a run incomparable ...
+        newer = make_run(self.root, 'newer', power={'cpufreq_boost': '0', 'boost_disabled': True,
+                                                    'cpufreq_boost_per_cpu': {'online': '0', 'values': {'0': '0'},
+                                                                              'were_all_zero': True}})
+        self.assertNotIn('power state', ' '.join(candidate.identity_differences(baseline, newer)))
+        # ... but a different decision does
+        per_cpu_on = make_run(self.root, 'per-cpu-on', power={'cpufreq_boost': '0', 'boost_disabled': False,
+                                                             'cpufreq_boost_per_cpu': {'online': '0', 'values': {'0': '1'},
+                                                                                       'were_all_zero': False}})
+        self.assertIn('power state', ' '.join(candidate.identity_differences(baseline, per_cpu_on)))
         changed_host = make_run(self.root, 'host')
         manifest = yaml.safe_load((changed_host / 'run.yaml').read_text())
         manifest['host']['l3_domains'] = 'other'

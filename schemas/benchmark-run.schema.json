@@ -330,7 +330,39 @@
           "additionalProperties": false,
           "properties": {
             "cpufreq_boost": {
-              "type": "string"
+              "type": "string",
+              "description": "The whole-host `/sys/devices/system/cpu/cpufreq/boost`, raw. It decides boost only where `cpufreq_boost_per_cpu` is absent or has a null value."
+            },
+            "cpufreq_boost_per_cpu": {
+              "type": "object",
+              "description": "Each online CPU's own `/sys/devices/system/cpu/cpuN/cpufreq/boost`: `online` is `/sys/devices/system/cpu/online` as read, `values` maps each online CPU number (with a `cpuN` directory) to the raw value or null where that CPU has no per-CPU file, `were_all_zero` is true only when every value is `0`. When every value is non-null this set decides boost (all `0` is off), not `cpufreq_boost`. Absent where the host has no online list or no per-CPU file, and from manifests recorded before this field existed.",
+              "additionalProperties": false,
+              "required": [
+                "online",
+                "values",
+                "were_all_zero"
+              ],
+              "properties": {
+                "online": {
+                  "type": "string"
+                },
+                "values": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "were_all_zero": {
+                  "type": "boolean"
+                }
+              }
+            },
+            "boost_disabled": {
+              "type": "boolean",
+              "description": "The recorder's decision (`hostinfo.boost_decision`) from `cpufreq_boost_per_cpu` when it covers every online CPU, else from `cpufreq_boost`, plus `intel_no_turbo`. Absent where the host exposes no boost switch, and from manifests recorded before this field existed."
             },
             "intel_no_turbo": {
               "type": "string"

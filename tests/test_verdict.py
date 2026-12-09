@@ -264,6 +264,12 @@ class BelowTimingBaseline(unittest.TestCase):
         self.assertTrue(gen_index.boost_on({'host': {'power': {'cpufreq_boost': '1'}}}))
         self.assertFalse(gen_index.boost_on({'host': {'power': {'cpufreq_boost': '0'}}}))
         self.assertFalse(gen_index.boost_on({}))
+        per_cpu = {'online': '0-1', 'values': {'0': '0', '1': '0'}, 'were_all_zero': True}
+        self.assertFalse(gen_index.boost_on({'host': {'power': {'cpufreq_boost': '1', 'cpufreq_boost_per_cpu': per_cpu}}}))
+        per_cpu = {'online': '0-1', 'values': {'0': '0', '1': '1'}, 'were_all_zero': False}
+        self.assertTrue(gen_index.boost_on({'host': {'power': {'cpufreq_boost': '0', 'cpufreq_boost_per_cpu': per_cpu}}}))
+        per_cpu = {'online': '0-1', 'values': {'0': '0', '1': None}, 'were_all_zero': False}
+        self.assertTrue(gen_index.boost_on({'host': {'power': {'cpufreq_boost': '1', 'cpufreq_boost_per_cpu': per_cpu}}}))
         self.assertIn('| current; **boost-on** (', gen_index._row(dict(row, boost_on=True), dual=False))
         self.assertIn('| current |', gen_index._row(dict(row, boost_on=False), dual=False))
 
