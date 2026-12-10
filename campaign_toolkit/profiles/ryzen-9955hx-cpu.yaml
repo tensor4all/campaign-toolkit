@@ -1,0 +1,16 @@
+role: measurement
+name: ryzen-9955hx-cpu
+description: >-
+  AMD Ryzen 9 9955HX, 16 physical and 32 logical CPUs on one NUMA node.
+  The 1, 4 and 8 thread rows use physical cores from the first 32 MiB L3
+  domain. The observer stays on the second L3 domain for every row.
+  Record the host power state for each manual run.
+cpu: AMD Ryzen 9 9955HX
+logical_cpus: 32
+l3: "0-7,16-23: 32 MiB shared; 8-15,24-31: 32 MiB shared"
+smt: {threads_per_core: 2, sibling_offset: 16}
+record_numa: true
+thread_rows:
+  - {threads: 1, measured: "0", observer: "8-15,24-31"}
+  - {threads: 4, measured: "0-3", observer: "8-15,24-31"}
+  - {threads: 8, measured: "0-7", observer: "8-15,24-31"}
