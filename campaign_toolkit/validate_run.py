@@ -250,9 +250,10 @@ def frequency_errors(manifest, run_dir=None):
     Absent is absent: a manifest recorded before this field existed is valid and is not treated as
     an empty record full of nulls. When present, every measured row needs a record naming its own
     CPU set, a row that says it is unobserved must name no observer, a `below_min_freq` or
-    `unmeasured` status must carry a problem, and the raw sample sidecars it names must be beside
-    the cells. Whether the guard failed is the recorder's and `publish_report`'s business, not a
-    malformed manifest.
+    `unmeasured` status must carry a problem, a row with `cells == 0` (no successful cell to judge
+    against `min_freq_khz`) must have `status == "ok"`, and the raw sample sidecars it names must
+    be beside the cells. Whether the guard failed is the recorder's and `publish_report`'s
+    business, not a malformed manifest.
     """
     threads = manifest["threads"]
     record = threads.get("frequency")
@@ -287,6 +288,9 @@ def frequency_errors(manifest, run_dir=None):
                           f"show a frequency below {floor}")
         if status == "unmeasured" and freq is not None:
             errors.append(f"threads.frequency.rows[{key}] says unmeasured but records a frequency")
+        if row["cells"] == 0 and status != "ok":
+            errors.append(f"threads.frequency.rows[{key}] has cells == 0 (no measured cell) and "
+                          f"must be ok, not {status}")
         if status == "ok" and floor is not None:
             if freq is None and row["cells"] > 0:
                 errors.append(f"threads.frequency.rows[{key}] declares min_freq_khz {floor} but records "

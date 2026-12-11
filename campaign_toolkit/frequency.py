@@ -106,7 +106,7 @@ def summarise(samples) -> dict:
     }
 
 
-def guard(min_freq_khz, stats, cells=None) -> tuple[str, list[str]]:
+def guard(min_freq_khz, stats, *, cells) -> tuple[str, list[str]]:
     """The row's status and problems against a profile's optional `min_freq_khz`.
 
     Absent (`None`) is no guard: the row is `ok` even when nothing was readable, because the

@@ -218,6 +218,39 @@ class ShortLabelsTest(unittest.TestCase):
         self.assertTrue(any('float32' in label for label in ticks), ticks)
         self.assertTrue(any('float64' in label for label in ticks), ticks)
 
+    def test_dot_plot_factors_out_shared_dtype_before_v2_order_and_case_axes(self):
+        # #131(5): trend.case_key puts order and declared case_axes after the dtype token.
+        cases = ['small:mul/n4/b1 f64 c', 'small:mul/n8/b1 [block] f64 c extra']
+        values = {('1T', c, 'e'): (1.0 + i, 0.0) for i, c in enumerate(cases)}
+        svg, _ = charts.dot_plot('cases', cases, ['e'], values, ['1T'])
+        texts = charts.effective_text_px(svg)
+        self.assertEqual([content for cls, content, _ in texts if cls == 'subtitle'], ['dtype: f64'])
+        ticks = [content for cls, content, _ in texts if cls == 'tick']
+        self.assertFalse(any('f64' in label for label in ticks), ticks)
+        self.assertIn('mul/n4/b1 c', ticks)
+        self.assertIn('mul/n8/b1 [block] c extra', ticks)
+        # Companion Markdown table intentionally preserves full case keys verbatim.
+        md = charts.dot_plot_markdown('cases', cases, ['e'], values, ['1T'])
+        for case in cases:
+            self.assertIn(f'| `{case}` |', md)
+
+    def test_dot_plot_keeps_dtype_on_a_single_row_chart(self):
+        # #131(6): with only one row, the row label is the only place the dtype appears.
+        cases = ['small:mul/n4/b1 f64 c']
+        values = {('1T', cases[0], 'e'): (1.0, 0.0)}
+        svg, _ = charts.dot_plot('cases', cases, ['e'], values, ['1T'])
+        texts = charts.effective_text_px(svg)
+        self.assertEqual([content for cls, content, _ in texts if cls == 'subtitle'], [])
+        ticks = [content for cls, content, _ in texts if cls == 'tick']
+        self.assertIn('small:mul/n4/b1 f64 c', ticks)
+
+    def test_strip_shared_dtype_skips_when_removal_would_collide_distinct_cases(self):
+        # #131(4): removing a non-trailing dtype token from 'a f64 b' and 'a b f64' would merge them.
+        cases = ['a f64 b', 'a b f64']
+        stripped, shared = charts._strip_shared_dtype(cases)
+        self.assertEqual(stripped, cases)
+        self.assertIsNone(shared)
+
 class LegendTest(unittest.TestCase):
     def test_the_legend_is_above_every_panel(self):
         svg = throughput_svg()

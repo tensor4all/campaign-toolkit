@@ -351,6 +351,36 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertEqual(cell['freq_min_khz'], '')
         self.assertEqual(cell['temp_c'], '')
 
+    def test_ragged_cell_csv_warns_on_stderr_when_skipping_row_sample_annotation(self):
+        # #131(3): a ragged cell CSV is skipped rather than crashing, and names the CSV in a WARNING.
+        original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
+        pin = {'FIXTURE_REV': original['library']['commit'], 'FIXTURE_DIRTY': 'false',
+               'FIXTURE_DIR': str(self.checkout), 'BUILD_FEATURES': '', 'BIN_DIR': str(self.root)}
+        self._profile_with_frequency_row()
+        ragged_body = 'row,total_ms\nmul,1.5,extra\n'
+
+        def process(args, **kwargs):
+            if '--csv' in args:
+                pathlib.Path(args[args.index('--csv') + 1]).write_text(ragged_body)
+            return subprocess.CompletedProcess(args, 0, stdout='all comparisons within tolerance',
+                                               stderr='')
+
+        with contextlib.ExitStack() as stack, contextlib.redirect_stderr(io.StringIO()) as err:
+            for patch in self._record_patches(original, pin):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(record_run, 'l3_domain', return_value={0}))
+            stack.enter_context(mock.patch.object(record_run, 'online_cpus',
+                                                  return_value=set(range(16))))
+            stack.enter_context(mock.patch.object(record_run.subprocess, 'run', side_effect=process))
+            code = record_run.main(['fixture-cpu', 'fixture-kernels', '--threads', '1',
+                                    '--label', 'ragged', '--allow-local-commits'], root=self.root)
+        self.assertEqual(code, 0)
+        run = sorted((self.root / RUN_A_REL).parent.glob('*-ragged'))[-1]
+        self.assertEqual((run / 'run0-small-1t.csv').read_text(), ragged_body)
+        stderr = err.getvalue()
+        self.assertIn('WARNING:', stderr)
+        self.assertIn('run0-small-1t.csv', stderr)
+
     def test_a_row_whose_cells_all_failed_does_not_trip_min_freq_khz(self):
         # #126 item 6: when a row loses all its cells under a declared min_freq_khz, the failure
         # belongs to failed_cells, not to a spurious "did not hold the profile's frequency floor".

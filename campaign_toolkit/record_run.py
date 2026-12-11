@@ -911,9 +911,12 @@ def parse_verify_arm_overrides(items):
 def resolve_verify_arm_plan(suite, overrides, root):
     """Resolve `suite.verify.arms` + CLI overrides into `(arm_plan, full_tensor_below, key)` or None.
 
-    Returns None for a single-arm declaration (absent or at most one arm), leaving single-arm runs
-    unchanged. For two or more arms, returns `[(arm_name, path_or_None), ...]` with this run's own
-    arm (`None`) first so `verification.arms[0]` is the recorded arm.
+    Returns None when `suite.verify.arms` is absent or declares at most one arm and no
+    `--verify-arm` override was passed; passing `--verify-arm` against an undeclared name or a
+    single-arm declaration is refused via `sys.exit`. For two or more arms, pre-checks that every
+    declared/overridden arm source exists, contains `verify-*.csv` files, and is distinct across
+    arms before building or running `verify`, then returns `[(arm_name, path_or_None), ...]` with
+    this run's own arm (`None`) first so `verification.arms[0]` is the recorded arm.
     """
     verify_cfg = suite.get("verify") or {}
     declared = list(verify_cfg.get("arms") or [])
@@ -950,6 +953,14 @@ def resolve_verify_arm_plan(suite, overrides, root):
                  f"only the arm being recorded may omit its path")
     # Put the recorded arm first so `verification.arms[0]` is this run's arm.
     plan.sort(key=lambda item: 0 if item[1] is None else 1)
+    # Fail fast before link preflight, build, or verify if any pre-existing arm source is missing,
+    # empty, a broken symlink, or points to the same verify CSV as another arm.
+    provided = {name: src for name, src in plan if src is not None}
+    if provided:
+        try:
+            diagnostics.check_arm_sources(provided)
+        except ValueError as exc:
+            sys.exit(f"ERROR: cross-implementation verification plan refused: {exc}")
     full_tensor_below = int(verify_cfg.get("full_tensor_below", 0))
     verify_key = tuple(verify_cfg.get("key") or diagnostics.KEY)
     return plan, full_tensor_below, verify_key
@@ -1451,7 +1462,12 @@ def main(argv=None, root=None):
                     row["cells"] += 1
                     row["samples"].append(sample_file.name)
                     row["_samples"].extend(sampler.samples)
-                    frequency.annotate_csv(run_dir / f"{stem}.csv", cell_frequency, row_sample_columns)
+                    cell_csv = run_dir / f"{stem}.csv"
+                    if (any(row_sample_columns.get(k) for k in frequency.SAMPLE_STATS)
+                            and not frequency.annotate_csv(cell_csv, cell_frequency, row_sample_columns)):
+                        print(f"WARNING: skipped row-sample annotation for {cell_csv.name} "
+                              f"(empty or ragged CSV); declared row_samples.columns were not added",
+                              file=sys.stderr)
         moved = sources_moved()
         if moved:
             for source, why in moved:

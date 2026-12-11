@@ -349,22 +349,29 @@ def short_label(label, limit=CASE_LABEL_CHARS):
 
 
 CASE_SENTINEL = '/n1/b1'    # the size/batch suffix of a case with neither: noise when on every row
-_TRAILING_DTYPE = re.compile(
-    r'^(.+)\s+(f16|f32|f64|bf16|c32|c64|c128|float16|float32|float64|complex64|complex128)$'
+# Match a whitespace-delimited dtype token in `trend.case_key` format:
+# `<regime>:<case> <dtype>[ <order>][ <case_axis>...]`.
+_DTYPE_TOKEN = re.compile(
+    r'^(.+)\s+(f16|f32|f64|bf16|c32|c64|c128|float16|float32|float64|complex64|complex128)(?:\s+(.+))?$'
 )
 
 
 def _strip_shared_dtype(cases):
-    """If every case in a multi-row chart shares one trailing dtype token, factor it out."""
+    """If every case in a multi-row chart shares one dtype token, factor it out into the subtitle.
+
+    Single-row charts keep the dtype on the row label itself (with one row, the row label is the
+    only place the dtype appears). If removing the token would merge distinct cases (for example,
+    `'a f64 b'` vs `'a b f64'`), leave all labels unchanged.
+    """
     if len(set(cases)) <= 1:
         return list(cases), None
-    matches = [_TRAILING_DTYPE.match(s) for s in cases]
+    matches = [_DTYPE_TOKEN.match(s) for s in cases]
     if not all(matches):
         return list(cases), None
     dtypes = {m.group(2) for m in matches}
     if len(dtypes) != 1:
         return list(cases), None
-    stripped = [m.group(1) for m in matches]
+    stripped = [f'{m.group(1)} {m.group(3)}' if m.group(3) else m.group(1) for m in matches]
     if len(set(stripped)) != len(set(cases)):
         return list(cases), None
     return stripped, next(iter(dtypes))
@@ -483,7 +490,13 @@ def dot_plot(title, cases, engines, values, panels, unit='ms'):
 
 
 def dot_plot_markdown(title, cases, engines, values, panels, unit='ms'):
-    """The numbers of `dot_plot`, as a Markdown table per panel."""
+    """The numbers of `dot_plot`, as a Markdown table per panel.
+
+    Unlike the SVG in `dot_plot` (which shortens row labels with `short_labels` and moves a
+    shared dtype into the subtitle), each Markdown row intentionally keeps its full `case` key
+    verbatim (prefix, sentinel, dtype, and trailing axes) so the plotted-data table matches the
+    exact `case_key` strings in `points.json` and `trend`.
+    """
     lines = [f'# {title} - plotted data', '',
              f'Each value is the median time in {unit} with its between-start spread (`+-`); '
              'a dot means the engine has no row for that case.', '']
