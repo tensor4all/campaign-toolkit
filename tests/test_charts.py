@@ -196,6 +196,28 @@ class ShortLabelsTest(unittest.TestCase):
         widths = [w for _, _, w, _ in panel_rects(svg)]
         self.assertTrue(widths and all(w > 100 for w in widths))
 
+    def test_dot_plot_moves_a_shared_dtype_into_the_subtitle(self):
+        cases = ['cpueinsum:alpha/n1/b1 float64', 'cpueinsum:beta/n1/b1 float64']
+        values = {(p, c, 'e'): (1.0 + i, 0.0) for i, c in enumerate(cases) for p in ('1T', '4T')}
+        svg, _ = charts.dot_plot('cases', cases, ['e'], values, ['1T', '4T'])
+        texts = charts.effective_text_px(svg)
+        subtitles = [content for cls, content, _ in texts if cls == 'subtitle']
+        ticks = [content for cls, content, _ in texts if cls == 'tick']
+        self.assertEqual(subtitles, ['dtype: float64'])
+        self.assertFalse(any('float64' in label for label in ticks), ticks)
+        self.assertIn('alpha', ticks)
+        self.assertIn('beta', ticks)
+
+    def test_dot_plot_keeps_mixed_dtypes_on_each_row_label(self):
+        cases = ['cpueinsum:alpha/n1/b1 float32', 'cpueinsum:beta/n1/b1 float64']
+        values = {('1T', c, 'e'): (1.0 + i, 0.0) for i, c in enumerate(cases)}
+        svg, _ = charts.dot_plot('cases', cases, ['e'], values, ['1T'])
+        texts = charts.effective_text_px(svg)
+        self.assertEqual([content for cls, content, _ in texts if cls == 'subtitle'], [])
+        ticks = [content for cls, content, _ in texts if cls == 'tick']
+        self.assertTrue(any('float32' in label for label in ticks), ticks)
+        self.assertTrue(any('float64' in label for label in ticks), ticks)
+
 class LegendTest(unittest.TestCase):
     def test_the_legend_is_above_every_panel(self):
         svg = throughput_svg()

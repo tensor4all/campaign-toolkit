@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
-from campaign_toolkit import report_run  # noqa: E402
+from campaign_toolkit import compare_runs, report_run  # noqa: E402
 
 KEY = ('gemm', 'gemm/4096x4096x4096/b1', 'f64', 'f', 64)
 ROWS = ['faer-fork', 'lapack-mkl']
@@ -68,6 +68,20 @@ class Verdict(unittest.TestCase):
     def test_the_forks_between_start_range_is_checked_too(self):
         # Mirror: the row whose starts disagree is the fork, not the compared row.
         self.assertIs(verdict([1.5, 2.5], [1.0, 1.0]), False)       # fork range 1 == diff 1
+
+    def test_both_rows_between_start_ranges_exceeding_the_difference_is_not_a_verdict(self):
+        # Five starts per row so the `±` sum (0.707 ms) and the relative band (0.05 vs |log| 0.086)
+        # both clear the 0.9 ms difference while *both* rows' between-start ranges (1.0 ms each)
+        # exceed it at once; shifting the other row to a 1.1 ms difference clears the range rule.
+        fork = [9.5, 10.0, 10.0, 10.0, 10.5]        # median 10.0, range 1.0, ± 0.354
+        other = [10.4, 10.9, 10.9, 10.9, 11.4]      # median 10.9, range 1.0, ± 0.354
+        diff = abs(statistics.median(other) - statistics.median(fork))
+        self.assertGreater(diff, statistics.stdev(fork) + statistics.stdev(other))
+        self.assertLess(diff, max(fork) - min(fork))
+        self.assertLess(diff, max(other) - min(other))
+        self.assertIs(verdict(fork, other), False)
+        ratio, _, _ = verdict(fork, [v + 0.2 for v in other])   # median 11.1, diff 1.1 > range 1.0
+        self.assertLess(ratio, 1)
 
     def test_the_w_rule_takes_precedence_over_the_range_rule(self):
         # A cell can fail both: the other row's starts span 1.2 ms around median 2 (range > the
@@ -158,6 +172,28 @@ class Verdict(unittest.TestCase):
         within = {KEY: {'faer-fork': [0.01], 'lapack-mkl': [0.02]}}
         text = report_run.spread_guide_text(best, within)
         self.assertIn('`±`, `W` or between-start range (the magnitude behind `!` and `p`)', text)
+
+
+class CompareRunsMark(unittest.TestCase):
+    """`compare_runs.cell_mark` (#87 sibling): faster/slower needs repeats and must clear the spread."""
+
+    def test_a_single_repeat_scan_is_never_marked(self):
+        self.assertEqual(compare_runs.cell_mark([100.0], [80.0]), '')
+        self.assertEqual(compare_runs.cell_mark([100.0, 100.1], [80.0]), '')
+
+    def test_a_change_inside_the_five_percent_band_is_not_marked(self):
+        self.assertEqual(compare_runs.cell_mark([100.0, 100.01], [96.0, 96.01]), '')
+        self.assertEqual(compare_runs.cell_mark([100.0, 100.01], [104.0, 104.01]), '')
+
+    def test_a_change_inside_a_sides_repeat_range_or_sd_sum_is_not_marked(self):
+        # 100 -> 90 clears -5% (0.90), but before's repeat range is 20 ms (> 10 ms difference).
+        self.assertEqual(compare_runs.cell_mark([100.0, 120.0], [90.0, 90.5]), '')
+        # Both ranges (10 ms) are below the 14 ms difference, but the SD sum (14.142 ms) is not.
+        self.assertEqual(compare_runs.cell_mark([100.0, 110.0], [114.0, 124.0]), '')
+
+    def test_a_change_beyond_five_percent_sd_sum_and_ranges_is_marked(self):
+        self.assertEqual(compare_runs.cell_mark([100.0, 100.5], [90.0, 90.5]), ' **faster**')
+        self.assertEqual(compare_runs.cell_mark([100.0, 100.5], [110.0, 110.5]), ' slower')
 
 
 class BelowTimingBaseline(unittest.TestCase):

@@ -288,10 +288,10 @@ def frequency_errors(manifest, run_dir=None):
         if status == "unmeasured" and freq is not None:
             errors.append(f"threads.frequency.rows[{key}] says unmeasured but records a frequency")
         if status == "ok" and floor is not None:
-            if freq is None:
+            if freq is None and row["cells"] > 0:
                 errors.append(f"threads.frequency.rows[{key}] declares min_freq_khz {floor} but records "
                               f"no frequency and is not unmeasured")
-            elif freq["min"] < floor:
+            elif freq is not None and freq["min"] < floor:
                 errors.append(f"threads.frequency.rows[{key}] is ok but fell to {freq['min']} kHz, "
                               f"below its min_freq_khz {floor}")
         if row["cells"] != len(row["samples"]):

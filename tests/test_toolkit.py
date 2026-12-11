@@ -351,6 +351,69 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertEqual(cell['freq_min_khz'], '')
         self.assertEqual(cell['temp_c'], '')
 
+    def test_a_row_whose_cells_all_failed_does_not_trip_min_freq_khz(self):
+        # #126 item 6: when a row loses all its cells under a declared min_freq_khz, the failure
+        # belongs to failed_cells, not to a spurious "did not hold the profile's frequency floor".
+        original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
+        source_csv = self.root / RUN_A_REL / original['result_files'][0]
+        pin = {'FIXTURE_REV': original['library']['commit'], 'FIXTURE_DIRTY': 'false',
+               'FIXTURE_DIR': str(self.checkout), 'BUILD_FEATURES': '', 'BIN_DIR': str(self.root)}
+        profiles = self.root / 'benchmarks/profiles.yaml'
+        declared_profiles = yaml.safe_load(profiles.read_text())
+        declared_profiles['profiles'][0]['thread_rows'] = [
+            {'threads': 1, 'measured': '0', 'observer': '2-7'},
+            {'threads': 2, 'measured': '0,1', 'observer': '2-7'},
+        ]
+        declared_profiles['profiles'][0]['min_freq_khz'] = 2_500_000
+        profiles.write_text(yaml.safe_dump(declared_profiles))
+        suite_path = self.root / SUITE_REL
+        declared_suite = yaml.safe_load(suite_path.read_text())
+        declared_suite['runs'][0]['threads'] = [1, 2]
+        declared_suite['runs'][0]['cpu_sets'] = ['0', '0,1']
+        suite_path.write_text(yaml.safe_dump(declared_suite))
+
+        def process(args, **kwargs):
+            if '--csv' in args:
+                csv_path = pathlib.Path(args[args.index('--csv') + 1])
+                if csv_path.name.endswith('-2t.csv'):
+                    return subprocess.CompletedProcess(args, 1, stdout='', stderr='boom\n')
+                shutil.copyfile(source_csv, csv_path)
+            return subprocess.CompletedProcess(args, 0, stdout='all comparisons within tolerance',
+                                               stderr='')
+
+        with contextlib.ExitStack() as stack:
+            for patch in self._record_patches(original, pin):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(record_run, 'l3_domain', return_value={0, 1}))
+            stack.enter_context(mock.patch.object(record_run, 'online_cpus',
+                                                  return_value=set(range(16))))
+            stack.enter_context(mock.patch.object(record_run.subprocess, 'run', side_effect=process))
+            code = record_run.main(['fixture-cpu', 'fixture-kernels', '--threads', '1,2',
+                                    '--label', 'failrow', '--allow-local-commits'], root=self.root)
+        run = sorted((self.root / RUN_A_REL).parent.glob('*-failrow'))[-1]
+        self.assertEqual(code, 0)
+        manifest = campaign.load(run / 'run.yaml')
+        self.assertEqual([c['cell'] for c in manifest['failed_cells']], ['run0-small-2t'])
+        record = manifest['threads']['frequency']
+        self.assertTrue(record['ok'])
+        row2 = record['rows']['2']
+        self.assertEqual((row2['cells'], row2['sample_count'], row2['status'], row2['problems']),
+                         (0, 0, 'ok', []))
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        self.assertEqual(report_run.main(['--run-dir', str(run)], root=self.root), 0)
+        report = (run / 'report.md').read_text()
+        self.assertIn('2T: no successful cell', report)
+        self.assertNotIn("below its profile's `min_freq_khz`", report)
+        # Contrast: a row whose cell succeeded on a host with unreadable sysfs still trips unmeasured.
+        empty = pathlib.Path(self.tmp.name) / 'no-sysfs-guard'
+        empty.mkdir()
+        code_unmeasured, run_unmeasured = self._record_with_frequency(
+            'unmeasured', min_freq=2_500_000, sysfs=empty)
+        self.assertEqual(code_unmeasured, 1)
+        unmeasured_record = campaign.load(run_unmeasured / 'run.yaml')['threads']['frequency']
+        self.assertIs(unmeasured_record['ok'], False)
+        self.assertEqual(unmeasured_record['rows']['1']['status'], 'unmeasured')
+
     def test_a_manifest_recorded_before_frequency_is_absent_not_null_and_still_valid(self):
         run = self.root / RUN_A_REL
         manifest = campaign.load(run / 'run.yaml')

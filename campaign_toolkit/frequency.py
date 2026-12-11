@@ -106,15 +106,17 @@ def summarise(samples) -> dict:
     }
 
 
-def guard(min_freq_khz, stats) -> tuple[str, list[str]]:
+def guard(min_freq_khz, stats, cells=None) -> tuple[str, list[str]]:
     """The row's status and problems against a profile's optional `min_freq_khz`.
 
     Absent (`None`) is no guard: the row is `ok` even when nothing was readable, because the
-    manifest and the sidecar say the value is null rather than a number. A declared guard whose
-    frequency could not be read is `unmeasured` and a problem: a row that cannot show it held
-    the floor is not evidence that it did.
+    manifest and the sidecar say the value is null rather than a number. A row whose cells all
+    failed (`cells == 0`) has no measured cell to evaluate against `min_freq_khz` (the failure is
+    already recorded in `failed_cells`), so it is `ok` here rather than `unmeasured`. Otherwise a
+    declared guard whose frequency could not be read is `unmeasured` and a problem: a row that
+    cannot show it held the floor is not evidence that it did.
     """
-    if min_freq_khz is None:
+    if min_freq_khz is None or cells == 0:
         return "ok", []
     freq = stats.get("freq_khz")
     if freq is None:
@@ -158,7 +160,8 @@ def annotate_csv(path, stats, columns) -> bool:
     name the campaign declares (`row_samples.columns`). The package holds no campaign's names.
     A column the harness already wrote is kept when it has a value; only empty cells are filled.
     The file is replaced atomically, so a reader never sees a half-rewritten CSV. Returns True
-    when the CSV exists and was considered, False when there is nothing to annotate.
+    when the CSV exists and was considered, False when there is nothing to annotate or when a
+    ragged CSV (a row wider than its header) is skipped rather than crashing the cell loop.
     """
     path = pathlib.Path(path)
     wanted = [(key, columns[key]) for key in SAMPLE_STATS if columns.get(key)]
@@ -168,12 +171,14 @@ def annotate_csv(path, stats, columns) -> bool:
         reader = csv.DictReader(handle)
         fields = list(reader.fieldnames or [])
         rows = list(reader)
+    if not fields or any(None in row for row in rows):
+        return False
     for _key, name in wanted:
         if name not in fields:
             fields.append(name)
     for row in rows:
         for key, name in wanted:
-            if not str(row.get(name, "")).strip():
+            if not str(row.get(name) or "").strip():
                 row[name] = _cell(stats, key)
     temporary = path.with_name(path.name + ".tmp")
     with open(temporary, "w", newline="") as handle:

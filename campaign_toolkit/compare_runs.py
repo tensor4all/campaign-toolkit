@@ -76,6 +76,27 @@ def shape(key) -> str:
     return case_label(key)
 
 
+def cell_mark(before_times, after_times) -> str:
+    """` **faster**` / ` slower` only when both runs have repeats and the move clears the spread.
+
+    Sibling of `report_run.comparison_verdict` (#87): a bare ±5% ratio without a spread gate
+    labels noise as a change. A single-repeat scan carries no A/A spread, and when both sides have
+    at least two repeats the difference between their minima must exceed ±5%, the sum of the two
+    sides' between-repeat SDs, and each side's between-repeat range (`max - min`).
+    """
+    if len(before_times) < 2 or len(after_times) < 2:
+        return ""
+    b, a = min(before_times), min(after_times)
+    if b <= 0 or a <= 0 or 0.95 <= a / b <= 1.05:
+        return ""
+    diff = abs(a - b)
+    spread = statistics.stdev(before_times) + statistics.stdev(after_times)
+    worst_range = max(max(before_times) - min(before_times), max(after_times) - min(after_times))
+    if diff <= spread or diff <= worst_range:
+        return ""
+    return " **faster**" if a < b else " slower"
+
+
 def aggregate(pairs):
     """(family, engine row, threads, dtype) -> ratios, for the family-level table.
 
@@ -161,7 +182,7 @@ def main(argv=None, root=None) -> int:
     for key in keys:
         b, a = min(before[key]), min(after[key])
         pairs.append((key, a / b))
-        mark = "" if 0.95 <= a / b <= 1.05 else (" **faster**" if a < b else " slower")
+        mark = cell_mark(before[key], after[key])
         print(f"| {shape(key)} | {b:.6g} | {a:.6g} | {a / b:.3f}{mark} |")
 
     print()

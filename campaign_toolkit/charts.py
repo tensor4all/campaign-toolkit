@@ -349,6 +349,25 @@ def short_label(label, limit=CASE_LABEL_CHARS):
 
 
 CASE_SENTINEL = '/n1/b1'    # the size/batch suffix of a case with neither: noise when on every row
+_TRAILING_DTYPE = re.compile(
+    r'^(.+)\s+(f16|f32|f64|bf16|c32|c64|c128|float16|float32|float64|complex64|complex128)$'
+)
+
+
+def _strip_shared_dtype(cases):
+    """If every case in a multi-row chart shares one trailing dtype token, factor it out."""
+    if len(set(cases)) <= 1:
+        return list(cases), None
+    matches = [_TRAILING_DTYPE.match(s) for s in cases]
+    if not all(matches):
+        return list(cases), None
+    dtypes = {m.group(2) for m in matches}
+    if len(dtypes) != 1:
+        return list(cases), None
+    stripped = [m.group(1) for m in matches]
+    if len(set(stripped)) != len(set(cases)):
+        return list(cases), None
+    return stripped, next(iter(dtypes))
 
 
 def short_labels(labels, limit=CASE_LABEL_CHARS):
@@ -408,7 +427,8 @@ def dot_plot(title, cases, engines, values, panels, unit='ms'):
     """
     font = FONT['tick']
     row_h = 1.6 * font
-    labels = short_labels(cases)
+    display_cases, shared_dtype = _strip_shared_dtype(cases)
+    labels = short_labels(display_cases)
     lead_w = 0.62 * font * max((len(label) for label in labels), default=1) + 20
     top_pad, bottom = 24 + FONT['panel'], 80
     panel_h = top_pad + row_h * max(len(cases), 1) + bottom
@@ -457,8 +477,9 @@ def dot_plot(title, cases, engines, values, panels, unit='ms'):
 
     columns = min(len(panels), PANELS_PER_ROW) or 1
     panel_w = max(1, min(440, (MAX_WIDTH - 2 * GAP - lead_w - (columns - 1) * GAP) // columns))
+    subtitle = f'dtype: {shared_dtype}' if shared_dtype else ''
     return figure(title, entries, [panel(name) for name in panels], panel_w=panel_w, panel_h=panel_h,
-                  lead_w=lead_w, lead=lead)
+                  lead_w=lead_w, lead=lead, subtitle=subtitle)
 
 
 def dot_plot_markdown(title, cases, engines, values, panels, unit='ms'):
