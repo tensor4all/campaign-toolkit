@@ -348,9 +348,9 @@ class StackFilesTest(unittest.TestCase):
     def test_every_commit_is_a_full_sha_and_the_known_pins_are_present(self):
         libs = stackmod.load()["libraries"]
         commits = {k: v["commit"] for k, v in libs.items()}
-        self.assertEqual(commits["colmat"], "81560db94498478e8dd65153739e208391e434b6")
-        self.assertIsNone(libs["colmat"]["version"])   # main is in no release; the source is unnamed by a tag
-        self.assertIsNone(libs["colmat"]["tag"])
+        self.assertEqual(commits["colmat"], "7b9ad9af145a9ee61eff22def10fdc9453562398")
+        self.assertEqual(libs["colmat"]["version"], "0.35.0")
+        self.assertEqual(libs["colmat"]["tag"], "v0.35.0")
         self.assertTrue(commits["tlinalg"].startswith("53d1f0d"))
         self.assertTrue(commits["tcontract"].startswith("807183f"))
         self.assertIsNone(libs["tcontract"]["version"])

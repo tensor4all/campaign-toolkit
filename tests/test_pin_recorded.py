@@ -171,7 +171,7 @@ class MeasuredHoldTest(unittest.TestCase):
                 if "measured" in u}
         # No hold at all: the four v2 campaigns (tcbench, per-shape, qcbench, zqcbench) were
         # recorded at 807183f on epyc-9575f on 2026-11-17, and colmat-benchmark's pin moves to
-        # 81560db9 in the PR that records it there (evo2, colmat-benchmark#129); that repository
+        # 7b9ad9af1 (colmat 0.35.0) in the PR that records it there; that repository
         # pins this toolkit by revision, so its CI checks the old stack until that PR re-pins it.
         self.assertEqual(held, {})
 
