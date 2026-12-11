@@ -129,9 +129,15 @@ class FrequencyTest(unittest.TestCase):
         empty_stats = {"freq_khz": None, "temp_max_c": None, "sample_count": 0}
         self.assertEqual(frequency.guard(2_500_000, empty_stats, cells=0), ("ok", []))
         self.assertEqual(frequency.guard(2_500_000, empty_stats, cells=1)[0], "unmeasured")
-        # `cells` is a required keyword argument so callers cannot silently fall back to unmeasured.
+
+    def test_guard_requires_the_cell_count_as_a_keyword_argument(self):
+        # #131(7) / #132 note 4: `cells` is keyword-only and required, a deliberate break for
+        # out-of-tree callers - leaving it out must not quietly fall back to `unmeasured`.
+        empty_stats = {"freq_khz": None, "temp_max_c": None, "sample_count": 0}
         with self.assertRaises(TypeError):
             frequency.guard(2_500_000, empty_stats)
+        with self.assertRaises(TypeError):
+            frequency.guard(2_500_000, empty_stats, 0)
 
     def test_the_run_schema_rejects_a_zero_sampling_interval(self):
         packaged = TOOLKIT / "campaign_toolkit/schemas/benchmark-run.schema.json"
@@ -139,13 +145,21 @@ class FrequencyTest(unittest.TestCase):
         self.assertEqual(packaged.read_bytes(), top_level.read_bytes())
         schema = json.loads(packaged.read_text())
         freq_schema = schema["properties"]["threads"]["properties"]["frequency"]
-        self.assertIn("cells > 0", freq_schema["description"])
-        self.assertIn("cells == 0", freq_schema["description"])
         interval = freq_schema["properties"]["interval_s"]
         self.assertEqual(interval["minimum"], 0.001)
         jsonschema_lite.validate(10.0, interval)
         with self.assertRaises(jsonschema_lite.ValidationError):
             jsonschema_lite.validate(0, interval)
+
+    def test_the_run_schema_description_states_the_cells_zero_rule_and_its_age(self):
+        # #132 note 5: the `cells == 0` rule is newer than some archived manifests, so the
+        # description has to say both the rule and that re-validating an older run reports it.
+        packaged = TOOLKIT / "campaign_toolkit/schemas/benchmark-run.schema.json"
+        schema = json.loads(packaged.read_text())
+        description = schema["properties"]["threads"]["properties"]["frequency"]["description"]
+        self.assertIn("cells > 0", description)
+        self.assertIn("cells == 0", description)
+        self.assertIn("re-validating a run recorded before it", description)
 
     def test_start_pins_the_sampling_thread_and_records_a_pin_error(self):
         freqs = fake_sysfs(self.root / "sysfs", {0: 3_000_000}, (45.0,))

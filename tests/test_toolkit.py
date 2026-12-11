@@ -352,7 +352,8 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertEqual(cell['temp_c'], '')
 
     def test_ragged_cell_csv_warns_on_stderr_when_skipping_row_sample_annotation(self):
-        # #131(3): a ragged cell CSV is skipped rather than crashing, and names the CSV in a WARNING.
+        # #131(3) / #132 note 6: a ragged cell CSV is skipped rather than crashing, and the warning
+        # names the CSV once per run, not once per cell (two process sets print one line here).
         original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
         pin = {'FIXTURE_REV': original['library']['commit'], 'FIXTURE_DIRTY': 'false',
                'FIXTURE_DIR': str(self.checkout), 'BUILD_FEATURES': '', 'BIN_DIR': str(self.root)}
@@ -373,13 +374,17 @@ class FixtureCampaignTest(unittest.TestCase):
                                                   return_value=set(range(16))))
             stack.enter_context(mock.patch.object(record_run.subprocess, 'run', side_effect=process))
             code = record_run.main(['fixture-cpu', 'fixture-kernels', '--threads', '1',
+                                    '--aa', '2',
                                     '--label', 'ragged', '--allow-local-commits'], root=self.root)
         self.assertEqual(code, 0)
         run = sorted((self.root / RUN_A_REL).parent.glob('*-ragged'))[-1]
-        self.assertEqual((run / 'run0-small-1t.csv').read_text(), ragged_body)
+        for rep in (0, 1):
+            self.assertEqual((run / f'run{rep}-small-1t.csv').read_text(), ragged_body)
         stderr = err.getvalue()
-        self.assertIn('WARNING:', stderr)
+        self.assertEqual(stderr.count('WARNING: skipped row-sample annotation'), 1, stderr)
+        self.assertIn('2 cell CSV(s)', stderr)
         self.assertIn('run0-small-1t.csv', stderr)
+        self.assertIn('run1-small-1t.csv', stderr)
 
     def test_a_row_whose_cells_all_failed_does_not_trip_min_freq_khz(self):
         # #126 item 6: when a row loses all its cells under a declared min_freq_khz, the failure

@@ -115,6 +115,10 @@ def guard(min_freq_khz, stats, *, cells) -> tuple[str, list[str]]:
     already recorded in `failed_cells`), so it is `ok` here rather than `unmeasured`. Otherwise a
     declared guard whose frequency could not be read is `unmeasured` and a problem: a row that
     cannot show it held the floor is not evidence that it did.
+
+    `cells` is keyword-only and required (#131(7)): a caller that leaves it out would silently get
+    the old `unmeasured` for a row that measured nothing, so this is a deliberate break for
+    out-of-tree callers of the public `frequency.guard` - pass `cells=row["cells"]`.
     """
     if min_freq_khz is None or cells == 0:
         return "ok", []
@@ -153,6 +157,16 @@ def _cell(stats, key):
     return "" if stats.get("temp_max_c") is None else stats["temp_max_c"]
 
 
+def wanted_columns(columns) -> list[tuple[str, str]]:
+    """The `(statistic, column name)` pairs `columns` declares, in `SAMPLE_STATS` order.
+
+    `columns` maps a statistic to the column name the campaign declares
+    (`row_samples.columns`); a statistic mapped to an empty name declares nothing, so a campaign
+    with no declared columns gets `[]` here and nothing to annotate or warn about.
+    """
+    return [(key, columns[key]) for key in SAMPLE_STATS if columns.get(key)]
+
+
 def annotate_csv(path, stats, columns) -> bool:
     """Add the campaign's declared sample columns to one cell's CSV.
 
@@ -164,7 +178,7 @@ def annotate_csv(path, stats, columns) -> bool:
     ragged CSV (a row wider than its header) is skipped rather than crashing the cell loop.
     """
     path = pathlib.Path(path)
-    wanted = [(key, columns[key]) for key in SAMPLE_STATS if columns.get(key)]
+    wanted = wanted_columns(columns)
     if not wanted or not path.exists():
         return False
     with open(path, newline="") as handle:

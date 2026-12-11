@@ -245,11 +245,17 @@ class ShortLabelsTest(unittest.TestCase):
         self.assertIn('small:mul/n4/b1 f64 c', ticks)
 
     def test_strip_shared_dtype_skips_when_removal_would_collide_distinct_cases(self):
-        # #131(4): removing a non-trailing dtype token from 'a f64 b' and 'a b f64' would merge them.
+        # #131(4) / #132 note 2: removing a non-trailing dtype token from 'a f64 b' and 'a b f64'
+        # would merge them. The same two shapes are stripped when nothing collides, so this pair
+        # proves the guard at the end of `_strip_shared_dtype` is what returned the cases - a run
+        # through the "no dtype token matched" early return would leave the second pair unchanged.
         cases = ['a f64 b', 'a b f64']
         stripped, shared = charts._strip_shared_dtype(cases)
         self.assertEqual(stripped, cases)
         self.assertIsNone(shared)
+        distinct, shared = charts._strip_shared_dtype(['a f64 b', 'c f64 d'])
+        self.assertEqual((distinct, shared), (['a b', 'c d'], 'f64'))
+
 
 class LegendTest(unittest.TestCase):
     def test_the_legend_is_above_every_panel(self):

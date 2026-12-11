@@ -314,8 +314,11 @@ def frequency_errors(manifest, run_dir=None):
     CPU set, a row that says it is unobserved must name no observer, a `below_min_freq` or
     `unmeasured` status must carry a problem, a row with `cells == 0` (no successful cell to judge
     against `min_freq_khz`) must have `status == "ok"`, and the raw sample sidecars it names must
-    be beside the cells. Whether the guard failed is the recorder's and `publish_report`'s
-    business, not a malformed manifest.
+    be beside the cells. The `cells == 0` rule is newer than some archived manifests: a run
+    recorded before it can carry a row the recorder of the day called `unmeasured` with
+    `cells == 0`, and re-validating that run now reports it (the current recorder cannot write
+    that row). Whether the guard failed is the recorder's and `publish_report`'s business, not a
+    malformed manifest.
     """
     threads = manifest["threads"]
     record = threads.get("frequency")
