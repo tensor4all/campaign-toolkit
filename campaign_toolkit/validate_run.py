@@ -216,6 +216,32 @@ def check_declaration(manifest, suite, spec, errors):
               and recorded_engines == declared_engines)
     if rs.get("covers_declared_suite") != covers:
         errors.append(f"run_spec.covers_declared_suite should be {covers}")
+    if collector_arm is not None:
+        collector = manifest.get("collector")
+        if isinstance(collector, dict):
+            declared_cfg = descriptor.current().collector_config(collector_arm) or {}
+            declared_skips = dict(declared_cfg.get("skipped_families") or {})
+            recorded_skips = dict(collector.get("skipped_families") or {})
+            if recorded_skips != declared_skips:
+                offending = sorted(
+                    (set(recorded_skips) ^ set(declared_skips))
+                    | {f for f in set(recorded_skips) & set(declared_skips)
+                       if recorded_skips[f] != declared_skips[f]}
+                )
+                errors.append(
+                    f"collector.skipped_families does not match "
+                    f"external_collectors[{collector_arm!r}].skipped_families "
+                    f"(order-insensitive) for {offending}: "
+                    f"recorded {recorded_skips!r}, declared {declared_skips!r}"
+                )
+            arm_families = sorted({f for p in declared.values() for f in p["families"]})
+            outside = sorted(set(recorded_skips) - set(arm_families))
+            if outside:
+                errors.append(
+                    f"collector.skipped_families names {outside} outside the narrowed grid for "
+                    f"collector {collector_arm!r}: recorded {sorted(recorded_skips)}, "
+                    f"declared arm families {arm_families}"
+                )
 
 
 def check_commit(identity, info, errors):

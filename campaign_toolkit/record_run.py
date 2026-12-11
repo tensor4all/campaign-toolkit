@@ -1189,7 +1189,7 @@ def main(argv=None, root=None):
     if renamed:
         print(f"note: engine(s) {renamed} were renamed; recording under "
               f"{[d.canonical_engine(e) for e in renamed]}", file=sys.stderr)
-        engines = [d.canonical_engine(e) for e in renamed]
+        engines = [d.canonical_engine(e) for e in engines]
     if collector_name is not None:
         bad_engines = [e for e in engines if provider_of(e) != collector_name]
         if bad_engines:

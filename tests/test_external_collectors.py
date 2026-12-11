@@ -1,4 +1,6 @@
 """Tests for external-collector arms (`external_collectors` / `--collector`)."""
+import contextlib
+import csv
 import hashlib
 import io
 import json
@@ -464,6 +466,113 @@ class ExternalCollectorTest(unittest.TestCase):
         # Restore valid manifest.
         manifest_path.write_text(yaml.safe_dump(original, sort_keys=False))
         self.assertEqual(validate_run.validate(manifest_path), [])
+
+    def test_declarations_reject_unknown_family_in_collector_skipped_families(self):
+        cfg_path = self.root / "benchmarks/campaign.yaml"
+        raw = yaml.safe_load(cfg_path.read_text())
+        raw["external_collectors"]["pyfake"]["skipped_families"]["no_such_family"] = "fabricated"
+        cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False))
+        problems = declarations.check(self.root, out=io.StringIO())
+        self.assertTrue(
+            any("skipped_families" in p and "no_such_family" in p for p in problems),
+            problems,
+        )
+
+    def test_validate_run_rejects_fabricated_or_out_of_grid_collector_skipped_families(self):
+        fake_toolkit = {"commit": "1" * 40, "dirty": False, "measured_path": str(TOOLKIT_ROOT)}
+        with (mock.patch.object(record_run, "toolkit_identity", return_value=fake_toolkit),
+              mock.patch.object(record_run, "source_changed", return_value=False),
+              mock.patch.object(record_run, "require_boost_disabled", return_value=None)):
+            self.assertEqual(record_run.main([
+                "test-unpinned", "comp", "--collector", "pyfake",
+                "--external-provider-json", str(self.provider_json),
+                "--allow-local-commits", "--no-publish",
+                "--aa", "2", "--reps", "3", "--prime-ms", "1", "--label", "skipcheck",
+            ], root=self.root), 0)
+        run_dir = next((self.root / "data/results/test-unpinned/comp").glob("*-skipcheck"))
+        manifest_path = run_dir / "run.yaml"
+        manifest = campaign.load(manifest_path)
+
+        # Fabricate an extra skipped family ('cholesky') in both the verify census CSV and every
+        # timing CSV, plus in manifest.collector.skipped_families, without declaring it in
+        # campaign.yaml. timing_evidence alone accepts the self-consistent CSVs, while
+        # validate_run must exit non-zero and name the offending family and both sides.
+        fabricated_reason = "fabricated skip reason"
+        for name in list(manifest["verification_files"]) + list(manifest["result_files"]):
+            csv_path = run_dir / name
+            with csv_path.open(newline="") as handle:
+                reader = csv.DictReader(handle)
+                fieldnames = reader.fieldnames
+                rows = list(reader)
+            for row in rows:
+                if row["family"] == "cholesky":
+                    row["status"] = "skipped"
+                    row["note"] = fabricated_reason
+                    row["samples_ms"] = ""
+                    row["total_ms"] = "0.000000"
+                    row["per_item_us"] = "0.000000"
+            with csv_path.open("w", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+
+        tampered = dict(
+            manifest,
+            collector={
+                **manifest["collector"],
+                "skipped_families": {
+                    **manifest["collector"]["skipped_families"],
+                    "cholesky": fabricated_reason,
+                },
+            },
+        )
+        manifest_path.write_text(yaml.safe_dump(tampered, sort_keys=False))
+        # Confirm timing_evidence alone does not catch a fabricated manifest copy.
+        timing_evidence.validate(tampered, run_dir)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = validate_run.main([str(manifest_path)], root=self.root)
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertIn("cholesky", buf.getvalue())
+        self.assertIn("recorded", buf.getvalue())
+        self.assertIn("declared", buf.getvalue())
+
+        # Matching the declaration in a different key order passes (order-insensitive).
+        cfg_path = self.root / "benchmarks/campaign.yaml"
+        raw_cfg = yaml.safe_load(cfg_path.read_text())
+        raw_cfg["external_collectors"]["pyfake"]["skipped_families"] = {
+            "cholesky": fabricated_reason,
+            "full_piv_lu": "collector has no full-pivoting LU",
+        }
+        cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = validate_run.main([str(manifest_path)], root=self.root)
+        self.assertEqual(rc, 0, buf.getvalue())
+
+        # A family outside the arm's narrowed grid ('householder_factor', excluded by
+        # collector_families) must fail even when declared in campaign.yaml and recorded.
+        raw_cfg["external_collectors"]["pyfake"]["skipped_families"]["householder_factor"] = "outside grid"
+        cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False))
+        tampered_outside = dict(
+            tampered,
+            collector={
+                **tampered["collector"],
+                "skipped_families": {
+                    **tampered["collector"]["skipped_families"],
+                    "householder_factor": "outside grid",
+                },
+            },
+        )
+        manifest_path.write_text(yaml.safe_dump(tampered_outside, sort_keys=False))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = validate_run.main([str(manifest_path)], root=self.root)
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertIn("householder_factor", buf.getvalue())
+        self.assertIn("recorded", buf.getvalue())
+        self.assertIn("declared arm families", buf.getvalue())
 
     def test_gen_index_optional_collector_arm_does_not_fail_before_recording(self):
         found = gen_index.collect()

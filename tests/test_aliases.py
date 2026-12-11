@@ -11,8 +11,10 @@ import hashlib
 import io
 import pathlib
 import shutil
+import subprocess
 import sys
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -21,7 +23,8 @@ sys.path.insert(0, str(TOOLKIT))
 sys.path.insert(0, str(TOOLKIT / "tests"))
 
 from campaign_toolkit import (  # noqa: E402
-    campaign, candidate, declarations, descriptor, gen_index, publish_report, report_run, site, trend, validate_run,
+    campaign, candidate, declarations, descriptor, gen_index, publish_report, record_run, report_run,
+    site, trend, validate_run,
 )
 import test_toolkit  # noqa: E402
 
@@ -93,13 +96,64 @@ class AliasedCampaignTest(unittest.TestCase):
         self.assertEqual(throughput.points(cells, 1, "mul", "algo-lane", 2.0), line)
 
     def test_the_recorder_covers_a_suite_still_listing_the_historical_engine(self):
-        from campaign_toolkit import record_run
         suite = yaml.safe_load((self.root / "benchmarks/suites/fixture-core.yaml").read_text())
         suite["runs"][0]["engines"] = ["algo-lane" if e == "algo-line" else e for e in suite["runs"][0]["engines"]]
         recorded = ["algo-line" if e == "algo-lane" else e for e in campaign.engines_for_vendor(suite, "openblas")]
         self.assertIn("algo-line", recorded)
         self.assertTrue(record_run.covers_declared_engines(recorded, suite, "openblas"))
         self.assertFalse(record_run.covers_declared_engines(recorded[:-1], suite, "openblas"))
+
+    def test_record_run_preserves_all_arm_engines_when_one_is_aliased(self):
+        suite_path = self.root / "benchmarks/suites/fixture-core.yaml"
+        suite = yaml.safe_load(suite_path.read_text())
+        suite["runs"][0]["engines"] = ["algo-lane", "algo-pool", "blas-openblas"]
+        suite_path.write_text(yaml.safe_dump(suite, sort_keys=False))
+
+        original = campaign.load(self.root / RUN_A_REL / "run.yaml")
+        source_csv = self.root / RUN_A_REL / original["result_files"][0]
+        pin = {"FIXTURE_REV": original["library"]["commit"], "FIXTURE_DIRTY": "false",
+               "FIXTURE_DIR": str(self.checkout), "BUILD_FEATURES": "", "BIN_DIR": str(self.root)}
+        seen_rows = []
+
+        def child(module, args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        def process(args, **kwargs):
+            if "--rows" in args:
+                subcmd = "verify" if "verify" in args else ("run" if "run" in args else "other")
+                seen_rows.append((subcmd, args[args.index("--rows") + 1].split(",")))
+            if "--csv" in args:
+                pathlib.Path(args[args.index("--csv") + 1]).write_text(
+                    source_csv.read_text().replace("algo-lane", "algo-line")
+                )
+            elif "campaign_toolkit.report_run" in args:
+                directory = pathlib.Path(args[args.index("--run-dir") + 1])
+                (directory / "report.md").write_text("aliased probe\n")
+            return subprocess.CompletedProcess(args, 0, stdout="all comparisons within tolerance", stderr="")
+
+        with contextlib.ExitStack() as stack:
+            for patch in test_toolkit.FixtureCampaignTest._record_patches(self, original, pin):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(record_run.subprocess, "run", side_effect=process))
+            stack.enter_context(mock.patch.object(descriptor, "run_module", side_effect=child))
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = record_run.main(
+                    ["fixture-cpu", "fixture-core", "--threads", "1", "--label", "aliased",
+                     "--allow-local-commits", "--no-publish"],
+                    root=self.root,
+                )
+        self.assertEqual(code, 0)
+        want = ["algo-line", "algo-pool", "blas-openblas"]
+        self.assertTrue(any(cmd == "verify" for cmd, _ in seen_rows), seen_rows)
+        self.assertTrue(any(cmd == "run" for cmd, _ in seen_rows), seen_rows)
+        for cmd, rows in seen_rows:
+            self.assertEqual(rows, want, f"{cmd} invocation got {rows}, expected {want}")
+        runs = sorted((self.root / "data/results/fixture-cpu/fixture-core").glob("*-aliased"))
+        self.assertEqual(len(runs), 1)
+        manifest = campaign.load(runs[0] / "run.yaml")
+        self.assertEqual(manifest["run_spec"]["engines"], want)
+        self.assertTrue(manifest["run_spec"]["covers_declared_suite"])
+        self.assertEqual(validate_run.validate(runs[0] / "run.yaml"), [])
 
     def test_trend_points_written_under_old_names_are_selected_and_drawn(self):
         points = [dict(suite="fixture-kernels", case_key="c", engine="algo-lane", threads=1)]
