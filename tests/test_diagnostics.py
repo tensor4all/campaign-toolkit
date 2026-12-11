@@ -8,6 +8,7 @@ import json
 import os
 import pathlib
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -176,6 +177,131 @@ class DiagnosticsTest(unittest.TestCase):
             bad_json.write_text('[1.0, true]')
             with self.assertRaisesRegex(ValueError, 'JSON list of numbers'):
                 diagnostics.read_tensor(bad_json)
+
+    def test_row_major_dump_order_is_enforced_on_write_read_and_compare(self):
+        # Fixed 2x3 matrix [[1, 2, 3], [4, 5, 6]]: row-major vs column-major share sum, sum_sq,
+        # and max_abs, differ on weighted, and differ entry-wise at row-major index 1 (2.0 vs 4.0).
+        row_major = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        col_major = [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            f64_path = tmp / 'mat.f64'
+            json_path = tmp / 'mat.json'
+            diagnostics.write_tensor(f64_path, row_major)
+            diagnostics.write_tensor(json_path, row_major)
+            self.assertEqual(f64_path.read_bytes(), struct.pack('<6d', *row_major))
+            self.assertNotEqual(f64_path.read_bytes(), struct.pack('<6d', *col_major))
+            self.assertEqual(json.loads(json_path.read_text()), row_major)
+            self.assertEqual(diagnostics.read_tensor(f64_path), row_major)
+            self.assertEqual(diagnostics.diagnostics(diagnostics.read_tensor(f64_path)),
+                             diagnostics.diagnostics(row_major))
+            self.assertEqual(diagnostics.compare(diagnostics.diagnostics(row_major),
+                                                 diagnostics.diagnostics(col_major)),
+                             ['weighted'])
+            self.assertEqual(diagnostics.compare_full(row_major, col_major), 1)
+
+            # Both arms dumping row-major (even for an order='f' cell) agree on full comparison.
+            dir_a, dir_b = tmp / 'arm_a', tmp / 'arm_b'
+            dir_a.mkdir()
+            dir_b.mkdir()
+            diagnostics.write_tensor(dir_a / 'out.f64', row_major)
+            diagnostics.write_tensor(dir_b / 'out.f64', row_major)
+            self.write(dir_a / 'verify-small-1t.csv',
+                       [self.row(row_major, m='2', n='3', order='f', tensor_file='out.f64')])
+            self.write(dir_b / 'verify-small-1t.csv',
+                       [self.row(row_major, m='2', n='3', order='f', row='ref', tensor_file='out.f64')])
+            rec = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, full_tensor_below=16)
+            self.assertIs(rec['ok'], True)
+            self.assertEqual(rec['cells'][0]['elements'], 6)
+            self.assertEqual(rec['cells'][0]['comparison'], 'full')
+            self.assertEqual(rec['cells'][0]['problems'], [])
+
+            # If arm B writes its tensor dump in column-major order (even with matching scalars),
+            # full-tensor comparison catches the layout mismatch at row-major index 1.
+            diagnostics.write_tensor(dir_b / 'out.f64', col_major)
+            rec = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, full_tensor_below=16)
+            self.assertIs(rec['ok'], False)
+            self.assertEqual(rec['cells'][0]['problems'], ['full_tensor:index=1'])
+
+            # If arm B computes both scalars and dump in column-major order, both weighted and
+            # full_tensor:index=1 fire (while sum, sum_sq, max_abs still match).
+            self.write(dir_b / 'verify-small-1t.csv',
+                       [self.row(col_major, m='2', n='3', order='f', row='ref', tensor_file='out.f64')])
+            rec = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, full_tensor_below=16)
+            self.assertIs(rec['ok'], False)
+            self.assertEqual(rec['cells'][0]['problems'], ['weighted', 'full_tensor:index=1'])
+
+    def test_identical_arm_sources_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            dir_a = tmp / 'arm_a'
+            dir_a.mkdir()
+            csv_a = dir_a / 'verify-small-1t.csv'
+            self.write(csv_a, [self.row(ARM_A)])
+
+            # compare_csvs refuses comparing a file against itself or a symlink to it.
+            sym_csv = tmp / 'link.csv'
+            sym_csv.symlink_to(csv_a)
+            with self.assertRaisesRegex(ValueError, 'resolve to the same file'):
+                diagnostics.compare_csvs(csv_a, csv_a)
+            with self.assertRaisesRegex(ValueError, 'resolve to the same file'):
+                diagnostics.compare_csvs(csv_a, sym_csv)
+
+            # compare_arms refuses identical dirs, symlinked dirs, hardlinked CSVs, and 3-arm overlap.
+            with self.assertRaisesRegex(ValueError, 'resolve to the same verify CSV'):
+                diagnostics.compare_arms({'algo': dir_a, 'ref': dir_a})
+
+            sym_dir = tmp / 'arm_link'
+            sym_dir.symlink_to(dir_a)
+            with self.assertRaisesRegex(ValueError, 'resolve to the same verify CSV'):
+                diagnostics.compare_arms({'algo': dir_a, 'ref': sym_dir})
+
+            hard_dir = tmp / 'arm_hard'
+            hard_dir.mkdir()
+            os.link(csv_a, hard_dir / 'verify-small-1t.csv')
+            with self.assertRaisesRegex(ValueError, 'resolve to the same verify CSV'):
+                diagnostics.compare_arms({'algo': dir_a, 'ref': hard_dir})
+
+            dir_b = tmp / 'arm_b'
+            dir_b.mkdir()
+            self.write(dir_b / 'verify-small-1t.csv', [self.row(ARM_A, row='ref_a')])
+            with self.assertRaisesRegex(ValueError, 'resolve to the same verify CSV'):
+                diagnostics.compare_arms({'algo': dir_a, 'ref_a': dir_b, 'ref_b': dir_b})
+
+            # Distinct CSVs whose tensor_file resolves to the same tensor dump are also refused.
+            sub_dir = dir_a / 'nested'
+            sub_dir.mkdir()
+            diagnostics.write_tensor(sub_dir / 'out.f64', ARM_A[:4])
+            self.write(dir_a / 'verify-small-1t.csv',
+                       [self.row(ARM_A[:4], tensor_file='nested/out.f64')])
+            self.write(sub_dir / 'verify-small-1t.csv',
+                       [self.row(ARM_A[:4], row='ref', tensor_file='out.f64')])
+            with self.assertRaisesRegex(ValueError, 'resolve to the same tensor dump'):
+                diagnostics.compare_arms({'algo': dir_a, 'ref': sub_dir}, full_tensor_below=16)
+
+    def test_unknown_element_count_records_full_tensor_unknown_size_problem(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            dir_a, dir_b = tmp / 'arm_a', tmp / 'arm_b'
+            dir_a.mkdir()
+            dir_b.mkdir()
+            self.write(dir_a / 'verify-small-1t.csv', [self.row(ARM_A, m='', n='')])
+            self.write(dir_b / 'verify-small-1t.csv', [self.row(ARM_A, m='', n='', row='ref')])
+
+            # Under full_tensor_below > 0, undeterminable size must fail, never silently downgrade.
+            rec = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, full_tensor_below=32)
+            self.assertIs(rec['ok'], False)
+            self.assertEqual(rec['status'], 'failed')
+            cell = rec['cells'][0]
+            self.assertIsNone(cell['elements'])
+            self.assertEqual(cell['comparison'], 'scalars')
+            self.assertIs(cell['agreed'], False)
+            self.assertEqual(cell['problems'], ['full_tensor:unknown_size'])
+
+            # With full_tensor_below == 0, unknown size is not a full-tensor problem.
+            rec_off = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, full_tensor_below=0)
+            self.assertIs(rec_off['ok'], True)
+            self.assertEqual(rec_off['cells'][0]['problems'], [])
 
 
 def _git(cwd, *args):
@@ -632,6 +758,10 @@ class CrossImplementationRecorderTest(unittest.TestCase):
         mutations = [
             ('tolerance', lambda v: v.update(tolerance=1e-6), 'tolerance'),
             ('diagnostics', lambda v: v.update(diagnostics=['sum']), 'diagnostics'),
+            ('missing-rtol', lambda v: v.pop('full_tensor_rtol'), 'full_tensor_rtol is required'),
+            ('missing-atol', lambda v: v.pop('full_tensor_atol'), 'full_tensor_atol is required'),
+            ('wrong-rtol', lambda v: v.update(full_tensor_rtol=1e-6), 'full_tensor_rtol'),
+            ('wrong-atol', lambda v: v.update(full_tensor_atol=1e-6), 'full_tensor_atol'),
             ('ok-mismatch', lambda v: v.update(ok=False, status='failed'), 'verification.ok'),
             ('status-mismatch', lambda v: v.update(status='failed'), 'verification.status'),
             ('comparison-mismatch', lambda v: v['cells'][0].update(comparison='scalars'), "must be 'full'"),
@@ -639,6 +769,17 @@ class CrossImplementationRecorderTest(unittest.TestCase):
             ('disagreed-no-problems',
              lambda v: (v['cells'][0].update(agreed=False), v.update(ok=False, status='failed')),
              'lists no problem'),
+            ('unknown-size-silent-downgrade',
+             lambda v: v['cells'][0].update(elements=None, comparison='scalars', agreed=True, problems=[]),
+             'full_tensor:unknown_size'),
+            ('unknown-size-claimed-full',
+             lambda v: (v['cells'][0].update(elements=None, comparison='full', agreed=False,
+                                             problems=['full_tensor:unknown_size']),
+                        v.update(ok=False, status='failed')),
+             "comparison must be 'scalars'"),
+            ('zero-threshold-claimed-full-no-rtol',
+             lambda v: (v.update(full_tensor_below=0), v.pop('full_tensor_rtol'), v.pop('full_tensor_atol')),
+             'full_tensor_rtol is required'),
         ]
         for name, mutate, needle in mutations:
             with self.subTest(name=name):
@@ -647,6 +788,105 @@ class CrossImplementationRecorderTest(unittest.TestCase):
                 (run_a / 'run.yaml').write_text(yaml.safe_dump(broken, sort_keys=False))
                 errs = validate_run.validate(str(run_a / 'run.yaml'))
                 self.assertTrue(any(needle in e for e in errs), (name, errs))
+
+        # A failed manifest that properly records full_tensor:unknown_size is structurally valid
+        # and refused by publish_report.
+        unknown_fail = copy.deepcopy(base_manifest)
+        unknown_fail['verification']['ok'] = False
+        unknown_fail['verification']['status'] = 'failed'
+        unknown_fail['verification']['cells'][0].update(
+            elements=None, comparison='scalars', agreed=False, problems=['full_tensor:unknown_size'])
+        (run_a / 'run.yaml').write_text(yaml.safe_dump(unknown_fail, sort_keys=False))
+        self.assertEqual(validate_run.validate(str(run_a / 'run.yaml')), [])
+        with self.assertRaises(SystemExit) as refused:
+            publish_report.publish(run_a)
+        self.assertIn('full_tensor:unknown_size', str(refused.exception))
+
+        # With full_tensor_below == 0 and scalars-only cells, omitting rtol/atol is valid.
+        scalars_only = copy.deepcopy(base_manifest)
+        scalars_only['verification']['full_tensor_below'] = 0
+        scalars_only['verification'].pop('full_tensor_rtol')
+        scalars_only['verification'].pop('full_tensor_atol')
+        scalars_only['verification']['cells'][0]['comparison'] = 'scalars'
+        (run_a / 'run.yaml').write_text(yaml.safe_dump(scalars_only, sort_keys=False))
+        self.assertEqual(validate_run.validate(str(run_a / 'run.yaml')), [])
+
+    def test_verify_arm_cli_errors_and_same_source_refusal_in_recorder(self):
+        ref_dir = pathlib.Path(self.tmp.name) / 'external-ref'
+        self._write_arm_verify(ref_dir, 'ref', self._values_for, dump_below=0)
+
+        # 1. Unknown --verify-arm NAME against a two-arm suite is refused before timing.
+        self._configure_suite_verify({
+            'full_tensor_below': 0,
+            'arms': [{'name': 'algo'}, {'name': 'ref', 'verify_dir': str(ref_dir)}],
+        })
+        code, _, timing_calls, _ = self._record_fixture(
+            'unknown-arm', lambda d, _env: None, extra_args=['--verify-arm', f'ghost={ref_dir}'])
+        self.assertIsInstance(code, SystemExit)
+        self.assertEqual(timing_calls, [])
+        self.assertIn('ghost', str(code))
+        self.assertIn('does not declare', str(code))
+
+        # 2. Unknown --verify-arm NAME against a suite with no verify.arms is refused.
+        self._configure_suite_verify(None)
+        code, _, timing_calls, _ = self._record_fixture(
+            'no-declared-arms', lambda d, _env: None, extra_args=['--verify-arm', f'ref={ref_dir}'])
+        self.assertIsInstance(code, SystemExit)
+        self.assertEqual(timing_calls, [])
+        self.assertIn('does not declare', str(code))
+
+        # 3. Single declared arm plus an override for that arm must be refused, never ignored.
+        self._configure_suite_verify({'arms': [{'name': 'algo'}]})
+        code, _, timing_calls, _ = self._record_fixture(
+            'single-arm-override', lambda d, _env: None,
+            extra_args=['--verify-arm', f'algo={ref_dir}'])
+        self.assertIsInstance(code, SystemExit)
+        self.assertEqual(timing_calls, [])
+        self.assertIn('algo', str(code))
+        self.assertIn('at least two declared arms', str(code))
+
+        # 4. Two arms resolving to the same source are refused before timing.
+        self._configure_suite_verify({
+            'full_tensor_below': 0,
+            'arms': [{'name': 'algo'}, {'name': 'ref'}],
+        })
+        code, _, timing_calls, _ = self._record_fixture(
+            'same-source', lambda d, _env: self._write_arm_verify(d, 'algo', self._values_for),
+            extra_args=['--verify-arm', f'algo={ref_dir}', '--verify-arm', f'ref={ref_dir}'])
+        self.assertIsInstance(code, SystemExit)
+        self.assertEqual(timing_calls, [])
+        self.assertIn('resolve to the same verify CSV', str(code))
+
+        # 5. Unknown element count under full_tensor_below > 0 fails verify before timing.
+        self._write_arm_verify(
+            ref_dir, 'ref', self._values_for, dump_below=0,
+            row_override=lambda f, n, r: {'m': '', 'n': ''} if (f == 'mul' and n == '4') else {})
+        self._configure_suite_verify({
+            'full_tensor_below': 32,
+            'arms': [{'name': 'algo'}, {'name': 'ref', 'verify_dir': str(ref_dir)}],
+        })
+        code, run, timing_calls, _ = self._record_fixture(
+            'unknown-size',
+            lambda d, _env: self._write_arm_verify(
+                d, 'algo', self._values_for, dump_below=32,
+                row_override=lambda f, n, r: {'m': '', 'n': ''} if (f == 'mul' and n == '4') else {}))
+        self.assertIsInstance(code, SystemExit)
+        self.assertEqual(timing_calls, [])
+        self.assertIn('full_tensor:unknown_size', str(code))
+        saved = yaml.safe_load((run / 'verification.yaml').read_text())
+        self.assertIs(saved['ok'], False)
+        unknown_cell = next(c for c in saved['cells'] if c['elements'] is None)
+        self.assertEqual(unknown_cell['problems'], ['full_tensor:unknown_size'])
+
+    def test_schema_documents_verification_files_v1_vs_v2_meaning(self):
+        packaged = TOOLKIT / 'campaign_toolkit/schemas/benchmark-run.schema.json'
+        top_level = TOOLKIT / 'schemas/benchmark-run.schema.json'
+        self.assertEqual(packaged.read_bytes(), top_level.read_bytes())
+        schema = json.loads(packaged.read_text())
+        desc = schema['properties']['verification_files'].get('description', '')
+        self.assertIn('timing_policy.version == 2', desc)
+        self.assertIn('timing_policy.version == 1', desc)
+        self.assertIn('not be read as a v2', desc)
 
     def test_v2_report_and_three_arms_comparison(self):
         # Three arms: ref_a agrees, ref_b permutes mul/8 -> disagreement names ref_b and weighted.

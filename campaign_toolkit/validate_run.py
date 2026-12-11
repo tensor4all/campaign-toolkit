@@ -339,6 +339,15 @@ def verification_errors(manifest):
                       f"{list(diagnostics.DIAGNOSTICS)!r}")
     if record["tolerance"] != diagnostics.TOLERANCE:
         errors.append(f"verification.tolerance {record['tolerance']!r} must be {diagnostics.TOLERANCE!r}")
+    claims_full = record["full_tensor_below"] > 0 or any(
+        entry.get("comparison") == "full" for entry in record["cells"]
+    )
+    if claims_full:
+        for req in ("full_tensor_rtol", "full_tensor_atol"):
+            if req not in record:
+                errors.append(
+                    f"verification.{req} is required when full-tensor comparison is claimed"
+                )
     if "full_tensor_rtol" in record and record["full_tensor_rtol"] != diagnostics.FULL_RTOL:
         errors.append(f"verification.full_tensor_rtol {record['full_tensor_rtol']!r} must be "
                       f"{diagnostics.FULL_RTOL!r}")
@@ -361,6 +370,14 @@ def verification_errors(manifest):
         if threshold == 0 and entry["comparison"] != "scalars":
             errors.append(f"verification.cells[{label}] says comparison {entry['comparison']!r} "
                           f"with full_tensor_below 0")
+        elif threshold > 0 and elements is None:
+            if "full_tensor:unknown_size" not in entry["problems"]:
+                errors.append(f"verification.cells[{label}] has unknown element count against "
+                              f"full_tensor_below {threshold} and must record problem "
+                              f"'full_tensor:unknown_size'")
+            if entry["comparison"] != "scalars":
+                errors.append(f"verification.cells[{label}] has unknown element count so "
+                              f"comparison must be 'scalars', not {entry['comparison']!r}")
         elif threshold > 0 and elements is not None:
             want = "full" if elements < threshold else "scalars"
             if entry["comparison"] != want:

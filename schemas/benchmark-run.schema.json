@@ -896,6 +896,7 @@
       }
     },
     "verification_files": {
+      "description": "Verify CSV filenames (`verify-*.csv`) written in the run directory. When `timing_policy.version == 2`, these are the v2 successful-verification census validated by `timing_evidence` against the declared run grid (and also supply this arm's diagnostics when cross-implementation verification is enabled). When `timing_policy.version == 1`, this field is recorded only for cross-implementation (`verification.diagnostics`) runs to list this arm's compared diagnostic CSVs and must not be read as a v2 timing-evidence census.",
       "type": "array",
       "items": {
         "type": "string"
