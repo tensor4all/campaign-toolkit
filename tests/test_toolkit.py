@@ -382,9 +382,74 @@ class FixtureCampaignTest(unittest.TestCase):
             self.assertEqual((run / f'run{rep}-small-1t.csv').read_text(), ragged_body)
         stderr = err.getvalue()
         self.assertEqual(stderr.count('WARNING: skipped row-sample annotation'), 1, stderr)
+        # The count is the number of distinct names the same line lists (#135 review 4).
+        self.assertIn('WARNING: skipped row-sample annotation for 2 cell CSV(s) (empty or ragged); '
+                      'declared row_samples.columns were not added: '
+                      'run0-small-1t.csv, run1-small-1t.csv', stderr)
         self.assertIn('2 cell CSV(s)', stderr)
         self.assertIn('run0-small-1t.csv', stderr)
         self.assertIn('run1-small-1t.csv', stderr)
+
+    def test_the_row_sample_warning_is_printed_once_before_a_source_abort(self):
+        # #135 review 5: between process sets the recorder re-checks its sources; a moved source
+        # aborts the run, and the aggregated warning is printed before that abort, once, and not
+        # again after the loop. `sources_moved()` only reports anything under timing v2, so this
+        # runs the fixture under a v2 declaration with the v2 admission (clean toolkit and
+        # harness source, a hashable binary) held at "clean".
+        original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
+        pin = {'FIXTURE_REV': original['library']['commit'], 'FIXTURE_DIRTY': 'false',
+               'FIXTURE_DIR': str(self.checkout), 'BUILD_FEATURES': '', 'BIN_DIR': str(self.root)}
+        self._profile_with_frequency_row()
+        (self.root / 'fixturebench').write_bytes(b'fixture binary\n')     # v2 hashes it
+        ragged_body = 'row,total_ms\nmul,1.5,extra\n'
+
+        def process(args, **kwargs):
+            if '--csv' in args:
+                pathlib.Path(args[args.index('--csv') + 1]).write_text(ragged_body)
+            return subprocess.CompletedProcess(args, 0, stdout='all comparisons within tolerance',
+                                               stderr='')
+
+        class V2:
+            """The fixture descriptor with a v2 timing declaration, everything else unchanged."""
+            def __init__(self, inner):
+                self._inner = inner
+
+            def get(self, key, default=None):
+                return {'version': 2} if key == 'timing' else self._inner.get(key, default)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        inner = descriptor.current()
+        with contextlib.ExitStack() as stack, contextlib.redirect_stderr(io.StringIO()) as err:
+            for patch in self._record_patches(original, pin):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(record_run.descriptor, 'current',
+                                                  return_value=V2(inner)))
+            stack.enter_context(mock.patch.object(record_run, 'toolkit_identity',
+                                                  return_value={'commit': 'toolkit-commit',
+                                                                'dirty': False,
+                                                                'measured_path': str(self.root)}))
+            stack.enter_context(mock.patch.object(record_run, 'sh', return_value=subprocess.CompletedProcess(
+                [], 0, stdout='', stderr='')))
+            stack.enter_context(mock.patch.object(record_run, 'online_cpus',
+                                                  return_value=set(range(16))))
+            stack.enter_context(mock.patch.object(record_run, 'source_changed', return_value=True))
+            stack.enter_context(mock.patch.object(record_run.subprocess, 'run', side_effect=process))
+            with self.assertRaises(SystemExit) as stop:
+                record_run.main(['fixture-cpu', 'fixture-kernels', '--threads', '1',
+                                 '--aa', '3', '--reps', '2',
+                                 '--label', 'moved', '--allow-local-commits'], root=self.root)
+        self.assertEqual(stop.exception.code, 1)
+        stderr = err.getvalue()
+        self.assertEqual(stderr.count('WARNING: skipped row-sample annotation'), 1, stderr)
+        # Only process set 0 ran, so the warning names its one CSV and counts one.
+        self.assertIn('WARNING: skipped row-sample annotation for 1 cell CSV(s) (empty or ragged); '
+                      'declared row_samples.columns were not added: run0-small-1t.csv', stderr)
+        self.assertNotIn('run1-small-1t.csv', stderr)
+        self.assertIn('ERROR: recording stopped after process set 0', stderr)
+        self.assertLess(stderr.index('WARNING: skipped row-sample annotation'),
+                        stderr.index('ERROR: recording stopped'))
 
     def test_a_row_whose_cells_all_failed_does_not_trip_min_freq_khz(self):
         # #126 item 6: when a row loses all its cells under a declared min_freq_khz, the failure

@@ -993,7 +993,9 @@ def resolve_verify_arm_plan(suite, overrides, root):
     this run's own arm (`None`) first so `verification.arms[0]` is the recorded arm. `checked` is
     that pre-check's `{arm_name: [Path, ...]}`, which the comparison passes back so the same
     sources are not globbed or normalized a second time; they are still resolved and `stat`ed for
-    the identity check, and a missing file is still refused.
+    the identity check, and a missing file is still refused. The recorder's only call site builds
+    `checked` from `provided`, which excludes the recorded arm (`src is None`), so the pre-checked
+    entry can never override the freshly recorded `run_dir` paths passed for `verification.arms[0]`.
     """
     verify_cfg = suite.get("verify") or {}
     declared = list(verify_cfg.get("arms") or [])
@@ -1533,8 +1535,11 @@ def main(argv=None, root=None):
 
         A skipped annotation keeps the cell (an unannotated CSV is still a measurement). The
         cell's CSV exists by the time the skip is collected (existence is asserted above), so a
-        skip is an empty or ragged file, never a missing one, and the same CSV name is appended
-        once per process set: dedupe before counting so the count and the list agree.
+        skip is an empty or ragged file, never a missing one. A name repeats only within one
+        process set: the stem contains `rep`, and two covered populations can share a `regime` in
+        one set, so the same name is appended twice there and never across process sets. Dedupe
+        before counting: the count is `len(names)` for `names = sorted(set(unannotated_csvs))`,
+        the number of distinct names the message then lists, not the number of appends.
         """
         names = sorted(set(unannotated_csvs))
         if names:
@@ -1640,7 +1645,10 @@ def main(argv=None, root=None):
             sys.exit(1)
 
     # A skipped annotation keeps the cell (an unannotated CSV is still a measurement), but it is
-    # said once and names every CSV that got no declared columns.
+    # said once and names every CSV that got no declared columns; the count is of those distinct
+    # names. On an abort the same warning is printed inside the loop, before the abort that
+    # `sources_moved()` triggers, and this call is never reached, so the message is not printed
+    # twice.
     warn_unannotated()
 
     # The bound (#163): one failed cell is a hole, recorded and carried on the page; when *every*
