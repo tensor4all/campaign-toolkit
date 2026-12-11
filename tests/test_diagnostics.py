@@ -356,6 +356,8 @@ class DiagnosticsTest(unittest.TestCase):
         # #132 note 1: the docs and `compare_arms`' docstring say where the dump identity check
         # runs. Both arms naming one dump passes under `scalars` (no dump is read), and the same
         # pair is refused once `full_tensor_below` puts the cell on the full-tensor path.
+        # This also passes on the parent commit: it pins the boundary as characterized, it is not a
+        # regression test for a behaviour change.
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             dir_a = tmp / 'arm_a'
@@ -376,6 +378,8 @@ class DiagnosticsTest(unittest.TestCase):
     def test_a_symlink_loop_is_the_same_value_error_as_a_missing_source(self):
         # #132 note 7: `Path.resolve()` reports a symlink loop as `RuntimeError` before Python 3.13
         # and as `OSError` after, so a bare resolve() escaped the recorder's `except ValueError`.
+        # Only the mocked half below reaches that `except`: with a real loop, `_normalize_arm_paths`
+        # exits first, because `Path.exists()` swallows ELOOP and reports the path as missing.
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
             dir_a = tmp / 'arm_a'
@@ -410,6 +414,18 @@ class DiagnosticsTest(unittest.TestCase):
             with mock.patch.object(diagnostics, '_normalize_arm_paths', side_effect=normalize):
                 rec = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, prechecked=checked)
             self.assertIs(rec['ok'], True)
+
+    def test_a_prechecked_arm_source_still_fails_the_cross_arm_identity_pass(self):
+        # #132 note 8 follow-up: the pre-check keeps its paths, but the identity pass still runs
+        # over every name, so one file reached through two arms is refused when `prechecked` holds
+        # one of them.
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp) / 'arm'
+            d.mkdir()
+            self.write(d / 'verify-small-1t.csv', [self.row(ARM_A)])
+            with self.assertRaisesRegex(ValueError, 'resolve to the same verify CSV'):
+                diagnostics.compare_arms({'algo': d, 'ref': d},
+                                         prechecked=diagnostics.check_arm_sources({'ref': d}))
 
     def test_broken_verify_csv_symlink_raises_value_error_not_file_not_found(self):
         # #129(f): a broken symlink matched by verify-*.csv glob raises ValueError cleanly.

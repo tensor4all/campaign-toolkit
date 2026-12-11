@@ -992,7 +992,8 @@ def resolve_verify_arm_plan(suite, overrides, root):
     arms before building or running `verify`, then returns `[(arm_name, path_or_None), ...]` with
     this run's own arm (`None`) first so `verification.arms[0]` is the recorded arm. `checked` is
     that pre-check's `{arm_name: [Path, ...]}`, which the comparison passes back so the same
-    sources are not globbed and resolved a second time.
+    sources are not globbed or normalized a second time; they are still resolved and `stat`ed for
+    the identity check, and a missing file is still refused.
     """
     verify_cfg = suite.get("verify") or {}
     declared = list(verify_cfg.get("arms") or [])
@@ -1526,6 +1527,21 @@ def main(argv=None, root=None):
     # 2. timing, one CSV per (repeat, population, threads).
     failed_cells = []
     unannotated_csvs = []
+
+    def warn_unannotated():
+        """Print the collected row-sample annotation skips once, naming each CSV once.
+
+        A skipped annotation keeps the cell (an unannotated CSV is still a measurement). The
+        cell's CSV exists by the time the skip is collected (existence is asserted above), so a
+        skip is an empty or ragged file, never a missing one, and the same CSV name is appended
+        once per process set: dedupe before counting so the count and the list agree.
+        """
+        names = sorted(set(unannotated_csvs))
+        if names:
+            print(f"WARNING: skipped row-sample annotation for {len(names)} cell CSV(s) "
+                  f"(empty or ragged); declared row_samples.columns were not added: "
+                  + ", ".join(names), file=sys.stderr)
+
     frequency_rows = {}
     sampling_interval = None
     row_sample_columns = d.row_sample_columns
@@ -1617,6 +1633,7 @@ def main(argv=None, root=None):
                         unannotated_csvs.append(cell_csv.name)
         moved = sources_moved()
         if moved:
+            warn_unannotated()
             for source, why in moved:
                 print(f'ERROR: recording stopped after process set {rep}: {source}: {why}',
                       file=sys.stderr)
@@ -1624,10 +1641,7 @@ def main(argv=None, root=None):
 
     # A skipped annotation keeps the cell (an unannotated CSV is still a measurement), but it is
     # said once and names every CSV that got no declared columns.
-    if unannotated_csvs:
-        print(f"WARNING: skipped row-sample annotation for {len(unannotated_csvs)} cell CSV(s) "
-              f"(missing, empty or ragged); declared row_samples.columns were not added: "
-              + ", ".join(sorted(set(unannotated_csvs))), file=sys.stderr)
+    warn_unannotated()
 
     # The bound (#163): one failed cell is a hole, recorded and carried on the page; when *every*
     # timing cell of the run failed there is nothing to publish and the cause is the build or the
