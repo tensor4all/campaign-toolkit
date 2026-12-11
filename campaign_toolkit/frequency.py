@@ -11,6 +11,11 @@ macOS, where it reports almost nothing. The samples are retained beside the cell
 `<csv>.freq.csv` sidecar, next to `<csv>.affinity`) and summarised per thread row in the run
 manifest. A profile may declare `min_freq_khz`; a row below it carries a problem, the recorder
 exits non-zero and the run is not published -- the same mechanics a bad CPU allocation uses.
+
+The first sample is taken before `pinned.sh` runs its idle gate and before the measured process
+starts. On a host that scales the clock down at idle that idle value is part of the row's `min`,
+so a cell that held the floor while it was measured can still trip a declared `min_freq_khz`.
+The guard is opt-in; this is stated, not corrected here.
 """
 from __future__ import annotations
 
@@ -201,12 +206,18 @@ class Sampler:
         self.pin_error: str | None = None
         self._stop = threading.Event()
         self._ready = threading.Event()
+        self._lock = threading.Lock()
+        self._closed = False
         self._thread: threading.Thread | None = None
 
     def take(self) -> dict:
-        """One sample now, appended to `samples`."""
+        """One sample now, appended to `samples` unless the sampler has been stopped."""
         sample = self.sample(self.root, self.cpus, self.clock())
-        self.samples.append(sample)
+        # A thread still inside `take()` when `stop()`'s bounded join expires must not grow the
+        # list that the caller is about to summarise or write (`_closed` is set under this lock).
+        with self._lock:
+            if not self._closed:
+                self.samples.append(sample)
         return sample
 
     def _pin_thread(self) -> None:
@@ -241,7 +252,12 @@ class Sampler:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=max(1.0, min(self.interval, 30.0)))
-            self._thread = None
+            # Keep the handle when the bounded join did not finish: the thread is still alive and
+            # a later `start()` must not start a second one. `_closed` still stops it appending.
+            if not self._thread.is_alive():
+                self._thread = None
+        with self._lock:
+            self._closed = True
         return self
 
     def __enter__(self) -> "Sampler":

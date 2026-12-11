@@ -1258,6 +1258,7 @@ def main(argv=None, root=None):
     # 2. timing, one CSV per (repeat, population, threads).
     failed_cells = []
     frequency_rows = {}
+    sampling_interval = None
     row_sample_columns = d.row_sample_columns
     for rep in range(args.aa):
         for population in covered:
@@ -1267,6 +1268,8 @@ def main(argv=None, root=None):
                 observer = frequency_observer(profile, t, measured_spec) if is_pinned else None
                 sampler = (frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
                            if is_pinned else None)
+                if sampler:
+                    sampling_interval = sampler.interval
                 try:
                     if sampler:
                         sampler.start()
@@ -1302,9 +1305,10 @@ def main(argv=None, root=None):
                         "cells": 0,
                         "_samples": [],
                     })
-                    if sampler and sampler.pin_error:
+                    pin_error = sampler.pin_error if sampler else None
+                    if pin_error and "; the sampling thread could not be pinned:" not in row["observer_source"]:
                         row["observer_source"] += (f"; the sampling thread could not be pinned: "
-                                                   f"{sampler.pin_error}")
+                                                   f"{pin_error}")
                 (run_dir / f"{stem}.guard").write_text(r.stderr)
                 guards.append(f"{stem}.guard")
                 if r.returncode == 75:
@@ -1369,7 +1373,7 @@ def main(argv=None, root=None):
             row.update(stats)
             row["status"], row["problems"] = frequency.guard(row["min_freq_khz"], stats)
             rows[key] = row
-        frequency_record = {"interval_s": frequency.DEFAULT_INTERVAL_S,
+        frequency_record = {"interval_s": sampling_interval,
                             "source": frequency.SOURCE,
                             "ok": all(not row["problems"] for row in rows.values()),
                             "rows": rows}

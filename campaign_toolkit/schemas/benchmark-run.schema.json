@@ -602,7 +602,8 @@
           "properties": {
             "interval_s": {
               "type": "number",
-              "exclusiveMinimum": 0
+              "minimum": 0.001,
+              "description": "Seconds between samples. Positive; `minimum` is used because `jsonschema_lite` does not implement `exclusiveMinimum`."
             },
             "source": {
               "type": "string"

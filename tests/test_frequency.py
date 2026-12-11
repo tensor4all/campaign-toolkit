@@ -4,15 +4,17 @@ Nothing here reads the host's real /sys: every test builds a fake tree (and, whe
 needed, a fake clock), so the expected min/mean/max are exact and the test stays small.
 """
 import csv
+import json
 import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TOOLKIT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOLKIT))
 
-from campaign_toolkit import frequency, record_run  # noqa: E402
+from campaign_toolkit import frequency, jsonschema_lite, record_run, validate_run  # noqa: E402
 
 
 def fake_sysfs(root, freqs, temps=(45.0,)):
@@ -109,6 +111,82 @@ class FrequencyTest(unittest.TestCase):
         self.assertEqual(frequency.guard(None, low), ("ok", []))
         self.assertEqual(frequency.guard(None, {"freq_khz": None, "temp_max_c": None,
                                                 "sample_count": 0}), ("ok", []))
+
+    def test_the_run_schema_rejects_a_zero_sampling_interval(self):
+        schema = json.loads((TOOLKIT / "campaign_toolkit/schemas/benchmark-run.schema.json")
+                            .read_text())
+        interval = schema["properties"]["threads"]["properties"]["frequency"]["properties"]["interval_s"]
+        jsonschema_lite.validate(10.0, interval)
+        with self.assertRaises(jsonschema_lite.ValidationError):
+            jsonschema_lite.validate(0, interval)
+
+    def test_start_pins_the_sampling_thread_and_records_a_pin_error(self):
+        freqs = fake_sysfs(self.root / "sysfs", {0: 3_000_000}, (45.0,))
+        sampler = frequency.Sampler({0}, observer={1, 2}, root=freqs,
+                                    clock=lambda: 1.0, interval=0.01)
+        with mock.patch.object(frequency.os, "sched_setaffinity",
+                               side_effect=OSError("affinity not permitted")):
+            sampler.start()
+            self.assertEqual(sampler.pin_error, "affinity not permitted")
+            sampler.stop()
+        self.assertIsNone(sampler._thread)
+        self.assertGreaterEqual(len(sampler.samples), 1)
+        self.assertEqual(frequency.summarise(sampler.samples)["freq_khz"]["min"], 3_000_000)
+
+    def test_stop_that_outlives_its_bounded_join_keeps_the_thread_and_closes_the_list(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        sampler = frequency.Sampler({0}, root=empty, clock=lambda: 1.0)
+        sampler.take()
+        stuck = mock.Mock()
+        stuck.is_alive.return_value = True
+        sampler._thread = stuck
+        sampler.stop()
+        stuck.join.assert_called_once()
+        self.assertGreater(stuck.join.call_args.kwargs["timeout"], 0)
+        self.assertIs(sampler._thread, stuck)
+        sampler.take()
+        self.assertEqual(len(sampler.samples), 1)
+
+    def _frequency_manifest(self, **row):
+        base = {
+            "cpus": "0",
+            "observer_cpus": "1-7",
+            "observer_source": "the profile's thread_rows",
+            "unobserved": False,
+            "min_freq_khz": None,
+            "samples": ["run0-small-1t.freq.csv"],
+            "cells": 1,
+            "freq_khz": {"min": 3_000_000, "mean": 3_000_000.0},
+            "temp_max_c": 47.5,
+            "sample_count": 1,
+            "status": "ok",
+            "problems": [],
+        }
+        base.update(row)
+        record = {"interval_s": 10.0, "source": frequency.SOURCE,
+                  "ok": not base["problems"], "rows": {"1": base}}
+        return {"threads": {"counts": [1], "cpu_sets": {"1": "0"}, "frequency": record}}
+
+    def test_frequency_errors_rejects_a_row_whose_cpus_are_not_the_declared_set(self):
+        errors = validate_run.frequency_errors(self._frequency_manifest(cpus="1"))
+        self.assertTrue(any("cpus '1' is not threads.cpu_sets[1] '0'" in e for e in errors), errors)
+
+    def test_frequency_errors_rejects_a_named_sidecar_that_is_missing(self):
+        errors = validate_run.frequency_errors(self._frequency_manifest(), self.root)
+        self.assertTrue(any("is not in the run directory" in e for e in errors), errors)
+
+    def test_frequency_errors_rejects_below_min_freq_without_a_dip(self):
+        errors = validate_run.frequency_errors(self._frequency_manifest(
+            min_freq_khz=2_500_000, status="below_min_freq", problems=["a dip"]))
+        self.assertTrue(any("says below_min_freq but its samples do not show" in e
+                            for e in errors), errors)
+
+    def test_frequency_errors_rejects_a_row_that_is_ok_with_a_dip(self):
+        errors = validate_run.frequency_errors(self._frequency_manifest(
+            min_freq_khz=2_500_000,
+            freq_khz={"min": 2_400_000, "mean": 2_450_000.0}))
+        self.assertTrue(any("is ok but fell to 2400000" in e for e in errors), errors)
 
     def test_campaign_declared_columns_are_appended_to_an_existing_csv(self):
         path = self.root / "cell.csv"
