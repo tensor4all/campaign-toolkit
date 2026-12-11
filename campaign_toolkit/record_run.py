@@ -42,7 +42,7 @@ import time
 
 import yaml
 
-from . import allocation, descriptor, hostinfo, observer_audit, frequency
+from . import allocation, descriptor, diagnostics, hostinfo, observer_audit, frequency
 from . import link_preflight
 from .campaign import (canonical_engines, check_cpu_sets, cpu_sets_for, engines_for_vendor, populations,
                        provider_of, same_populations, threads_for, vendor_engines)
@@ -888,6 +888,65 @@ def require_commits_on_remote(sources, label=None):
                      f"--allow-local-commits for a throwaway probe, which can never be published).")
 
 
+def parse_verify_arm_overrides(items):
+    """Parse repeatable `--verify-arm NAME=PATH` CLI overrides into `{name: Path}`."""
+    overrides = {}
+    for raw in items or []:
+        if "=" not in raw:
+            sys.exit(f"ERROR: --verify-arm {raw!r} must have the form NAME=PATH")
+        name, _, path = raw.partition("=")
+        name, path = name.strip(), path.strip()
+        if not name or not path:
+            sys.exit(f"ERROR: --verify-arm {raw!r} must have a non-empty NAME and PATH")
+        if name in overrides:
+            sys.exit(f"ERROR: --verify-arm names {name!r} more than once")
+        overrides[name] = pathlib.Path(path).resolve()
+    return overrides
+
+
+def resolve_verify_arm_plan(suite, overrides, root):
+    """Resolve `suite.verify.arms` + CLI overrides into `(arm_plan, full_tensor_below, key)` or None.
+
+    Returns None for a single-arm declaration (absent or at most one arm), leaving single-arm runs
+    unchanged. For two or more arms, returns `[(arm_name, path_or_None), ...]` with this run's own
+    arm (`None`) first so `verification.arms[0]` is the recorded arm.
+    """
+    verify_cfg = suite.get("verify") or {}
+    declared = list(verify_cfg.get("arms") or [])
+    declared_names = [a["name"] for a in declared]
+    dup = sorted({n for n in declared_names if declared_names.count(n) > 1})
+    if dup:
+        sys.exit(f"ERROR: suite.verify.arms names {dup} more than once")
+    unknown = sorted(set(overrides) - set(declared_names))
+    if unknown:
+        sys.exit(f"ERROR: --verify-arm names {unknown}, which suite.verify.arms does not declare "
+                 f"({declared_names})")
+    if len(declared) <= 1:
+        return None
+
+    plan = []
+    self_arms = []
+    for entry in declared:
+        name = entry["name"]
+        if name in overrides:
+            src = overrides[name]
+        elif entry.get("verify_dir"):
+            p = pathlib.Path(entry["verify_dir"])
+            src = p if p.is_absolute() else (pathlib.Path(root) / p).resolve()
+        else:
+            src = None
+            self_arms.append(name)
+        plan.append((name, src))
+    if len(self_arms) > 1:
+        sys.exit(f"ERROR: verify.arms {self_arms} have no verify_dir and no --verify-arm override; "
+                 f"only the arm being recorded may omit its path")
+    # Put the recorded arm first so `verification.arms[0]` is this run's arm.
+    plan.sort(key=lambda item: 0 if item[1] is None else 1)
+    full_tensor_below = int(verify_cfg.get("full_tensor_below", 0))
+    verify_key = tuple(verify_cfg.get("key") or diagnostics.KEY)
+    return plan, full_tensor_below, verify_key
+
+
 def covers_declared_engines(engines, suite, arm) -> bool:
     """Whether a run's engines are this arm's declared engines, compared under current names.
 
@@ -937,6 +996,9 @@ def main(argv=None, root=None):
                          "(name/version/commit/path/note/tag/sha256). Required when a suite measures an "
                          "engine whose provider is neither the measured library nor a vendor, so its "
                          "revision is recorded rather than assumed to be the measured checkout's.")
+    ap.add_argument("--verify-arm", action="append", default=[], metavar="NAME=PATH",
+                    help="directory (or verify-*.csv file) for an arm declared in suite.verify.arms "
+                         "(#29); repeatable, overrides the arm's verify_dir.")
     ap.add_argument("--label", default=None, help="suffix for the run directory")
     ap.add_argument('--no-publish', action='store_true',
                     help='retain and validate run artifacts without publishing a result page')
@@ -1020,6 +1082,8 @@ def main(argv=None, root=None):
     external = (load_external_providers(args.external_provider_json)
                 if args.external_provider_json else [])
     require_external_identities(engines, external)
+    verify_arm_overrides = parse_verify_arm_overrides(args.verify_arm)
+    verify_arm_plan = resolve_verify_arm_plan(suite, verify_arm_overrides, d.root)
     # Before anything that takes minutes -- the CPU checks, the lock, the build, any timing: every
     # library this arm links has to link and load on this host, with the build's own search paths.
     # A missing `-liomp5` otherwise surfaces at the build step of whichever unit reaches it first.
@@ -1185,7 +1249,11 @@ def main(argv=None, root=None):
     # decide whether a publication happens at all: the timing grid stays what the declaration
     # says, and the check is stated rather than implied. Without the block the verify covers the
     # whole declared grid, which is what every campaign did before.
-    verify_grid = suite.get("verify") or {}
+    verify_cfg = suite.get("verify") or {}
+    verify_grid = {k: verify_cfg[k] for k in ("n", "threads") if k in verify_cfg}
+    cross_arm = verify_arm_plan is not None
+    full_tensor_below = verify_arm_plan[1] if cross_arm else 0
+    write_verify_csv = v2 or cross_arm
     declared_n = {str(n) for population in covered for n in population["n"]}
     # `verify.threads` names the one budget the verify runs at (#28): correctness does not need
     # every measured budget, and the widest one covers the most threaded code paths. The cells at
@@ -1213,6 +1281,9 @@ def main(argv=None, root=None):
             stem = f"verify-{population['regime']}-{t}t"
             out = run_dir / f"{stem}.txt"
             guard = run_dir / f"{stem}.guard"
+            verify_env = {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv') if write_verify_csv else ''}
+            if cross_arm and full_tensor_below > 0:
+                verify_env['BENCH_FULL_TENSOR_BELOW'] = str(full_tensor_below)
             r = subprocess.run([str(pinned), cpu_sets[str(t)], "--", str(binary), "verify",
                                 *harness_args, *verify_args,
                                 "--threads", str(t),
@@ -1222,8 +1293,8 @@ def main(argv=None, root=None):
                                 "--family", ",".join(population["families"]),
                                 "--rows", ",".join(engines),
                                 *(['--regime', population['regime'], '--csv', str(run_dir / f'{stem}.csv')]
-                                  if v2 else [])],
-                               env={**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv') if v2 else ''},
+                                  if write_verify_csv else [])],
+                               env=verify_env,
                                capture_output=True, text=True)
             out.write_text(r.stdout)
             guard.write_text(r.stderr)
@@ -1232,9 +1303,42 @@ def main(argv=None, root=None):
                 sys.exit(f"ERROR: verify failed for {population['regime']} {t}T (see {out}); nothing published")
             if "all comparisons within tolerance" not in r.stdout:
                 sys.exit(f"ERROR: verify did not report a clean grid for {population['regime']} {t}T")
-            if v2:
+            if write_verify_csv:
+                csv_path = run_dir / f'{stem}.csv'
+                if cross_arm and not csv_path.exists():
+                    lock.close()
+                    sys.exit(f"ERROR: verify did not write {csv_path}; nothing published")
                 verification_files.append(f'{stem}.csv')
-                cell_csvs.setdefault(t, []).append(run_dir / f'{stem}.csv')
+                if v2:
+                    cell_csvs.setdefault(t, []).append(csv_path)
+
+    # Cross-implementation diagnostic check (#29): runs before timing when the suite declares more
+    # than one arm in `verify.arms`. A disagreement, malformed diagnostic, missing key column or
+    # duplicate cell aborts the run before any timing pass and publishes nothing.
+    cross_verification = None
+    if cross_arm:
+        arm_plan, full_tensor_below, verify_key = verify_arm_plan
+        arm_sources = {
+            arm_name: ([run_dir / name for name in verification_files] if src is None else src)
+            for arm_name, src in arm_plan
+        }
+        try:
+            cross_verification = diagnostics.compare_arms(
+                arm_sources,
+                key=verify_key,
+                tolerance=diagnostics.TOLERANCE,
+                full_tensor_below=full_tensor_below,
+                rtol=diagnostics.FULL_RTOL,
+                atol=diagnostics.FULL_ATOL,
+            )
+        except ValueError as exc:
+            lock.close()
+            sys.exit(f"ERROR: cross-implementation verification refused: {exc}; nothing published")
+        if not cross_verification["ok"]:
+            (run_dir / "verification.yaml").write_text(yaml.safe_dump(cross_verification, sort_keys=False))
+            lock.close()
+            sys.exit(f"ERROR: cross-implementation verification failed: "
+                     f"{diagnostics.format_failures(cross_verification)}; nothing published")
 
     def sources_moved():
         """(source, why) for a measured source that changed since the recording started.
@@ -1428,8 +1532,9 @@ def main(argv=None, root=None):
         **({"harness_env": {name: env.get(name) for name in d.recorded_env}} if d.recorded_env else {}),
         **({"local_commits_allowed": True} if args.allow_local_commits else {}),
         **({"pre_release": True} if args.pre_release else {}),
-        **({'toolkit': toolkit, 'verification_files': verification_files,
+        **({'toolkit': toolkit,
             'binary': {'path': str(binary), 'sha256': binary_sha256}} if v2 else {}),
+        **({'verification_files': verification_files} if verification_files else {}),
         "host": host_info(args.profile, profiles),
         "build": {"toolchain": hostinfo.toolchain()},
         "threads": {
@@ -1468,14 +1573,17 @@ def main(argv=None, root=None):
                                    lock_providers(pathlib.Path(pin[pin_env["dir"]]) / "Cargo.lock"),
                                    external),
         **({"verification": {
-            "grid": verify_grid,
-            **({"threads": int(verify_budget)} if verify_budget is not None else {}),
-            "populations": verified_n,
-            "timed_only": sorted({str(n) for population in covered for n in population["n"]}
-                                 - {str(n) for v in verified_n for n in v["shapes"]},
-                                 key=lambda v: [int(x) if x.isdigit() else 0 for x in v.split("x")]),
-            "status": "clean",
-        }} if verify_grid else {}),
+            **({
+                "grid": verify_grid,
+                **({"threads": int(verify_budget)} if verify_budget is not None else {}),
+                "populations": verified_n,
+                "timed_only": sorted({str(n) for population in covered for n in population["n"]}
+                                     - {str(n) for v in verified_n for n in v["shapes"]},
+                                     key=lambda v: [int(x) if x.isdigit() else 0 for x in v.split("x")]),
+                "status": "clean",
+            } if verify_grid else {}),
+            **(cross_verification or {}),
+        }} if (verify_grid or cross_verification) else {}),
         "invalidated_by": suite.get("invalidated_by", d.default_invalidated_by),
         "result_files": [pathlib.Path(c).name for c in csvs],
         **({"failed_cells": failed_cells} if failed_cells else {}),
