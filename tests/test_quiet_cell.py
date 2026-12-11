@@ -429,6 +429,66 @@ class BenchRamShellTest(unittest.TestCase):
             ],
         )
 
+    def test_duplicate_sigterm_during_restore_still_restores_all_units(self):
+        slow_dir = self.root / "slow-ctl"
+        slow_dir.mkdir()
+        ctl_log = slow_dir / "systemctl.log"
+        restore_started = slow_dir / "restore-started"
+        ready_file = slow_dir / "ready"
+        ctl_bin = slow_dir / "fake-systemctl"
+        ctl_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys, time\n"
+            f"log = pathlib.Path({str(ctl_log)!r})\n"
+            f"flag = pathlib.Path({str(restore_started)!r})\n"
+            "args = sys.argv[1:]\n"
+            "with log.open('a') as handle:\n"
+            "    handle.write(json.dumps(args) + '\\n')\n"
+            "if args == ['--user', 'start', 'kache.service']:\n"
+            "    flag.write_text('started')\n"
+            "    time.sleep(0.3)\n"
+            "sys.exit(0)\n"
+        )
+        ctl_bin.chmod(0o755)
+        proc = subprocess.Popen(
+            [
+                str(BENCH_RAM_SH),
+                "--job-id", "termdup89",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(ctl_bin),
+                "--python", sys.executable,
+                "--quiet-services",
+                "--",
+                sys.executable, "-c",
+                f"import pathlib, time; pathlib.Path({str(ready_file)!r}).write_text('go'); time.sleep(30)",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready_file.exists(), "child did not start in time")
+        proc.send_signal(signal.SIGTERM)
+        while not restore_started.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(restore_started.exists(), "restore did not start in time")
+        # Duplicate SIGTERM during teardown must not abort restoring docker.service or RAM cleanup.
+        proc.send_signal(signal.SIGTERM)
+        _out, err = proc.communicate(timeout=10.0)
+        self.assertEqual(proc.returncode, 143, err)
+        self.assertFalse((self.ram_root / "termdup89").exists())
+        self.assertEqual(
+            read_systemctl_log(ctl_log),
+            [
+                ["--user", "stop", "kache.service"],
+                ["--user", "stop", "docker.service"],
+                ["--user", "start", "kache.service"],
+                ["--user", "start", "docker.service"],
+            ],
+        )
+
     def test_over_budget_fails_closed_without_copying_and_cleans_stage(self):
         r = self._run_wrapper(
             [

@@ -97,6 +97,7 @@ STAGE_ROOT="$RAM_ROOT/$JOB_ID"
 STAGE_OUT="$STAGE_ROOT/out"
 STAGE_TMP="$STAGE_ROOT/tmp"
 STAGE_CREATED=0
+SERVICES_STOP_ATTEMPTED=0
 SERVICES_STOPPED=0
 SERVICES_RESTORED=0
 CHILD_PID=""
@@ -135,6 +136,7 @@ _run_systemctl_user() {
 
 _stop_user_services() {
     local i unit
+    SERVICES_STOP_ATTEMPTED=1
     STOP_STATUSES=()
     STOP_ERRORS=()
     RESTORE_STATUSES=()
@@ -158,7 +160,7 @@ _stop_user_services() {
 }
 
 _restore_user_services() {
-    if [[ "$QUIET_SERVICES" -eq 0 || "$SERVICES_RESTORED" -eq 1 ]]; then
+    if [[ "$QUIET_SERVICES" -eq 0 || "$SERVICES_STOP_ATTEMPTED" -eq 0 || "$SERVICES_RESTORED" -eq 1 ]]; then
         return 0
     fi
     SERVICES_RESTORED=1
@@ -226,6 +228,8 @@ _on_exit() {
 
 _on_signal() {
     local sig=$1 code=$2
+    # Ignore duplicate signals while forwarding and running restore/cleanup teardown.
+    trap '' INT TERM
     if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
         kill "-$sig" "$CHILD_PID" 2>/dev/null || true
         wait "$CHILD_PID" 2>/dev/null || true
@@ -239,8 +243,9 @@ trap '_on_exit' EXIT
 trap '_on_signal INT 130' INT
 trap '_on_signal TERM 143' TERM
 
-mkdir -p "$STAGE_OUT" "$STAGE_TMP"
+mkdir -p "$STAGE_ROOT"
 STAGE_CREATED=1
+mkdir -p "$STAGE_OUT" "$STAGE_TMP"
 
 if [[ "$QUIET_SERVICES" -eq 1 ]]; then
     _stop_user_services
