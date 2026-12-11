@@ -1224,6 +1224,121 @@
           ]
         }
       }
+    },
+    "quiet_cell": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ram_stage",
+        "services_requested",
+        "services"
+      ],
+      "description": "Slurm job-side noise-reduction harness record (evo2 16T): /bench-ram/<job_id> staging and user systemd unit stop/restore outcomes. Absent from runs recorded without the quiet-cell harness.",
+      "properties": {
+        "job_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ram_stage": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "max_bytes",
+            "peak_bytes",
+            "cleaned"
+          ],
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "ram_root": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "stage_dir": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "max_bytes": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "peak_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "copied_to": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "cleaned": {
+              "type": "boolean"
+            }
+          }
+        },
+        "services_requested": {
+          "type": "boolean"
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "unit",
+              "scope",
+              "stop_status",
+              "restore_status"
+            ],
+            "properties": {
+              "unit": {
+                "type": "string",
+                "minLength": 1
+              },
+              "scope": {
+                "enum": [
+                  "user"
+                ]
+              },
+              "stop_status": {
+                "enum": [
+                  "stopped",
+                  "failed",
+                  "skipped"
+                ]
+              },
+              "stop_error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "restore_status": {
+                "enum": [
+                  "restored",
+                  "failed",
+                  "not_attempted"
+                ]
+              },
+              "restore_error": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

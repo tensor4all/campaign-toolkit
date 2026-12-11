@@ -13,7 +13,7 @@ import pathlib
 import subprocess
 import sys
 
-from . import descriptor, diagnostics, jsonschema_lite
+from . import descriptor, diagnostics, jsonschema_lite, quiet_cell
 from .campaign import (canonical_engines, collector_engines, collector_of_engines, engines_for_arm,
                        find_suite, load, populations, same_populations, threads_for,
                        vendor_engines, vendor_of_engines)
@@ -462,6 +462,34 @@ def verification_errors(manifest):
     return errors
 
 
+def quiet_cell_errors(manifest):
+    """Validate optional `quiet_cell` noise-reduction harness provenance."""
+    record = manifest.get("quiet_cell")
+    if record is None:
+        return []
+    errors = []
+    ram = record.get("ram_stage") or {}
+    if ram.get("enabled") and ram.get("peak_bytes", 0) > ram.get("max_bytes", 0):
+        errors.append(
+            f"quiet_cell.ram_stage.peak_bytes ({ram.get('peak_bytes')}) exceeds "
+            f"max_bytes ({ram.get('max_bytes')})"
+        )
+    for entry in record.get("services") or []:
+        unit = str(entry.get("unit") or "")
+        if unit.lower() in quiet_cell.FORBIDDEN_SYSTEM_UNITS:
+            errors.append(
+                f"quiet_cell.services names forbidden system unit {unit!r}: "
+                f"containerd and tailscaled must never be stopped"
+            )
+        if entry.get("scope") != "user":
+            errors.append(f"quiet_cell.services[{unit}] must use scope 'user', got {entry.get('scope')!r}")
+        if entry.get("stop_status") == "failed" and not (entry.get("stop_error") or "").strip():
+            errors.append(f"quiet_cell.services[{unit}] says stop_status 'failed' without stop_error")
+        if entry.get("restore_status") == "failed" and not (entry.get("restore_error") or "").strip():
+            errors.append(f"quiet_cell.services[{unit}] says restore_status 'failed' without restore_error")
+    return errors
+
+
 def validate(path, check_git=True, allow_pre_release=False):
     errors = []
     manifest = load(path)
@@ -488,6 +516,7 @@ def validate(path, check_git=True, allow_pre_release=False):
     errors += allocation_errors(manifest)
     errors += frequency_errors(manifest, pathlib.Path(path).parent)
     errors += verification_errors(manifest)
+    errors += quiet_cell_errors(manifest)
 
     suite_file, suite = find_suite(manifest["suite_id"])
     if suite is None:

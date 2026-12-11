@@ -24,8 +24,10 @@ back from the binary rather than inferred from the arm requested), and `run
 descriptor and by the harness, not restated here.
 """
 import argparse
+import contextlib
 import csv
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
@@ -42,7 +44,7 @@ import time
 
 import yaml
 
-from . import allocation, descriptor, diagnostics, hostinfo, observer_audit, frequency
+from . import allocation, descriptor, diagnostics, hostinfo, observer_audit, frequency, quiet_cell
 from . import link_preflight
 from .campaign import (canonical_engines, check_cpu_sets, collector_engines, cpu_sets_for,
                        engines_for_arm, populations, provider_of, same_populations, threads_for,
@@ -1056,6 +1058,20 @@ def covers_declared_engines(engines, suite, arm, collector=None) -> bool:
 
 
 def main(argv=None, root=None):
+    ram_active = [False]
+    with contextlib.ExitStack() as stack:
+        try:
+            return _main(argv=argv, root=root, stack=stack, ram_active=ram_active)
+        except quiet_cell.QuietCellError as exc:
+            sys.exit(f"ERROR: {exc}")
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC and ram_active[0]:
+                sys.exit(f"ERROR: RAM stage ran out of space (ENOSPC): {exc}; "
+                         f"refusing to fall back to disk")
+            raise
+
+
+def _main(argv=None, root=None, stack=None, ram_active=None):
     if root is not None:
         descriptor.set_root(root)
     d = descriptor.current()
@@ -1110,6 +1126,17 @@ def main(argv=None, root=None):
     ap.add_argument('--allow-local-commits', action='store_true',
                     help='for a throwaway probe: do not require the recorded source commits to exist '
                          'on their remotes. The manifest records it and the run is never published.')
+    ap.add_argument('--bench-ram', action='store_true',
+                    help='stage cell outputs in /bench-ram/<job-id> during measurement, copy to '
+                         'data/results/... after the cell, and remove /bench-ram/<job-id> '
+                         '(also enabled by CAMPAIGN_QUIET_CELL=1 or CAMPAIGN_BENCH_RAM=1)')
+    ap.add_argument('--ram-root', default=None,
+                    help='override the tmpfs staging root (default: /bench-ram or CAMPAIGN_BENCH_RAM_ROOT)')
+    ap.add_argument('--job-id', default=None,
+                    help='explicit job id for /bench-ram/<job-id> when SLURM_JOB_ID is unset')
+    ap.add_argument('--quiet-services', choices=('auto', 'always', 'never'), default=None,
+                    help='stop user kache.service and docker.service during measurement and restore '
+                         'on exit (auto: when 16T is measured and quiet-cell/bench-ram is enabled)')
     args = ap.parse_args(argv)
     if args.pre_release and not args.no_publish:
         ap.error('--pre-release requires --no-publish; pre-release runs cannot be published')
@@ -1257,6 +1284,28 @@ def main(argv=None, root=None):
     require_numa_recorded(profile)
     if args.reps < 1 or args.aa < 1 or args.prime_ms < 1:
         sys.exit('ERROR: repetitions, process sets and priming must be positive')
+    # Quiet-cell harness configuration (evo2 16T): opt-in via CLI flags or env vars.
+    # Validated before build/lock so a missing /bench-ram or SLURM_JOB_ID fails fast.
+    quiet_env = quiet_cell.env_flag("CAMPAIGN_QUIET_CELL")
+    use_bench_ram = bool(args.bench_ram) or quiet_env or quiet_cell.env_flag("CAMPAIGN_BENCH_RAM")
+    outer_services = quiet_cell.env_flag("CAMPAIGN_QUIET_SERVICES_OUTER")
+    svc_mode = (args.quiet_services
+                or (os.environ.get("CAMPAIGN_QUIET_SERVICES") or "").strip().lower()
+                or ("auto" if (quiet_env or use_bench_ram) else "never"))
+    if svc_mode not in ("auto", "always", "never"):
+        sys.exit(f"ERROR: invalid quiet-services mode {svc_mode!r} (expected auto|always|never)")
+    manage_services = False if outer_services else (
+        svc_mode == "always" or (svc_mode == "auto" and quiet_cell.includes_16t(threads))
+    )
+    use_quiet_session = use_bench_ram or manage_services or outer_services
+    quiet_ram_root = quiet_cell.resolve_ram_root(args.ram_root) if use_bench_ram else None
+    quiet_job_id = quiet_cell.resolve_job_id(args.job_id) if use_bench_ram else (
+        quiet_cell.resolve_job_id(args.job_id)
+        if (args.job_id or os.environ.get("SLURM_JOB_ID")) else None
+    )
+    quiet_max_bytes = quiet_cell.resolve_max_bytes() if use_quiet_session else quiet_cell.DEFAULT_MAX_BYTES
+    if use_bench_ram:
+        quiet_cell.check_ram_budget(quiet_ram_root, max_bytes=quiet_max_bytes)
     toolkit = None
     harness = {'commit': git(d.root, 'rev-parse', 'HEAD'), **harness_source_state(d)}
     if v2:
@@ -1286,6 +1335,8 @@ def main(argv=None, root=None):
     lock_path = d.root / "target/campaign.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock = open(lock_path, "w")
+    if stack is not None:
+        stack.callback(lock.close)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -1317,8 +1368,31 @@ def main(argv=None, root=None):
 
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     name = f"{stamp}-{args.label}" if args.label else stamp
-    run_dir = d.data_dir / args.profile / args.suite_id / name
-    run_dir.mkdir(parents=True, exist_ok=True)
+    dest_run_dir = d.data_dir / args.profile / args.suite_id / name
+    quiet_session = None
+    if use_quiet_session:
+        own_stage_root = not bool(os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE"))
+        quiet_session = quiet_cell.QuietCellSession(
+            job_id=quiet_job_id,
+            ram_root=quiet_ram_root,
+            max_bytes=quiet_max_bytes,
+            enable_ram=use_bench_ram,
+            manage_services=manage_services,
+            systemctl=os.environ.get("CAMPAIGN_QUIET_SYSTEMCTL", "systemctl"),
+            own_stage_root=own_stage_root,
+            stage_subdir=None if own_stage_root else f"run-{name}",
+        )
+        if stack is not None:
+            stack.enter_context(quiet_session)
+        else:
+            quiet_session.__enter__()
+        if use_bench_ram and ram_active is not None:
+            ram_active[0] = True
+    if quiet_session is not None and quiet_session.enable_ram:
+        run_dir = quiet_session.stage_work_dir
+    else:
+        run_dir = dest_run_dir
+        run_dir.mkdir(parents=True, exist_ok=True)
     if link_report is not None:
         # The evidence that the linked libraries were the ones checked, kept with the run.
         (run_dir / "link-preflight.json").write_text(json.dumps(link_report, indent=2) + "\n")
@@ -1369,6 +1443,9 @@ def main(argv=None, root=None):
     # library is set from the row's budget by the harness and read back, so an
     # ambient value must not be inherited as if it were a declaration.
     env = dict(os.environ)
+    if quiet_session is not None and quiet_session.enable_ram and quiet_session.stage_tmp_dir is not None:
+        env["TMPDIR"] = str(quiet_session.stage_tmp_dir)
+        env["PINNED_EVIDENCE_DIR"] = str(quiet_session.stage_root / "failed-evidence")
     if profile.get("placement"):
         env["PINNED_PLACEMENT"] = profile["placement"]  # the label, the launcher and the check share one source (#176)
     for variable in d.vendor_env:
@@ -1474,6 +1551,8 @@ def main(argv=None, root=None):
                 verification_files.append(f'{stem}.csv')
                 if v2:
                     cell_csvs.setdefault(t, []).append(csv_path)
+            if quiet_session is not None and quiet_session.enable_ram:
+                quiet_session.check_budget()
 
     # Cross-implementation diagnostic check (#29): runs before timing when the suite declares more
     # than one arm in `verify.arms`. A disagreement, malformed diagnostic, missing key column or
@@ -1620,6 +1699,8 @@ def main(argv=None, root=None):
                     print(f"WARNING: cell {stem} FAILED (status {record['status']}, {record['kind']}"
                           f"{', ' + record['signal_name'] if 'signal_name' in record else ''}); archived at "
                           f"{record['archive']}; continuing with the next cell", file=sys.stderr)
+                    if quiet_session is not None and quiet_session.enable_ram:
+                        quiet_session.check_budget()
                     continue
                 if not (run_dir / f"{stem}.csv").exists():
                     sys.exit(f"ERROR: no CSV produced for {population['regime']} {t}T")
@@ -1636,6 +1717,8 @@ def main(argv=None, root=None):
                     if (frequency.wanted_columns(row_sample_columns)
                             and not frequency.annotate_csv(cell_csv, cell_frequency, row_sample_columns)):
                         unannotated_csvs.append(cell_csv.name)
+                if quiet_session is not None and quiet_session.enable_ram:
+                    quiet_session.check_budget()
         moved = sources_moved()
         if moved:
             warn_unannotated()
@@ -1724,6 +1807,27 @@ def main(argv=None, root=None):
         "read back before each measurement; these variables were removed from the "
         "measured process's environment so it cannot inherit a different one"
     )
+    quiet_record = None
+    if quiet_session is not None:
+        quiet_session.restore_services()
+        if quiet_session.enable_ram:
+            quiet_session.check_budget()
+        external_services = None
+        if outer_services:
+            outer_state = os.environ.get("CAMPAIGN_QUIET_OUTER_STATE")
+            if outer_state and pathlib.Path(outer_state).is_file():
+                external_services = json.loads(pathlib.Path(outer_state).read_text())
+        try:
+            copied_label = dest_run_dir.relative_to(d.root).as_posix()
+        except ValueError:
+            copied_label = str(dest_run_dir)
+        quiet_record = quiet_session.build_record(
+            copied_to=copied_label if quiet_session.enable_ram else None,
+            cleaned=True,
+            external_services=external_services,
+            services_requested=manage_services or outer_services,
+        )
+
     manifest = {
         "schema_version": 1,
         "target_profile": args.profile,
@@ -1804,6 +1908,7 @@ def main(argv=None, root=None):
         "invalidated_by": suite.get("invalidated_by", d.default_invalidated_by),
         "result_files": [pathlib.Path(c).name for c in csvs],
         **({"failed_cells": failed_cells} if failed_cells else {}),
+        **({"quiet_cell": quiet_record} if quiet_record is not None else {}),
         "run_spec": {
             "populations": recorded,
             "dtypes": dtypes,
@@ -1818,8 +1923,25 @@ def main(argv=None, root=None):
         },
     }
 
+    if quiet_record is not None:
+        quiet_cell.write_sidecar(run_dir, quiet_record)
     manifest_path = run_dir / "run.yaml"
     manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False))
+    if quiet_session is not None and quiet_session.enable_ram:
+        quiet_session.check_budget()
+        quiet_record["ram_stage"]["peak_bytes"] = quiet_session.peak_bytes
+        manifest["quiet_cell"] = quiet_record
+        quiet_cell.write_sidecar(run_dir, quiet_record)
+        manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False))
+        quiet_session.copy_to(dest_run_dir, label=quiet_record["ram_stage"]["copied_to"])
+        quiet_session.cleanup_ram()
+        if ram_active is not None:
+            ram_active[0] = False
+        run_dir = dest_run_dir
+        manifest_path = run_dir / "run.yaml"
+    if quiet_session is not None and os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE"):
+        with open(os.environ["CAMPAIGN_QUIET_RUN_DIRS_FILE"], "a") as handle:
+            handle.write(f"{d.root}\t{dest_run_dir}\n")
     validate_args = [str(manifest_path)] + (['--allow-pre-release'] if args.pre_release else [])
     v = descriptor.run_module("validate_run", validate_args, root=d.root, capture=True)
     print(v.stdout + v.stderr, file=sys.stderr)

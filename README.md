@@ -51,7 +51,7 @@ Console entry points (`campaign-record-run`, `campaign-validate-run`,
 `campaign-report-run`, `campaign-descriptor`,
 `campaign-validate-declarations`, `campaign-union-index`, `campaign-sync-pins`,
 `campaign-stack-status`, `campaign-trend`, `campaign-check-generated`,
-`campaign-check-pin-recorded`) are declared in
+`campaign-check-pin-recorded`, `campaign-link-preflight`, `campaign-quiet-cell`) are declared in
 `pyproject.toml`.
 
 ## Recording a run
@@ -569,6 +569,41 @@ select minima; v2 candidate comparison is deferred until that next phase.
 Use `record_run --no-publish` for validated smoke/control artifacts without
 publishing a numerical page.
 
+## Quiet-cell Slurm harness (`evo2` 16T)
+
+`campaign_toolkit.quiet_cell` (`campaign-quiet-cell`) and `scripts/bench_ram.sh` reduce
+job-side noise on dedicated Slurm measurement hosts such as `evo2` without changing host
+configuration, directory names, CSV columns, `run.yaml` structure, 16T unobserved metadata
+(`threads.observer.caveat`), or per-cell frequency recording (`threads.frequency`):
+
+1. **RAM-only staging during measurement**: cell outputs (CSVs, logs, raw traces, `.freq.csv`,
+   `.guard`, `run.yaml`) and `TMPDIR` are written under `/bench-ram/<job_id>/` (using
+   `SLURM_JOB_ID`, or explicit `--job-id`), copied to `data/results/...` only after the cell
+   finishes, and `/bench-ram/<job_id>` is always deleted on exit. `/bench-ram` ownership/mode
+   are never touched, and missing `/bench-ram` or exceeding the 8 GiB tmpfs cap fails closed in
+   `quiet_cell.check_ram_budget` (never silently falling back to disk).
+2. **User-unit quiet/restore on 16T jobs**: when a job includes a `16T` row (or
+   `--quiet-services` is passed), `systemctl --user stop kache.service` and
+   `systemctl --user stop docker.service` run before measurement and `systemctl --user start`
+   runs unconditionally afterwards via `trap` / `finally` (including on cell failure or
+   `SIGTERM` timeout). System `containerd` and `tailscaled` are explicitly forbidden and never
+   touched. Outcomes (and any failure reasons) are written to `run.yaml` (`quiet_cell`) and
+   `quiet.json`, and rendered as one `- quiet cell: ...` line on the report page.
+
+Invocation from `tensor4all/colmat-benchmark` (unmodified `scripts/evo2/run.sbatch`, single env var):
+
+```bash
+ssh evo2 "cd \$HOME/work/colmat-evo2/small-mkl && sbatch --parsable --chdir=\$HOME/work/colmat-evo2/small-mkl \
+  --export=ALL,PYTHONPATH=\$HOME/work/campaign-toolkit,CAMPAIGN_QUIET_CELL=1 scripts/evo2/run.sbatch small mkl"
+```
+
+Invocation from `tensor4all/tenferro-benchmark` (wrapping a 16T cell via `scripts/bench_ram.sh`):
+
+```bash
+ssh evo2 "cd \$HOME/work/tenferro-evo2 && sbatch --parsable -p bench -N 1 -n 1 -c 16 --mem=29000M --exclusive -t 01:00:00 \
+  --wrap='\$HOME/work/campaign-toolkit/scripts/bench_ram.sh --threads 16 --quiet-json data/results/evo2-zen5-16c/cpu/quiet-\${SLURM_JOB_ID}.json -- env EVO2_THREADS=16 bash scripts/evo2/run.sbatch small_work'"
+```
+
 ## Layout
 
 | path | what |
@@ -576,6 +611,8 @@ publishing a numerical page.
 | `campaign_toolkit/` | the package: the entry points and `descriptor.py`, `campaign.py`, `jsonschema_lite.py`, `declarations.py` |
 | `campaign_toolkit/charts.py`, `figures.py`, `trend.py` | the chart parts, the site's chart hook, and the trend points and chart |
 | `campaign_toolkit/link_preflight.py` | the link preflight: each declared vendor/baseline link line is linked and loaded before a build |
+| `campaign_toolkit/quiet_cell.py` | Slurm job-side `/bench-ram/<job_id>` staging (8 GiB fail-closed) and user-unit quiet/restore harness |
+| `scripts/bench_ram.sh` | shell Slurm wrapper around `quiet_cell` with `EXIT`/`INT`/`TERM` traps for any benchmark runner |
 | `campaign_toolkit/schemas/` | the packaged copies of the schemas, used at runtime and by an installed wheel |
 | `campaign_toolkit/profiles/` | the shared hardware profile library a campaign opts into by name |
 | `schemas/` | the same schemas for review; a test fails if the two copies differ |
