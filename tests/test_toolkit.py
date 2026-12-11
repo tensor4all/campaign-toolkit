@@ -211,7 +211,8 @@ class FixtureCampaignTest(unittest.TestCase):
             declared['profiles'][0]['min_freq_khz'] = min_freq
         profiles.write_text(yaml.safe_dump(declared))
 
-    def _record_with_frequency(self, label, min_freq=None, observer='1-7', sysfs=None):
+    def _record_with_frequency(self, label, min_freq=None, observer='1-7', sysfs=None, aa=1,
+                               regimes=None):
         """Record one 1T cell with the profile above, and a fake topology so it is host-independent."""
         original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
         source_csv = self.root / RUN_A_REL / original['result_files'][0]
@@ -235,7 +236,9 @@ class FixtureCampaignTest(unittest.TestCase):
             if sysfs is not None:
                 stack.enter_context(mock.patch.object(frequency, 'SYSFS_ROOT', str(sysfs)))
             code = record_run.main(['fixture-cpu', 'fixture-kernels', '--threads', '1',
-                                    '--label', label, '--allow-local-commits'], root=self.root)
+                                    '--label', label, '--allow-local-commits',
+                                    *(['--aa', str(aa)] if aa != 1 else []),
+                                    *(['--regimes', regimes] if regimes else [])], root=self.root)
         run = sorted((self.root / RUN_A_REL).parent.glob(f'*-{label}'))[-1]
         return code, run
 
@@ -267,9 +270,9 @@ class FixtureCampaignTest(unittest.TestCase):
                           for s in samples], [('0', '0', '3000000', '47.5')])
         with open(run / 'run0-small-1t.csv', newline='') as handle:
             cells = list(csv.DictReader(handle))
-        self.assertEqual({cell['freq_khz_min'] for cell in cells}, {'3000000'})
-        self.assertEqual({cell['freq_khz_mean'] for cell in cells}, {'3000000.0'})
-        self.assertEqual({cell['temp_max_c'] for cell in cells}, {'47.5'})
+        self.assertEqual({cell['freq_min_khz'] for cell in cells}, {'3000000'})
+        self.assertEqual({cell['freq_mean_khz'] for cell in cells}, {'3000000.0'})
+        self.assertEqual({cell['temp_c'] for cell in cells}, {'47.5'})
         self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
         self.assertEqual(report_run.main(['--run-dir', str(run)], root=self.root), 0)
         report = (run / 'report.md').read_text()
@@ -298,6 +301,34 @@ class FixtureCampaignTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'min_freq_khz'):
             publish_report.main([str(run)], root=self.root)
 
+    def test_a_pin_error_is_recorded_once_per_row_not_once_per_cell(self):
+        with mock.patch.object(frequency.os, 'sched_setaffinity',
+                               side_effect=OSError('affinity not permitted')):
+            code, run = self._record_with_frequency('pin', aa=2)
+        self.assertEqual(code, 0)
+        record = campaign.load(run / 'run.yaml')['threads']['frequency']
+        row = record['rows']['1']
+        self.assertEqual(row['cells'], 2)
+        self.assertEqual(row['sample_count'], 2)
+        self.assertEqual(row['observer_source'].count('could not be pinned'), 1)
+
+    def test_the_recorded_interval_is_the_samplers_not_the_module_default(self):
+        original = frequency.Sampler
+
+        def fast_sampler(*args, **kwargs):
+            kwargs['interval'] = 0.25
+            return original(*args, **kwargs)
+
+        with mock.patch.object(frequency, 'Sampler', side_effect=fast_sampler):
+            code, run = self._record_with_frequency('interval')
+        self.assertEqual(code, 0)
+        record = campaign.load(run / 'run.yaml')['threads']['frequency']
+        self.assertEqual(record['interval_s'], 0.25)
+
+    def test_a_filter_that_leaves_no_cell_stops_before_a_run_is_recorded(self):
+        with self.assertRaisesRegex(SystemExit, 'nothing would be measured'):
+            self._record_with_frequency('empty', regimes='no-such-regime')
+
     def test_missing_frequency_files_are_null_and_the_run_still_validates(self):
         empty = pathlib.Path(self.tmp.name) / 'no-sysfs'
         empty.mkdir()
@@ -311,8 +342,8 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
         with open(run / 'run0-small-1t.csv', newline='') as handle:
             cell = next(csv.DictReader(handle))
-        self.assertEqual(cell['freq_khz_min'], '')
-        self.assertEqual(cell['temp_max_c'], '')
+        self.assertEqual(cell['freq_min_khz'], '')
+        self.assertEqual(cell['temp_c'], '')
 
     def test_a_manifest_recorded_before_frequency_is_absent_not_null_and_still_valid(self):
         run = self.root / RUN_A_REL

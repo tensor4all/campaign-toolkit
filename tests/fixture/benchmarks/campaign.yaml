@@ -71,9 +71,9 @@ csv_columns:
 
 row_samples:
   columns:
-    freq_khz_min: freq_khz_min
-    freq_khz_mean: freq_khz_mean
-    temp_max_c: temp_max_c
+    freq_khz_min: freq_min_khz
+    freq_khz_mean: freq_mean_khz
+    temp_max_c: temp_c
 
 report:
   library_label: fixture-rs commit
