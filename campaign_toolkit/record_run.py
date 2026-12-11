@@ -44,8 +44,9 @@ import yaml
 
 from . import allocation, descriptor, diagnostics, hostinfo, observer_audit, frequency
 from . import link_preflight
-from .campaign import (canonical_engines, check_cpu_sets, cpu_sets_for, engines_for_vendor, populations,
-                       provider_of, same_populations, threads_for, vendor_engines)
+from .campaign import (canonical_engines, check_cpu_sets, collector_engines, cpu_sets_for,
+                       engines_for_arm, populations, provider_of, same_populations, threads_for,
+                       vendor_engines)
 
 
 def sh(cmd, **kw):
@@ -589,13 +590,14 @@ def host_info(profile_name, profiles):
 
 
 def vendor_identity(binary, env, threads=None):
-    """`<binary> info` -> the vendor's own account of what was linked.
+    """`<binary> info` -> the vendor's or external collector's own account of what was loaded.
 
-    Read from the binary that will be measured, executed directly the way the
-    recorder executes it, so a loader or link problem shows up here rather than
-    halfway through a timing pass.
+    Read from the command that will be measured, executed directly the way the
+    recorder executes it, so a loader, link or runtime problem shows up here rather
+    than halfway through a timing pass.
     """
-    command = [str(binary), 'info']
+    prefix = [str(c) for c in binary] if isinstance(binary, (list, tuple)) else [str(binary)]
+    command = prefix + ['info']
     if threads is not None:
         # A v2 run asks `info` about the budget it is about to use, because a harness may report its
         # vendor identity at that budget. Harnesses whose `info` takes no arguments (the older
@@ -607,13 +609,84 @@ def vendor_identity(binary, env, threads=None):
     else:
         out = subprocess.run(command, capture_output=True, text=True, env=env)
     if out.returncode != 0:
-        sys.exit(f"ERROR: {binary} info failed: {out.stderr.strip()}")
+        sys.exit(f"ERROR: {' '.join(prefix)} info failed: {out.stderr.strip()}")
     fields = {}
     for line in out.stdout.splitlines():
         if "=" in line:
             k, _, v = line.partition("=")
             fields[k.strip()] = v.strip()
     return fields
+
+
+def resolve_collector_command(cfg, root):
+    """Resolve an `external_collectors` entry's `command` list against `root`.
+
+    `{python}` expands to this recorder's interpreter so a virtualenv stays pinned. Any token
+    naming an existing relative path under `root` is resolved to its absolute path, while
+    interpreter names (such as `python3` or `julia`) and flags are kept as written.
+    """
+    root = pathlib.Path(root).resolve()
+    resolved = []
+    for token in cfg["command"]:
+        expanded = sys.executable if token == "{python}" else token
+        p = pathlib.Path(expanded)
+        if not p.is_absolute() and (root / p).exists():
+            resolved.append(str((root / p).resolve()))
+        else:
+            resolved.append(expanded)
+    return resolved
+
+
+def collector_hash_target(cfg, resolved_cmd, root):
+    """The file whose SHA-256 identifies an external collector under timing v2."""
+    root = pathlib.Path(root).resolve()
+    if cfg.get("hash_file"):
+        p = pathlib.Path(cfg["hash_file"])
+        target = p if p.is_absolute() else (root / p).resolve()
+        if not target.is_file():
+            sys.exit(f"ERROR: external collector hash_file {target} does not exist")
+        return target
+    # Prefer the script/artifact argument (tokens after the interpreter) so `["python3",
+    # "scripts/benchmark_torch.py"]` hashes the runner script rather than the interpreter binary.
+    for token in list(resolved_cmd[1:]) + [resolved_cmd[0]]:
+        p = pathlib.Path(token)
+        if p.is_file():
+            return p.resolve()
+        found = shutil.which(token)
+        if found and pathlib.Path(found).is_file():
+            return pathlib.Path(found).resolve()
+    sys.exit(f"ERROR: external collector command {resolved_cmd!r} names no hashable file; set hash_file")
+
+
+def collector_env_for_threads(base_env, cfg, threads):
+    """Apply an external collector's per-arm `env` template for `threads` on top of `base_env`."""
+    out = dict(base_env)
+    if not cfg:
+        return out
+    for key, value in (cfg.get("env") or {}).items():
+        out[key] = str(value).replace("{threads}", str(threads))
+    return out
+
+
+def collector_pin(checkout, d, upstream=None):
+    """Read library (and optional upstream) git identities without invoking `build_script`."""
+    pin_env = d.measured["pin_env"]
+    checkout = pathlib.Path(checkout).resolve()
+    rev = git(checkout, "rev-parse", "HEAD")
+    dirty = bool(git(checkout, "status", "--porcelain", "--untracked-files=no"))
+    pin = {
+        pin_env["rev"]: rev,
+        pin_env["dirty"]: "true" if dirty else "false",
+        pin_env["dir"]: str(checkout),
+        pin_env.get("features", "BUILD_FEATURES"): "",
+    }
+    if d.has_upstream and upstream is not None:
+        up_env = d.upstream["pin_env"]
+        up_dir = pathlib.Path(upstream).resolve()
+        pin[up_env["rev"]] = git(up_dir, "rev-parse", "HEAD")
+        pin[up_env["dirty"]] = "true" if git(up_dir, "status", "--porcelain", "--untracked-files=no") else "false"
+        pin[up_env["dir"]] = str(up_dir)
+    return pin
 
 
 def lock_providers(lock_path):
@@ -955,13 +1028,13 @@ def resolve_verify_arm_plan(suite, overrides, root):
     return plan, full_tensor_below, verify_key
 
 
-def covers_declared_engines(engines, suite, arm) -> bool:
+def covers_declared_engines(engines, suite, arm, collector=None) -> bool:
     """Whether a run's engines are this arm's declared engines, compared under current names.
 
     The same comparison `coverage_of` and the validator make: a suite may still list a historical
     engine name, and the recorder records under the current one.
     """
-    return canonical_engines(engines) == canonical_engines(engines_for_vendor(suite, arm))
+    return canonical_engines(engines) == canonical_engines(engines_for_arm(suite, vendor=arm, collector=collector))
 
 
 def main(argv=None, root=None):
@@ -999,6 +1072,10 @@ def main(argv=None, root=None):
                     help="which vendor arm to record: one binary links one vendor library, so an arm "
                          "is its own run. Required when the suite declares more than one, and refused "
                          "when the suite declares none.")
+    ap.add_argument("--collector", default=None,
+                    help="which external-collector arm to record (declared in external_collectors). "
+                         "Mutually exclusive with --vendor; invokes the collector command instead of "
+                         "the measured binary, applying its per-arm thread environment.")
     ap.add_argument("--external-provider-json", default=None, metavar="PATH",
                     help="a JSON list of the external providers' collected identities "
                          "(name/version/commit/path/note/tag/sha256). Required when a suite measures an "
@@ -1029,26 +1106,52 @@ def main(argv=None, root=None):
     suite = yaml.safe_load(d.suite_path(args.suite_id).read_text())
     spec = suite["runs"][0]
     arms = vendor_engines(spec["engines"])
-    if args.vendor and not arms:
-        sys.exit(f"ERROR: --vendor {args.vendor!r} was given, but this suite declares no vendor arm "
-                 f"({spec['engines']})")
-    if args.vendor:
-        arm = args.vendor
-    elif len(arms) == 1:
-        arm = arms[0]
-    elif arms:
-        sys.exit(f"ERROR: this suite declares the vendor arms {arms}, and one binary links one vendor "
-                 f"library, so one run records one of them: pass --vendor")
-    else:
-        # A suite with no vendor engine measures no BLAS/LAPACK vendor library: there is no arm to
-        # select, and the manifest records no vendor identity rather than an empty one.
+    collectors = collector_engines(spec["engines"])
+    if args.vendor and args.collector:
+        sys.exit("ERROR: --vendor and --collector are mutually exclusive; an external collector is "
+                 "recorded as its own arm")
+    collector_name = None
+    collector_cfg = None
+    if args.collector:
+        if args.collector not in d.external_collectors:
+            sys.exit(f"ERROR: unknown external collector {args.collector!r}; this campaign knows "
+                     f"{sorted(d.external_collectors)}")
+        if args.collector not in collectors:
+            sys.exit(f"ERROR: --collector {args.collector!r} is not one of the external collectors "
+                     f"this suite declares ({collectors})")
+        collector_name = args.collector
+        collector_cfg = d.collector_config(collector_name)
         arm = None
-    if arm is not None and arm not in arms:
-        sys.exit(f"ERROR: --vendor {arm!r} is not one of the arms this suite declares ({arms})")
-    if arm is not None and arm not in d.vendor_providers:
-        sys.exit(f"ERROR: unknown vendor arm {arm!r}; this campaign knows {list(d.vendor_providers)}")
+    elif (not args.vendor and not arms
+          and not any(provider_of(e) in d.measured_providers for e in spec["engines"])
+          and collectors):
+        if len(collectors) == 1:
+            collector_name = collectors[0]
+            collector_cfg = d.collector_config(collector_name)
+            arm = None
+        else:
+            sys.exit(f"ERROR: this suite declares the external collectors {collectors}; pass --collector")
+    else:
+        if args.vendor and not arms:
+            sys.exit(f"ERROR: --vendor {args.vendor!r} was given, but this suite declares no vendor arm "
+                     f"({spec['engines']})")
+        if args.vendor:
+            arm = args.vendor
+        elif len(arms) == 1:
+            arm = arms[0]
+        elif arms:
+            sys.exit(f"ERROR: this suite declares the vendor arms {arms}, and one binary links one vendor "
+                     f"library, so one run records one of them: pass --vendor")
+        else:
+            # A suite with no vendor engine measures no BLAS/LAPACK vendor library: there is no arm to
+            # select, and the manifest records no vendor identity rather than an empty one.
+            arm = None
+        if arm is not None and arm not in arms:
+            sys.exit(f"ERROR: --vendor {arm!r} is not one of the arms this suite declares ({arms})")
+        if arm is not None and arm not in d.vendor_providers:
+            sys.exit(f"ERROR: unknown vendor arm {arm!r}; this campaign knows {list(d.vendor_providers)}")
     # What this arm is declared to measure: a suite may narrow one arm to some families.
-    declared = populations(suite, arm)
+    declared = populations(suite, collector_name or arm)
     covered = declared
     if args.regimes:
         wanted = set(args.regimes.split(","))
@@ -1079,14 +1182,24 @@ def main(argv=None, root=None):
     # A declared case axis -- the memory order, in the campaigns that declare one. It is part
     # of a cell's identity, so it is recorded and it is part of the coverage comparison.
     order = spec.get("order", [])
-    # The engines this arm is expected to measure: the measured provider's rows every arm carries,
-    # plus this arm's own vendor row. Anything else is another binary's to measure.
-    engines = args.engines.split(",") if args.engines else engines_for_vendor(suite, arm)
+    # The engines this arm is expected to measure: for an external collector, only its own rows;
+    # otherwise the measured provider's rows plus this arm's own vendor row.
+    engines = args.engines.split(",") if args.engines else engines_for_arm(suite, vendor=arm, collector=collector_name)
     renamed = [e for e in engines if d.canonical_engine(e) != e]
     if renamed:
         print(f"note: engine(s) {renamed} were renamed; recording under "
               f"{[d.canonical_engine(e) for e in renamed]}", file=sys.stderr)
         engines = [d.canonical_engine(e) for e in engines]
+    if collector_name is not None:
+        bad_engines = [e for e in engines if provider_of(e) != collector_name]
+        if bad_engines:
+            sys.exit(f"ERROR: --collector {collector_name!r} can only record engines provided by "
+                     f"{collector_name!r}, not {bad_engines}")
+    else:
+        col_in_engines = collector_engines(engines)
+        if col_in_engines:
+            sys.exit(f"ERROR: engines {engines} include external collector(s) {col_in_engines}; "
+                     f"record them with --collector")
     external = (load_external_providers(args.external_provider_json)
                 if args.external_provider_json else [])
     require_external_identities(engines, external)
@@ -1095,8 +1208,10 @@ def main(argv=None, root=None):
     # Before anything that takes minutes -- the CPU checks, the lock, the build, any timing: every
     # library this arm links has to link and load on this host, with the build's own search paths.
     # A missing `-liomp5` otherwise surfaces at the build step of whichever unit reaches it first.
-    link_report = link_preflight.for_run(d.root, vendor=arm, features=build_features(suite, arm, d),
-                                         loader_paths=d.loader_paths)
+    # External-collector arms do not build or link the measured binary, so link_preflight does not apply.
+    link_report = (None if collector_name is not None else
+                   link_preflight.for_run(d.root, vendor=arm, features=build_features(suite, arm, d),
+                                          loader_paths=d.loader_paths))
     if link_report is not None:
         print(link_report["text"], file=sys.stderr)
         if not link_report["ok"]:
@@ -1161,7 +1276,10 @@ def main(argv=None, root=None):
 
     checkout = pathlib.Path(args.checkout)
     upstream = pathlib.Path(args.upstream) if d.has_upstream else None
-    pin = build(checkout, arm, upstream, build_features(suite, arm, d))
+    if collector_name is not None:
+        pin = collector_pin(checkout, d, upstream)
+    else:
+        pin = build(checkout, arm, upstream, build_features(suite, arm, d))
     rev, dirty = pin[pin_env["rev"]], pin[pin_env["dirty"]] == "true"
     if v2 and (dirty or (d.has_upstream and pin[d.upstream['pin_env']['dirty']] == 'true')):
         sys.exit('ERROR: v2 requires clean committed library checkouts')
@@ -1187,9 +1305,15 @@ def main(argv=None, root=None):
         # The evidence that the linked libraries were the ones checked, kept with the run.
         (run_dir / "link-preflight.json").write_text(json.dumps(link_report, indent=2) + "\n")
 
-    bin_dir = pathlib.Path(pin[pin_env.get("bin_dir", "BIN_DIR")])
-    binary = bin_dir / d.measured["binary"]
-    harness_args = list(d.measured.get("harness_args") or [])
+    if collector_name is not None:
+        cmd_prefix = resolve_collector_command(collector_cfg, d.root)
+        binary = collector_hash_target(collector_cfg, cmd_prefix, d.root)
+        harness_args = list(collector_cfg.get("args") or [])
+    else:
+        bin_dir = pathlib.Path(pin[pin_env.get("bin_dir", "BIN_DIR")])
+        binary = bin_dir / d.measured["binary"]
+        cmd_prefix = [str(binary)]
+        harness_args = list(d.measured.get("harness_args") or [])
     # Arguments that belong to a verify and not to a timing pass. A campaign whose single row has
     # no sibling to compare against hands its harness another arm's diagnostics here; the timing
     # invocation must not see them, or a measurement would depend on the reference it was
@@ -1198,16 +1322,26 @@ def main(argv=None, root=None):
     verify_args = list(suite.get("verify_args") or d.measured.get("verify_args") or [])
     binary_sha256 = hashlib.sha256(binary.read_bytes()).hexdigest() if v2 else None
     if v2:
-        (run_dir / 'build-info.json').write_text(json.dumps({
-            'pin': pin,
-            'admission': {'harness': harness, 'toolkit': toolkit, 'argv': list(sys.argv)},
-            'binary': {'path': str(binary), 'sha256': binary_sha256},
-            'rustc': sh(['rustc', '-vV']).stdout,
-            'cargo': sh(['cargo', '-vV']).stdout,
-            'env': {key: value for key, value in os.environ.items()
-                    if key in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_TARGET', 'CC', 'CFLAGS')
-                    or key.startswith('CARGO_PROFILE_')},
-        }, indent=2) + '\n')
+        if collector_name is not None:
+            (run_dir / 'build-info.json').write_text(json.dumps({
+                'pin': pin,
+                'collector': {'name': collector_name, 'command': cmd_prefix,
+                              'env': dict(collector_cfg.get('env') or {})},
+                'admission': {'harness': harness, 'toolkit': toolkit, 'argv': list(sys.argv)},
+                'binary': {'path': str(binary), 'sha256': binary_sha256},
+                'python': sys.version,
+            }, indent=2) + '\n')
+        else:
+            (run_dir / 'build-info.json').write_text(json.dumps({
+                'pin': pin,
+                'admission': {'harness': harness, 'toolkit': toolkit, 'argv': list(sys.argv)},
+                'binary': {'path': str(binary), 'sha256': binary_sha256},
+                'rustc': sh(['rustc', '-vV']).stdout,
+                'cargo': sh(['cargo', '-vV']).stdout,
+                'env': {key: value for key, value in os.environ.items()
+                        if key in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_TARGET', 'CC', 'CFLAGS')
+                        or key.startswith('CARGO_PROFILE_')},
+            }, indent=2) + '\n')
     pinned = protocol_script(checkout, "pinned.sh")
     idle = protocol_script(checkout, "idle_cpus.py")
     if not pinned.exists() or not idle.exists():
@@ -1230,9 +1364,10 @@ def main(argv=None, root=None):
         inherited = env.get("LD_LIBRARY_PATH")
         env["LD_LIBRARY_PATH"] = os.pathsep.join(loader_paths + ([inherited] if inherited else []))
 
-    # What the harness reports it linked decides the manifest, not what was asked for: the arm
-    # and the binary have to agree, or the run is not recorded at all.
-    identity = vendor_identity(binary, env, threads[0] if v2 else None)
+    # What the harness or external collector reports it loaded decides the manifest, not what was
+    # asked for: the arm and the binary have to agree, or the run is not recorded at all.
+    info_env = collector_env_for_threads(env, collector_cfg, threads[0]) if collector_cfg else env
+    identity = vendor_identity(cmd_prefix, info_env, threads[0] if v2 else None)
     if v2:
         (run_dir / 'binary-info.txt').write_text('\n'.join(f'{k}={v}' for k, v in identity.items()) + '\n')
     if arm is not None and identity.get("vendor.name") != arm:
@@ -1289,10 +1424,12 @@ def main(argv=None, root=None):
             stem = f"verify-{population['regime']}-{t}t"
             out = run_dir / f"{stem}.txt"
             guard = run_dir / f"{stem}.guard"
-            verify_env = {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv') if write_verify_csv else ''}
+            verify_env = collector_env_for_threads(
+                {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv') if write_verify_csv else ''},
+                collector_cfg, t)
             if cross_arm and full_tensor_below > 0:
                 verify_env['BENCH_FULL_TENSOR_BELOW'] = str(full_tensor_below)
-            r = subprocess.run([str(pinned), cpu_sets[str(t)], "--", str(binary), "verify",
+            r = subprocess.run([str(pinned), cpu_sets[str(t)], "--", *cmd_prefix, "verify",
                                 *harness_args, *verify_args,
                                 "--threads", str(t),
                                 "--n", ",".join(population_n),
@@ -1390,7 +1527,10 @@ def main(argv=None, root=None):
                 try:
                     if sampler:
                         sampler.start()
-                    r = subprocess.run([str(pinned), measured_spec, "--", str(binary), "run", *harness_args,
+                    run_env = collector_env_for_threads(
+                        {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv')},
+                        collector_cfg, t)
+                    r = subprocess.run([str(pinned), measured_spec, "--", *cmd_prefix, "run", *harness_args,
                                         "--threads", str(t),
                                         "--n", ",".join(population["n"]),
                                         "--batch", ",".join(str(b) for b in population["batch"]),
@@ -1402,7 +1542,7 @@ def main(argv=None, root=None):
                                         *(['--statistic', 'median', '--rotate-rows', str(rep % len(engines))]
                                           if v2 else []),
                                         "--csv", str(run_dir / f"{stem}.csv")],
-                                       env={**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv')},
+                                       env=run_env,
                                        capture_output=True, text=True)
                 finally:
                     if sampler:
@@ -1517,6 +1657,21 @@ def main(argv=None, root=None):
         for source, commit in sources:
             if source_changed(source, commit, d):
                 sys.exit(f'ERROR: measured source changed during recording: {source}')
+    collector_record = ({
+        "name": collector_name,
+        "command": list(collector_cfg["command"]),
+        **({"env": dict(collector_cfg["env"])} if collector_cfg.get("env") else {}),
+        **({"skipped_families": dict(collector_cfg["skipped_families"])}
+           if collector_cfg.get("skipped_families") else {}),
+    } if collector_name is not None else None)
+    threads_note = (
+        f"ambient vendor_env variables were removed and the external collector {collector_name!r}'s "
+        f"declared per-row thread environment was applied for each budget"
+        if collector_name is not None else
+        "the vendor's budget is set by the harness from the row's thread count and "
+        "read back before each measurement; these variables were removed from the "
+        "measured process's environment so it cannot inherit a different one"
+    )
     manifest = {
         "schema_version": 1,
         "target_profile": args.profile,
@@ -1535,6 +1690,7 @@ def main(argv=None, root=None):
         },
         **({"upstream": upstream_block} if upstream_block else {}),
         **({"vendor": vendor_record} if vendor_record else {}),
+        **({"collector": collector_record} if collector_record else {}),
         "harness": harness,
         # What the harness read from the environment that decides what it measures (a layout
         # filter, say): without it a manifest describes a grid its command alone cannot reproduce.
@@ -1556,9 +1712,7 @@ def main(argv=None, root=None):
             **({"frequency": frequency_record} if frequency_record else {}),
             **({"observer": observer_record} if observer_record else {}),
             "env": {k: os.environ.get(k) for k in d.vendor_env},
-            "note": "the vendor's budget is set by the harness from the row's thread count and "
-                    "read back before each measurement; these variables were removed from the "
-                    "measured process's environment so it cannot inherit a different one",
+            "note": threads_note,
         },
         "timing_policy": {
             "version": 2 if v2 else 1,
@@ -1607,7 +1761,7 @@ def main(argv=None, root=None):
             "covers_declared_suite": (threads == declared_threads
                                       and dtypes == spec["dtypes"]
                                       and order == spec.get("order", [])
-                                      and covers_declared_engines(engines, suite, arm)
+                                      and covers_declared_engines(engines, suite, arm, collector_name)
                                       and same_populations(covered, declared)),
         },
     }

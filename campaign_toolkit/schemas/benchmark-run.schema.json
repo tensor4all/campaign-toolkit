@@ -191,6 +191,44 @@
         }
       }
     },
+    "collector": {
+      "description": "The external collector that produced this run, when recorded with `--collector <name>` instead of the measured binary. Absent for runs executed by the measured binary.",
+      "type": "object",
+      "required": [
+        "name",
+        "command"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "command": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "env": {
+          "description": "Per-arm environment template declared for this collector (`{threads}` substituted per thread budget during execution).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "skipped_families": {
+          "description": "Declared unsupported families (`family -> reason`) recorded for this collector arm.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
     "binary": {
       "type": "object",
       "required": [

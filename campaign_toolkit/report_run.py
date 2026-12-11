@@ -707,6 +707,10 @@ def render(manifest, suite, rows, run_dir):
         f"- features: `{', '.join(library['features']) or 'default'}`",
         *([f"- {report['provider_label']}: " + "; ".join(provider_text(p) for p in deps)] if deps else []),
         *(["- external providers: " + "; ".join(provider_text(p) for p in external)] if external else []),
+        *([f"- external collector: `{manifest['collector']['name']}` (`{' '.join(manifest['collector']['command'])}`)"
+           + ("; env " + ", ".join(f"`{k}={v}`" for k, v in sorted(manifest["collector"]["env"].items()))
+              if manifest["collector"].get("env") else "")]
+          if manifest.get("collector") else []),
         f"- {report['harness_label']}: `{manifest['harness']['commit']}`",
         *([f"- toolkit commit: `{manifest['toolkit']['commit']}`",
            f"- measured binary SHA-256: `{manifest['binary']['sha256']}`"] if v2 else []),

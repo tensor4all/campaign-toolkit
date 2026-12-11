@@ -119,6 +119,13 @@ def check(root, out=None) -> list:
         if isinstance(data, dict) and isinstance(data.get("id"), str):
             ids.add(data["id"])                 # anything else is reported by the schema below
     problems += check_aliases(d, ids)
+    for name in d.external_collectors:
+        if name not in d.external_providers:
+            problems.append(f"{d.path}: external_collectors names {name!r}, which is not in external_providers")
+        if name in d.vendor_providers:
+            problems.append(f"{d.path}: external_collectors names {name!r}, which is also in vendor_providers")
+    known_families = set()
+    valid_suites = 0
     for path in suites:
         suite = load(path)
         try:
@@ -126,7 +133,9 @@ def check(root, out=None) -> list:
         except jsonschema_lite.ValidationError as exc:
             problems.append(f"{path}: {exc.json_path}: {exc.message}")
             continue
+        valid_suites += 1
         groups = set(suite["family_groups"])
+        known_families.update(f for g in suite["family_groups"].values() for f in g)
         for spec in suite["runs"]:
             # A regime is a *population's* identity, not a bare shape class: the harness's raw-data
             # file names, its skip keys and the report's tables are all keyed by it, so two
@@ -146,6 +155,12 @@ def check(root, out=None) -> list:
                     problems.append(f"{path}: vendor_families names {provider!r}, which is not a vendor provider")
                 if set(only) - known:
                     problems.append(f"{path}: vendor_families[{provider}] names unknown families "
+                                    f"{sorted(set(only) - known)}")
+            for provider, only in spec.get("collector_families", {}).items():
+                if provider not in d.external_collectors:
+                    problems.append(f"{path}: collector_families names {provider!r}, which is not an external collector")
+                if set(only) - known:
+                    problems.append(f"{path}: collector_families[{provider}] names unknown families "
                                     f"{sorted(set(only) - known)}")
             for engine in spec["engines"]:
                 # A suite still written under a historical engine name declares the current engine.
@@ -183,6 +198,15 @@ def check(root, out=None) -> list:
             check_cpu_sets(suite)
         except SystemExit as exc:
             problems.append(f"{path}: {str(exc).removeprefix('ERROR: ')}")
+    if valid_suites:
+        for name, cfg in d.external_collectors.items():
+            skipped = set((cfg or {}).get("skipped_families") or {})
+            unknown = sorted(skipped - known_families)
+            if unknown:
+                problems.append(
+                    f"{d.path}: external_collectors[{name!r}].skipped_families names unknown "
+                    f"families {unknown} (declared families: {sorted(known_families)})"
+                )
     for profile in d.profiles():
         problems.extend(check_profile(profile))
     if not problems:

@@ -14,8 +14,9 @@ import subprocess
 import sys
 
 from . import descriptor, diagnostics, jsonschema_lite
-from .campaign import (canonical_engines, engines_for_vendor, find_suite, load, populations,
-                       same_populations, threads_for, vendor_engines, vendor_of_engines)
+from .campaign import (canonical_engines, collector_engines, collector_of_engines, engines_for_arm,
+                       find_suite, load, populations, same_populations, threads_for,
+                       vendor_engines, vendor_of_engines)
 
 
 def known_profiles():
@@ -65,6 +66,38 @@ def check_vendor(manifest, errors):
     elif vendor.get("name") != named[0]:
         errors.append(f"the manifest records vendor {vendor.get('name')!r}, but its declared engines "
                       f"name {named[0]!r}")
+
+
+def check_collector(manifest, errors):
+    """The recorded external collector has to match the engines the run measured and carry provenance."""
+    engines = manifest.get("run_spec", {}).get("engines", [])
+    named = collector_engines(engines)
+    vendors = vendor_engines(engines)
+    collector = manifest.get("collector") or {}
+    if len(named) > 1:
+        errors.append(f"run_spec.engines declares the external collectors {named}: one run executes "
+                      f"one external collector")
+        return
+    if named and vendors:
+        errors.append(f"run_spec.engines mixes vendor arm(s) {vendors} with external collector "
+                      f"{named[0]!r}; an external collector is recorded as its own run")
+        return
+    if not named:
+        if collector:
+            errors.append(f"the manifest records collector {collector.get('name')!r}, but no declared "
+                          f"engine is backed by an external collector")
+        return
+    if not collector:
+        errors.append(f"run_spec.engines declares external collector {named[0]!r}, but the manifest "
+                      f"records no collector block")
+    elif collector.get("name") != named[0]:
+        errors.append(f"the manifest records collector {collector.get('name')!r}, but its declared "
+                      f"engines name {named[0]!r}")
+    providers = {p.get("name"): p for p in manifest.get("providers") or [] if isinstance(p, dict)}
+    entry = providers.get(named[0])
+    if not entry or not entry.get("commit"):
+        errors.append(f"external collector {named[0]!r} has no provider entry with a non-empty commit "
+                      f"in providers")
 
 
 def check_result_rows(path, manifest, errors):
@@ -126,7 +159,10 @@ def check_declaration(manifest, suite, spec, errors):
     What a manifest says about itself, what it recorded and what it linked is checked either way.
     """
     rs = manifest.get("run_spec", {})
-    arm = vendor_of_engines(rs.get("engines", []))
+    raw_engines = rs.get("engines", [])
+    vendor_arm = vendor_of_engines(raw_engines)
+    collector_arm = collector_of_engines(raw_engines)
+    arm = collector_arm or vendor_arm
     declared = {p["regime"]: p for p in populations(suite, arm)}
     # A partial run is legitimate -- the campaign is not run in full on every
     # profile -- but for this vendor arm it may only be a subset of what the suite
@@ -160,8 +196,8 @@ def check_declaration(manifest, suite, spec, errors):
     # Engines are compared under their current names: a run recorded under a historical engine
     # name measured the engine its current name declares.
     declared_engines = canonical_engines(
-        engines_for_vendor(suite, vendor_of_engines(rs.get("engines", [])) or ""))
-    recorded_engines = canonical_engines(rs.get("engines", []))
+        engines_for_arm(suite, vendor=vendor_arm, collector=collector_arm))
+    recorded_engines = canonical_engines(raw_engines)
     # A declared axis (`order`, in the campaigns that declare one) is checked the same way as
     # the dtype list: a value the suite does not declare is not part of any cell.
     for key, declared_values in (("dtypes", spec["dtypes"]),
@@ -180,6 +216,32 @@ def check_declaration(manifest, suite, spec, errors):
               and recorded_engines == declared_engines)
     if rs.get("covers_declared_suite") != covers:
         errors.append(f"run_spec.covers_declared_suite should be {covers}")
+    if collector_arm is not None:
+        collector = manifest.get("collector")
+        if isinstance(collector, dict):
+            declared_cfg = descriptor.current().collector_config(collector_arm) or {}
+            declared_skips = dict(declared_cfg.get("skipped_families") or {})
+            recorded_skips = dict(collector.get("skipped_families") or {})
+            if recorded_skips != declared_skips:
+                offending = sorted(
+                    (set(recorded_skips) ^ set(declared_skips))
+                    | {f for f in set(recorded_skips) & set(declared_skips)
+                       if recorded_skips[f] != declared_skips[f]}
+                )
+                errors.append(
+                    f"collector.skipped_families does not match "
+                    f"external_collectors[{collector_arm!r}].skipped_families "
+                    f"(order-insensitive) for {offending}: "
+                    f"recorded {recorded_skips!r}, declared {declared_skips!r}"
+                )
+            arm_families = sorted({f for p in declared.values() for f in p["families"]})
+            outside = sorted(set(recorded_skips) - set(arm_families))
+            if outside:
+                errors.append(
+                    f"collector.skipped_families names {outside} outside the narrowed grid for "
+                    f"collector {collector_arm!r}: recorded {sorted(recorded_skips)}, "
+                    f"declared arm families {arm_families}"
+                )
 
 
 def check_commit(identity, info, errors):
@@ -441,6 +503,7 @@ def validate(path, check_git=True, allow_pre_release=False):
         if declared.resolve() != suite_file.resolve() and not historical:
             errors.append(f"suite_file {declared} is not the declaration for {manifest['suite_id']!r} ({suite_file})")
         check_vendor(manifest, errors)
+        check_collector(manifest, errors)
         if manifest["target_profile"] not in suite["required_profiles"] + suite.get("optional_profiles", []):
             errors.append(f"suite {manifest['suite_id']!r} does not list profile {manifest['target_profile']!r}")
         # Only the declaration-derived checks are skipped when the declaration has moved: a

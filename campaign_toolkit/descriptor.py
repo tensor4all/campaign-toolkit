@@ -258,6 +258,18 @@ class Descriptor:
         return tuple(self.data.get("external_providers", []))
 
     @property
+    def external_collectors(self) -> dict:
+        """External-provider arms executed by a separate command/interpreter rather than the measured binary."""
+        return dict(self.data.get("external_collectors") or {})
+
+    def collector_config(self, name: "str | None") -> "dict | None":
+        """Configuration mapping for external collector `name`, or None if not declared."""
+        if not name:
+            return None
+        cfg = self.external_collectors.get(name)
+        return dict(cfg) if isinstance(cfg, dict) else None
+
+    @property
     def measured_providers(self) -> tuple:
         seen = []
         for provider in self.engines.values():

@@ -314,13 +314,67 @@
       "uniqueItems": true
     },
     "external_providers": {
-      "description": "Providers that are neither the measured library nor a vendor: a baseline linked against a separately built library (TBLIS, for example). A campaign that records one declares its provider names here so the recorder attributes its engine rows to a collected identity, and refuses the run when that identity -- at least a non-empty commit -- is not supplied.",
+      "description": "Providers that are neither the measured library nor a vendor: a baseline linked against a separately built library (TBLIS, for example) or executed by an external collector (PyTorch or Julia, for example). A campaign that records one declares its provider names here so the recorder attributes its engine rows to a collected identity, and refuses the run when that identity -- at least a non-empty commit -- is not supplied.",
       "type": "array",
       "items": {
         "type": "string",
         "minLength": 1
       },
       "uniqueItems": true
+    },
+    "external_collectors": {
+      "description": "External-provider arms executed by a separate command/interpreter instead of the measured binary (for example a Python torch runner or a Julia runner). Each key is a provider name declared in `external_providers`. Recording with `--collector <name>` invokes `command` through the campaign's pinned/idle timing protocol with the same `info` / `verify` / `run` CLI contract, applies per-arm `env` (with `{threads}` substituted per thread budget) after `vendor_env` scrubbing, records the collector command and script SHA-256 in the manifest, and does not build or execute the measured binary.",
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "Argv prefix for invoking the external collector (for example `[\"python3\", \"scripts/benchmark_torch.py\"]`). `{python}` expands to the recorder's Python interpreter, and relative paths to existing files under the campaign root are resolved against the campaign root.",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "env": {
+            "description": "Per-arm environment variables set on the collector process after `vendor_env` scrubbing. Values may contain `{threads}`, substituted with the row's thread budget for each `info`/`verify`/`run` invocation.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "hash_file": {
+            "description": "Campaign-relative (or absolute) path to the collector script/executable whose SHA-256 is recorded in `binary.sha256` and checked for mid-run mutation under timing v2. Defaults to the first `command` token resolving to an existing file under the campaign root, or the executable resolved on PATH.",
+            "type": "string",
+            "minLength": 1
+          },
+          "args": {
+            "description": "Optional extra arguments appended after the `verify` / `run` subcommand (never passed to `info`), replacing `measured.harness_args` for this collector.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "skipped_families": {
+            "description": "Families this collector explicitly declares unsupported (`family -> reason`). The collector emits them with `status=skipped` carrying the reason in `note`, and v2 timing evidence validates them as declared skips even at unverified shapes.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "optional": {
+            "description": "When true, `gen_index --check` lists the collector arm's declared cells as `missing` without failing CI until a run is recorded.",
+            "type": "boolean"
+          }
+        }
+      }
     },
     "loader_paths": {
       "description": "Directories prepended to the measured process's `LD_LIBRARY_PATH`, so the harness can load a library built outside the measured checkout (the `lib`/`lib64` directories of an external provider's installation, for example). Each path is expanded from the environment, so a campaign may write `$SOME_ROOT/lib`; an inherited `LD_LIBRARY_PATH` is kept after them. A campaign that declares none leaves the variable exactly as the recorder found it.",
@@ -441,7 +495,7 @@
       "minLength": 1
     },
     "page_name": {
-      "description": "Template naming a published page. Tokens: {library12} {upstream12} {version} {vendor} {dirty} {timing}. The timing token is empty for v1 and -timing-vN for later policies. For example `{library12}{version}{vendor}{dirty}` for one measured revision, or `{library12}-{upstream12}{vendor}{dirty}` when a baseline is recorded too.",
+      "description": "Template naming a published page. Tokens: {library12} {upstream12} {version} {vendor} {collector} {arm} {dirty} {timing}. When {collector} is not in the template, {vendor} carries whichever arm (vendor or external collector) was recorded so existing page templates stay collision-free. The timing token is empty for v1 and -timing-vN for later policies. For example `{library12}{version}{vendor}{dirty}` for one measured revision, or `{library12}-{upstream12}{vendor}{dirty}` when a baseline is recorded too.",
       "type": "string",
       "minLength": 1
     },
