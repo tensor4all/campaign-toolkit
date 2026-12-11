@@ -286,9 +286,12 @@ def check_arm_sources(arm_paths, prechecked=None):
 
     `prechecked` is a mapping this function returned for some of the arms earlier (the recorder's
     plan-time pre-check, which has to fail before a build): those arms keep the paths resolved then
-    and are not globbed or existence-checked a second time. The cross-arm identity pass still
-    covers every arm, the pre-checked ones included, because that is what refuses one file reached
-    through two arms.
+    and are not globbed or normalized a second time; they are still resolved and `stat`ed for the
+    identity check, and a missing file is still refused. The cross-arm identity pass still covers
+    every arm, the pre-checked ones included, because that is what refuses one file reached through
+    two arms. An entry in `prechecked` wins over `arm_paths` for its name: it is used as returned,
+    without checking that it names the same source `arm_paths` gives (re-deriving that would be the
+    second normalization this parameter exists to avoid).
     """
     prechecked = prechecked or {}
     normalized = {name: prechecked.get(name) or _normalize_arm_paths(name, src)
@@ -363,14 +366,15 @@ def compare_arms(arm_paths, key=KEY, tolerance=TOLERANCE, full_tensor_below=0,
     cell, or when any two arms resolve to the same `verify-*.csv` file (same path, symlink, or
     hardlink). A shared full-tensor *dump* is refused only where the dump is read: the identity
     check runs per cell that takes the full-tensor path (`full_tensor_below > 0`, both rows `ok`,
-    both dumps resolvable), so two arms naming one dump under `full_tensor_below: 0` are compared
-    under `scalars` and pass. When `full_tensor_below > 0` and a cell's element
-    count cannot be derived (`m`/`n` blank and no `output_elements` column), the cell fails with
-    `full_tensor:unknown_size` instead of silently downgrading to `scalars`.
+    both dumps resolvable, `elements < full_tensor_below`), so two arms naming one dump under
+    `full_tensor_below: 0` are compared under `scalars` and pass. When `full_tensor_below > 0` and
+    a cell's element count cannot be derived (`m`/`n` blank and no `output_elements` column), the
+    cell fails with `full_tensor:unknown_size` instead of silently downgrading to `scalars`.
 
     `prechecked` is `check_arm_sources`' result for the arms a caller already validated (see
-    there): those arms are not globbed or resolved a second time, but they are still part of the
-    cross-arm identity pass.
+    there): those arms are not globbed or normalized a second time; they are still resolved and
+    `stat`ed for the identity check, and a missing file is still refused. They are still part of
+    the cross-arm identity pass, and an entry there wins over `arm_paths` for its name.
     """
     key = tuple(key)
     if not isinstance(arm_paths, dict) or len(arm_paths) < 2:
