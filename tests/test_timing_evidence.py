@@ -142,11 +142,20 @@ class TimingEvidenceTest(unittest.TestCase):
         text = report_run.render(manifest, suite, rows, self.root)
         self.assertIn('3 ± 1', text)
         self.assertIn('13 ± 1', text)
-        self.assertIn('vs candidate', text)
+        # The verdict columns are the compared rows, and the paragraph that explains the ratio
+        # itself is in docs/measurement-scope.md (linked from the page), not on the page.
+        self.assertIn('vs `baseline`', text)
+        self.assertIn('vs `vendor`', text)
         self.assertIn('c order', text)
         self.assertIn('f order', text)
         self.assertIn('[block]', text)
         self.assertIn('[sequence]', text)
+        # #137: one folded block per (family, dtype, order), the f64 forward-order one open and
+        # the other variant one click away.
+        self.assertIn('<details open markdown="1">\n<summary><code>mul</code>: f64, f order</summary>', text)
+        self.assertIn('<details markdown="1">\n<summary><code>mul</code>: f64, c order</summary>', text)
+        # Both orders are still on the page: the fold changes where a table is, not whether.
+        self.assertEqual(text.count('| case |'), 2)
         self.assertNotIn('A comparison is made from paired repeats', text)
         self.assertIn('Every timed cell matches a successful verification census', text)
         self.assertNotIn('Verification was narrowed', text)
@@ -154,7 +163,14 @@ class TimingEvidenceTest(unittest.TestCase):
         # behind `!`/`p`, and the legend says it is read from the per-start medians in the run
         # CSVs (the cell prints only the median ± SD and W).
         self.assertIn('`±`, `W` or between-start range (the magnitude behind `!` and `p`)', text)
-        self.assertIn("larger than each compared row's `W` and between-start range (max - min of the per-start", text)
+        # The paragraph that used to sit on the page is in the shared scope document, unwrapped
+        # here because a document wraps its lines and a page's legend is one long line.
+        scope = ' '.join((pathlib.Path(__file__).resolve().parent.parent
+                          / 'docs/measurement-scope.md').read_text().split())
+        self.assertIn("larger than each compared row's `W` and between-start range (max - min of "
+                      "the per-start medians in the run CSVs", scope)
+        self.assertIn('exp(mean over starts of log(engine median', scope)
+        self.assertIn('[measurement scope](', text)
         # A `verify:` grid naming every declared shape narrows nothing and changes nothing.
         whole = copy.deepcopy(manifest) | {'verification': {'grid': {'n': ['2']}}}
         self.assertEqual(report_run.render(whole, suite, rows, self.root), text)
@@ -164,6 +180,46 @@ class TimingEvidenceTest(unittest.TestCase):
         self.assertEqual(campaign.page_name_values(manifest)['timing'], '-timing-v2')
         manifest['timing_policy']['version'] = 1
         self.assertEqual(campaign.page_name_values(manifest)['timing'], '')
+
+    def test_the_thread_budgets_are_columns_of_one_table(self):
+        """#137: one table per (family, regime, dtype, order), the budgets side by side.
+
+        A run that measured two budgets used to print the same case twice, in two sections; the
+        column is what makes a row comparable across the budgets it was measured at.
+        """
+        for name in ['verify-small-1t.csv'] + self.manifest['result_files']:
+            rows = self.rows(name)
+            for row in rows:
+                row['threads'] = '4'
+                for key in ('rayon_threads', 'vendor_threads'):
+                    if key in row:
+                        row[key] = '4'
+            self.write(name.replace('1t', '4t'), rows)
+        manifest = yaml.safe_load(next(
+            (pathlib.Path(__file__).parent / 'fixture' / 'data/results').glob('*/*/*/run.yaml')).read_text())
+        manifest.update({key: value for key, value in self.manifest.items()
+                         if key not in ('library', 'harness', 'threads')})
+        manifest['threads'] = {'counts': [1, 4], 'cpu_sets': {'1': '0', '4': '0-3'}}
+        manifest['verification_files'] = ['verify-small-1t.csv', 'verify-small-4t.csv']
+        manifest['result_files'] = list(self.manifest['result_files']) + [
+            name.replace('1t', '4t') for name in self.manifest['result_files']]
+        manifest['timing_policy']['minimum_untimed_priming_ms'] = 3000
+        shutil.copytree(pathlib.Path(__file__).parent / 'fixture' / 'benchmarks', self.root / 'benchmarks')
+        descriptor.set_root(self.root)
+        suite = yaml.safe_load((self.root / 'benchmarks/suites/fixture-kernels.yaml').read_text())
+        rows = report_run.read_rows([self.root / name for name in manifest['result_files']])
+        text = report_run.render(manifest, suite, rows, self.root)
+        heads = [line for line in text.splitlines() if line.startswith('| case |')]
+        self.assertEqual(len(heads), 1, heads)              # one table for the one order
+        self.assertIn('candidate 1T', heads[0])
+        self.assertIn('candidate 4T', heads[0])
+        self.assertIn('Threads: `1T` (CPU 0), `4T` (CPU 0-3)', text)
+        # The header and every row agree on how many columns there are: the v1 table used to lose
+        # one column's header, so a reader could not tell which budget a value belonged to.
+        body = [line for line in text.splitlines() if line.startswith('| `mul/')]
+        self.assertEqual(len(body), 2)
+        for line in body:
+            self.assertEqual(line.count('|'), heads[0].count('|'), line)
 
     def _render_with_failed(self, lost):
         """Render the v2 page of the synthetic run after the process sets in `lost` failed (#163)."""

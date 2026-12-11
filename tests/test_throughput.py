@@ -92,7 +92,7 @@ class ThroughputFiguresVariantsTest(unittest.TestCase):
     SERIES = [{'engine': 'faer-fork', 'label': 'fork', 'colour': '#111', 'run': [0]}]
     FAMILIES = {'gemm': {'coefficient': 2.0, 'label': '2n^3'}}
 
-    def _site(self, tmp, config):
+    def _site(self, tmp, config, thread_counts=(1,)):
         import yaml
         from campaign_toolkit import descriptor, figures
         root = pathlib.Path(tmp) / 'campaign'
@@ -106,11 +106,12 @@ class ThroughputFiguresVariantsTest(unittest.TestCase):
         # The c64 samples are three times the f64 ones, so a chart set that quietly plotted the
         # f64 cells under a c64 name is distinguishable from a correctly generated one.
         lines = ['status,dtype,order,m,n,threads,family,note,row,samples_ms\n']
-        for dtype, scale in (('f64', 1.0), ('c64', 3.0)):
-            for order in ('f', 'c'):
-                for n in (32, 64):
-                    lines.append(f'ok,{dtype},{order},{n},{n},1,gemm,,faer-fork,'
-                                 f'"[{scale * 1.0}, {scale * 1.2}]"\n')
+        for threads in thread_counts:
+            for dtype, scale in (('f64', 1.0), ('c64', 3.0)):
+                for order in ('f', 'c'):
+                    for n in (32, 64):
+                        lines.append(f'ok,{dtype},{order},{n},{n},{threads},gemm,,faer-fork,'
+                                     f'"[{scale * 1.0}, {scale * 1.2}]"\n')
         for repeat in ('run0', 'run1'):
             (run / f'{repeat}-gemm-1t.csv').write_text(''.join(lines))
         (run / 'run.yaml').write_text(yaml.safe_dump({
@@ -180,6 +181,37 @@ class ThroughputFiguresVariantsTest(unittest.TestCase):
             self.assertIn('(f64, F order)', found[0]['title'])
             self.assertTrue((root / 'result' / 'figures' / 'throughput' / 'p' /
                              'throughput-gemm-v9.svg').is_file())
+
+    def test_declared_budgets_restrict_panels_and_omitted_budgets_use_measured_threads(self):
+        # Production path (`figures.site_figures` -> `figures.throughput_figures` -> `write_report`):
+        # a run measuring 1T and 4T (not 8T) must respect a declared `budgets` restriction, never
+        # invent an unmeasured 8T panel, and draw every measured budget when `budgets` is absent.
+        base = {'version': 'v9', 'orders': ['f'], 'page': {'title': 'throughput', 'notes': []},
+                'series': self.SERIES, 'families': self.FAMILIES}
+        with tempfile.TemporaryDirectory() as tmp:
+            _, found = self._site(tmp, {**base, 'budgets': [1]}, thread_counts=(1, 4))
+            svg = found[0]['svg'].read_text()
+            md = found[0]['data'].read_text()
+            self.assertIn('>1T<', svg)
+            self.assertNotIn('>4T<', svg)
+            self.assertIn('## 1T', md)
+            self.assertNotIn('## 4T', md)
+        with tempfile.TemporaryDirectory() as tmp:
+            _, found = self._site(tmp, {**base, 'budgets': [1, 8]}, thread_counts=(1, 4))
+            svg = found[0]['svg'].read_text()
+            self.assertIn('>1T<', svg)
+            self.assertNotIn('>4T<', svg)
+            self.assertNotIn('>8T<', svg)
+        for unconfigured in (base, {**base, 'budgets': []}):
+            with tempfile.TemporaryDirectory() as tmp:
+                _, found = self._site(tmp, unconfigured, thread_counts=(1, 4))
+                svg = found[0]['svg'].read_text()
+                md = found[0]['data'].read_text()
+                self.assertIn('>1T<', svg)
+                self.assertIn('>4T<', svg)
+                self.assertNotIn('>8T<', svg)
+                self.assertIn('## 1T', md)
+                self.assertIn('## 4T', md)
 
 
 class BatchedCsvTest(unittest.TestCase):
@@ -263,6 +295,194 @@ class BatchPointsTest(unittest.TestCase):
                                          {'faer-fork': cells}, [1])
         row = next(line for line in table.splitlines() if line.startswith('| 16 |'))
         self.assertEqual(row.count('+-'), 2)   # both extents at n=16, side by side
+
+
+class SeriesSelectionTest(unittest.TestCase):
+    """A series selects its runs by {engine, tier, vendor}, and the panels follow the recorded data.
+
+    The fixture is deliberately small and explicit: four runs, two tiers, two vendor arms, each run
+    with its own scale, so a line drawn from the wrong run shows a different number.
+    """
+
+    FAMILIES = {'gemm': {'coefficient': 2.0, 'label': '2n^3'}}
+    TIERS = {'kernels': 'daily', 'kernels-large': 'large'}
+    SERIES = [
+        {'engine': 'fork', 'label': 'fork', 'colour': '#111',
+         'tier': ['daily', 'large'], 'vendor': 'mkl'},
+        {'engine': 'lapack-openblas', 'label': 'OpenBLAS', 'colour': '#222',
+         'tier': 'daily', 'vendor': 'openblas'},
+    ]
+
+    def _run(self, root, name, suite, vendor, engines, rows):
+        """One recorded run; `rows` is [(threads, n, base ms)], one value per engine."""
+        run = pathlib.Path(root) / name
+        run.mkdir(parents=True)
+        lines = ['status,dtype,order,m,n,threads,family,note,row,samples_ms\n']
+        for threads, size, base in rows:
+            for factor, engine in enumerate(engines, 1):
+                lines.append(f'ok,f64,c,{size},{size},{threads},gemm,,{engine},'
+                             f'"[{base * factor}, {base * factor}]"\n')
+        (run / 'run0-gemm.csv').write_text(''.join(lines))
+        (run / 'run1-gemm.csv').write_text(''.join(lines))
+        (run / 'run.yaml').write_text(yaml.safe_dump({
+            'suite_id': suite, 'vendor': {'name': vendor}, 'target_profile': 'p',
+            'result_files': ['run0-gemm.csv', 'run1-gemm.csv'],
+            'run_spec': {'engines': list(engines)}}))
+        return run
+
+    def _four_runs(self, tmp):
+        """Daily and large-tier runs of both arms, each with a scale of its own."""
+        return [self._run(tmp, 'daily-mkl', 'kernels', 'mkl', ['fork', 'lapack-mkl'], [(1, 64, 1.0)]),
+                self._run(tmp, 'daily-openblas', 'kernels', 'openblas', ['fork', 'lapack-openblas'],
+                          [(1, 64, 2.0)]),
+                self._run(tmp, 'large-mkl', 'kernels-large', 'mkl', ['fork', 'lapack-mkl'], [(1, 1024, 4.0)]),
+                self._run(tmp, 'large-openblas', 'kernels-large', 'openblas',
+                          ['fork', 'lapack-openblas'], [(1, 1024, 8.0)])]
+
+    def _config(self, series=None, **extra):
+        return {'version': 'v9', 'page': {'title': 'throughput', 'notes': []},
+                'tiers': dict(self.TIERS),
+                'series': series or self.SERIES, 'families': self.FAMILIES, **extra}
+
+    def test_a_series_selects_its_runs_by_engine_tier_and_vendor_not_by_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = self._four_runs(tmp)
+            metas = [throughput.run_meta(run, tiers=self.TIERS) for run in runs]
+            self.assertEqual([meta['tier'] for meta in metas], ['daily', 'daily', 'large', 'large'])
+            # No substring guessing: without a config `tiers:` map or suite declaration, tier is None.
+            self.assertIsNone(throughput.tier_of('kernels-large'))
+            self.assertIsNone(throughput.tier_of('kernels'))
+            self.assertEqual(throughput.tier_of('kernels-large', tiers=self.TIERS), 'large')
+            self.assertEqual(throughput.tier_of('kernels', tiers=self.TIERS), 'daily')
+            self.assertEqual(throughput.tier_of('sweep-a', tiers={'sweep-a': 'nightly'}), 'nightly')
+            self.assertEqual(throughput.series_runs(self.SERIES[0], metas), [0, 2])   # fork: daily+large mkl
+            self.assertEqual(throughput.series_runs(self.SERIES[1], metas), [1])      # openblas: daily only
+            # The engine row is part of the selection: no vendor-openblas run measured MKL's row.
+            self.assertEqual(throughput.series_runs(
+                {'engine': 'lapack-mkl', 'tier': 'daily', 'vendor': 'openblas'}, metas), [])
+
+            straight, reverse = pathlib.Path(tmp) / 'straight', pathlib.Path(tmp) / 'reverse'
+            throughput.write_report(runs, self._config(), straight)
+            throughput.write_report(list(reversed(runs)), self._config(), reverse)
+            table = (straight / 'throughput-gemm-v9.md').read_text()
+            # Not vacuous: the numbers are the intended runs' own (2 * n^3 / ms), and a reordered
+            # run list draws the same ones.
+            self.assertIn('| 64 | 0.524 +- 0 | 0.131 +- 0 |', table)          # daily mkl / daily openblas
+            self.assertIn('| 1024 | 537 +- 0 | . |', table)                   # large mkl, no openblas there
+            self.assertEqual(table, (reverse / 'throughput-gemm-v9.md').read_text())
+            # When every series matches a run, no unmatched-series note appears on the page.
+            self.assertNotIn('matched no run', (straight / 'README.md').read_text())
+            # The positional form is what breaks under a reordered list; that is why it is a fallback.
+            positional = [dict(spec, **{'run': [0, 1]}) for spec in self.SERIES]
+            for spec in positional:
+                spec.pop('tier')
+                spec.pop('vendor')
+            throughput.write_report(list(reversed(runs)), self._config(positional), pathlib.Path(tmp) / 'old')
+            self.assertNotEqual(table, (pathlib.Path(tmp) / 'old' / 'throughput-gemm-v9.md').read_text())
+
+    def test_tier_of_reads_suite_declaration_and_respects_config_tiers_and_aliases(self):
+        import shutil
+        from campaign_toolkit import declarations, descriptor
+        fixture = pathlib.Path(__file__).resolve().parent / 'fixture'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / 'campaign'
+            shutil.copytree(fixture, root)
+            suite_path = root / 'benchmarks/suites/fixture-kernels.yaml'
+            suite_data = yaml.safe_load(suite_path.read_text())
+            suite_data['tier'] = 'heavy'
+            suite_path.write_text(yaml.safe_dump(suite_data, sort_keys=False))
+            desc_path = root / 'benchmarks/campaign.yaml'
+            desc_data = yaml.safe_load(desc_path.read_text())
+            desc_data['aliases'] = {'suites': {'old-fixture': 'fixture-kernels'}}
+            desc_path.write_text(yaml.safe_dump(desc_data, sort_keys=False))
+            self.assertEqual(declarations.check(root), [])
+            descriptor.set_root(root)
+            self.assertEqual(throughput.tier_of('fixture-kernels'), 'heavy')
+            self.assertEqual(throughput.tier_of('old-fixture'), 'heavy')
+            self.assertEqual(throughput.tier_of('fixture-kernels', tiers={'fixture-kernels': 'custom'}), 'custom')
+            self.assertEqual(throughput.tier_of('fixture-kernels', tiers={'old-fixture': 'custom'}), 'custom')
+            # An undeclared suite is never guessed from its name, even if it contains 'large'.
+            self.assertIsNone(throughput.tier_of('undeclared-large-suite'))
+
+    def test_unmatched_series_emits_a_page_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = self._four_runs(tmp)
+            metas = [throughput.run_meta(run, tiers=self.TIERS) for run in runs]
+            series = [
+                self.SERIES[0],
+                {'engine': 'orphan', 'label': 'no-selector', 'colour': '#333'},
+                {'engine': 'lapack-mkl', 'label': 'mkl-on-openblas', 'colour': '#444',
+                 'tier': 'daily', 'vendor': 'openblas'},
+            ]
+            self.assertEqual(throughput.unmatched_series_notes(series, metas), [
+                'Series `no-selector` matched no run.',
+                'Series `mkl-on-openblas` matched no run.',
+            ])
+            out = pathlib.Path(tmp) / 'unmatched'
+            throughput.write_report(runs, self._config(series), out)
+            readme = (out / 'README.md').read_text()
+            self.assertIn('Series `no-selector` matched no run.', readme)
+            self.assertIn('Series `mkl-on-openblas` matched no run.', readme)
+            self.assertNotIn('Series `fork` matched no run.', readme)
+
+    def test_the_thread_panels_are_the_budgets_the_runs_measured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # The daily run measured 1T and 4T; the large-tier run only 1T. No run measured 8T.
+            runs = [self._run(tmp, 'daily-mkl', 'kernels', 'mkl', ['fork'], [(1, 64, 1.0), (4, 64, 0.5)]),
+                    self._run(tmp, 'large-mkl', 'kernels-large', 'mkl', ['fork'], [(1, 1024, 4.0)])]
+            series = [self.SERIES[0]]
+            cells = throughput.load_run(runs[0])
+            self.assertEqual(throughput.measured_threads('gemm', {'fork': cells}, series), [1, 4])
+            out = pathlib.Path(tmp) / 'data'
+            written, _ = throughput.write_report(runs, self._config(series, budgets=[1, 4, 8]), out)
+            self.assertEqual(written, ['gemm'])
+            svg = (out / 'throughput-gemm-v9.svg').read_text()
+            self.assertIn('>1T<', svg)      # measured by both runs
+            self.assertIn('>4T<', svg)      # measured by the daily run only
+            self.assertNotIn('>8T<', svg)   # configured nowhere, measured nowhere: no panel, no title
+            self.assertIn('## 4T', (out / 'throughput-gemm-v9.md').read_text())
+            # Without the config's list the panels are the same: the data decides, not the config.
+            throughput.write_report(runs, self._config(series), pathlib.Path(tmp) / 'data2')
+            self.assertEqual((out / 'throughput-gemm-v9.svg').read_text(),
+                             (pathlib.Path(tmp) / 'data2' / 'throughput-gemm-v9.svg').read_text())
+            # A narrower declared `budgets` list restricts the measured panels.
+            restricted = pathlib.Path(tmp) / 'restricted'
+            throughput.write_report(runs, self._config(series, budgets=[1]), restricted)
+            self.assertIn('>1T<', (restricted / 'throughput-gemm-v9.svg').read_text())
+            self.assertNotIn('>4T<', (restricted / 'throughput-gemm-v9.svg').read_text())
+
+    def test_legacy_run_positions_out_of_range_raise_naming_the_series(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = self._four_runs(tmp)[:2]
+            metas = [throughput.run_meta(run) for run in runs]
+            too_high = {'engine': 'fork', 'label': 'fork-legacy', 'colour': '#111', 'run': [0, 5]}
+            negative = {'engine': 'fork', 'label': 'fork-neg', 'colour': '#111', 'run': [-1]}
+            with self.assertRaisesRegex(ValueError, r"fork-legacy.*\[5\].*2 run"):
+                throughput.series_runs(too_high, metas)
+            with self.assertRaisesRegex(ValueError, r"fork-neg.*\[-1\].*2 run"):
+                throughput.series_runs(negative, metas)
+            with self.assertRaisesRegex(ValueError, r"fork-legacy.*\[5\].*2 run"):
+                throughput.write_report(runs, self._config([too_high]), pathlib.Path(tmp) / 'bad')
+            # A declared None slot in `run_dirs` is still in range and does not raise.
+            ok_missing = {'engine': 'fork', 'label': 'fork-ok', 'colour': '#111', 'run': [0, 1]}
+            throughput.write_report([runs[0], None], self._config([ok_missing]), pathlib.Path(tmp) / 'ok')
+
+
+    def test_the_old_positional_form_still_draws_the_same_table(self):
+        """`run: [0, 3]` is kept, and draws what the selector that names those runs draws.
+
+        The canonical form is `{engine, tier, vendor}`; a config written before it names positions,
+        and a page built from it must not change because the selector was added.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = self._four_runs(tmp)
+            legacy = [{'engine': 'fork', 'label': 'fork', 'colour': '#111', 'run': [0, 2]},
+                      {'engine': 'lapack-openblas', 'label': 'OpenBLAS', 'colour': '#222', 'run': [1]}]
+            throughput.write_report(runs, self._config(legacy), pathlib.Path(tmp) / 'legacy')
+            throughput.write_report(runs, self._config(), pathlib.Path(tmp) / 'selected')
+            # Positions 0 and 2 are the daily and the large MKL runs; 1 is the daily OpenBLAS one.
+            self.assertEqual((pathlib.Path(tmp) / 'legacy' / 'throughput-gemm-v9.md').read_text(),
+                             (pathlib.Path(tmp) / 'selected' / 'throughput-gemm-v9.md').read_text())
 
 
 if __name__ == '__main__':

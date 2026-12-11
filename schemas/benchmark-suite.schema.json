@@ -28,6 +28,11 @@
       "type": "string",
       "minLength": 1
     },
+    "tier": {
+      "description": "Optional tier name for this suite (for example `daily` or `large`), used by throughput chart series selectors instead of inferring tiers from suite ids.",
+      "type": "string",
+      "minLength": 1
+    },
     "invalidated_by": {
       "description": "Paths in the measured repository whose commits make an existing result out of date.",
       "type": "array",

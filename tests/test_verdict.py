@@ -173,6 +173,12 @@ class Verdict(unittest.TestCase):
         text = report_run.spread_guide_text(best, within)
         self.assertIn('`±`, `W` or between-start range (the magnitude behind `!` and `p`)', text)
 
+    def test_measurement_scope_doc_matches_marginal_constant(self):
+        doc = (pathlib.Path(__file__).resolve().parent.parent / 'docs/measurement-scope.md').read_text()
+        marginal_line = next(line for line in doc.splitlines() if '(marginal:' in line)
+        self.assertIn('`report_run.MARGINAL`', marginal_line)
+        self.assertIn(f'{report_run.MARGINAL:.0%}', marginal_line)
+
 
 class CompareRunsMark(unittest.TestCase):
     """`compare_runs.cell_mark` (#87 sibling): faster/slower needs repeats and must clear the spread."""
