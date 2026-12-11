@@ -119,6 +119,11 @@ def check(root, out=None) -> list:
         if isinstance(data, dict) and isinstance(data.get("id"), str):
             ids.add(data["id"])                 # anything else is reported by the schema below
     problems += check_aliases(d, ids)
+    for name in d.external_collectors:
+        if name not in d.external_providers:
+            problems.append(f"{d.path}: external_collectors names {name!r}, which is not in external_providers")
+        if name in d.vendor_providers:
+            problems.append(f"{d.path}: external_collectors names {name!r}, which is also in vendor_providers")
     for path in suites:
         suite = load(path)
         try:
@@ -146,6 +151,12 @@ def check(root, out=None) -> list:
                     problems.append(f"{path}: vendor_families names {provider!r}, which is not a vendor provider")
                 if set(only) - known:
                     problems.append(f"{path}: vendor_families[{provider}] names unknown families "
+                                    f"{sorted(set(only) - known)}")
+            for provider, only in spec.get("collector_families", {}).items():
+                if provider not in d.external_collectors:
+                    problems.append(f"{path}: collector_families names {provider!r}, which is not an external collector")
+                if set(only) - known:
+                    problems.append(f"{path}: collector_families[{provider}] names unknown families "
                                     f"{sorted(set(only) - known)}")
             for engine in spec["engines"]:
                 # A suite still written under a historical engine name declares the current engine.

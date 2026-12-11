@@ -136,6 +136,15 @@
               "items": {"type": "string", "minLength": 1}
             }
           },
+          "collector_families": {
+            "description": "Optional per-collector narrowing: a mapping from an external-collector provider (declared in `external_collectors`) to the families that arm covers. Families not listed stay out of that collector arm's declared grid (for example internal workspace APIs that are not comparable across libraries); families listed here that the collector cannot run are emitted as declared `skipped`.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "array",
+              "minItems": 1,
+              "items": {"type": "string", "minLength": 1}
+            }
+          },
           "populations": {
             "description": "Populations of `family group x shape grid x regime`. Declaring them explicitly, instead of one product over every family and shape, is what keeps the run affordable and its coverage legible.",
             "type": "array",

@@ -90,15 +90,19 @@ def populations(suite: dict, vendor: "str | None" = None) -> list:
     The expansion is the definition of what the suite covers, so every entry point
     expands it the same way instead of trusting a manifest's own account.
 
-    A run spec may narrow one vendor arm with `vendor_families: {<provider>: [family, ...]}`:
+    A run spec may narrow one vendor or external-collector arm with
+    `vendor_families: {<provider>: [family, ...]}` or
+    `collector_families: {<provider>: [family, ...]}`:
     that arm is then declared, and so expected to cover, only those families (a population left
     with none is dropped). Every other arm keeps the full set. The narrowing is part of the
     declaration, so coverage, validation and the recorder all read it through here.
     """
     groups = suite["family_groups"]
-    only = run_spec(suite).get("vendor_families", {}).get(vendor) if vendor else None
+    spec_run = run_spec(suite)
+    only = (spec_run.get("vendor_families", {}).get(vendor)
+            or spec_run.get("collector_families", {}).get(vendor)) if vendor else None
     out = []
-    for spec in run_spec(suite)["populations"]:
+    for spec in spec_run["populations"]:
         families = [f for group in spec["groups"] for f in groups[group]]
         if only is not None:
             families = [f for f in families if f in only]
@@ -160,6 +164,23 @@ def vendor_of_engines(engines) -> "str | None":
     """The one vendor a run measures against, or None when it declares none."""
     vendors = vendor_engines(engines)
     return vendors[0] if len(vendors) == 1 else None
+
+
+def collector_engines(engines) -> list:
+    """External-collector providers a declared engine list names, in declaration order."""
+    collectors = desc().external_collectors
+    out = []
+    for engine in engines:
+        provider = provider_of(engine)
+        if provider in collectors and provider not in out:
+            out.append(provider)
+    return out
+
+
+def collector_of_engines(engines) -> "str | None":
+    """The one external collector a run executes, or None when it declares none."""
+    collectors = collector_engines(engines)
+    return collectors[0] if len(collectors) == 1 else None
 
 
 def _cpu_count(cpus) -> int:
@@ -243,24 +264,41 @@ def cpu_sets_for(suite: dict, profile: dict, threads) -> tuple:
     return {str(t): rows[t] for t in threads}, f"the thread_rows of {profile['name']}"
 
 
-def engines_for_vendor(suite: dict, vendor: str) -> list:
+def engines_for_vendor(suite: dict, vendor: "str | None") -> list:
     """The engines one vendor arm of this suite is expected to measure.
 
     A binary links one vendor library, so an arm cannot measure another vendor's
-    rows. A vendor cell is therefore the measured provider's rows plus that
-    vendor's own row, and `covers_declared_suite` is measured against this
-    projection rather than against the whole declaration -- otherwise no
-    single-vendor run could ever cover the suite, and every cell would be partial
-    for ever. The recorder and the validator both call this, so the two cannot
-    disagree about what coverage means.
+    rows, and engines backed by an `external_collectors` entry run in their own
+    collector process rather than in the measured binary. A vendor cell is therefore
+    the measured provider's rows plus that vendor's own row, and
+    `covers_declared_suite` is measured against this projection rather than against
+    the whole declaration -- otherwise no single-vendor run could ever cover the
+    suite, and every cell would be partial for ever. The recorder and the validator
+    both call this, so the two cannot disagree about what coverage means.
     """
     providers = desc().vendor_providers
+    collectors = desc().external_collectors
     out = []
     for engine in run_spec(suite)["engines"]:
         provider = provider_of(engine)
+        if provider in collectors:
+            continue
         if provider not in providers or provider == vendor:
             out.append(engine)
     return out
+
+
+def engines_for_collector(suite: dict, collector: str) -> list:
+    """The engines one external-collector arm of this suite measures (only its own provider's rows)."""
+    return [engine for engine in run_spec(suite)["engines"] if provider_of(engine) == collector]
+
+
+def engines_for_arm(suite: dict, vendor: "str | None" = None,
+                    collector: "str | None" = None) -> list:
+    """The engines expected for one recorded arm (either an external collector or a vendor/default run)."""
+    if collector:
+        return engines_for_collector(suite, collector)
+    return engines_for_vendor(suite, vendor)
 
 
 def cell_of(row: dict) -> Cell:
@@ -334,15 +372,18 @@ def coverage_of(suite: dict, manifest: dict) -> str:
     spec = run_spec(suite)
     declared_threads = threads_for(suite, manifest.get("target_profile"))
     rs = manifest.get("run_spec", {})
-    arm = vendor_of_engines(rs.get("engines", []))
+    recorded_raw = rs.get("engines", [])
+    vendor_arm = vendor_of_engines(recorded_raw)
+    collector_arm = collector_of_engines(recorded_raw)
+    arm = collector_arm or vendor_arm
     want = populations(suite, arm)
     got = rs.get("populations", [])
     if not got:
         return "declaration-changed"
     subset = all(population_covers(p, want) for p in got)
     # A run recorded under a historical engine name covers the engine of its current name.
-    recorded = canonical_engines(rs.get("engines", []))
-    declared_engines = canonical_engines(engines_for_vendor(suite, arm))
+    recorded = canonical_engines(recorded_raw)
+    declared_engines = canonical_engines(engines_for_arm(suite, vendor=vendor_arm, collector=collector_arm))
     if not (subset
             and set(manifest["threads"]["counts"]) <= set(declared_threads)
             and set(rs.get("dtypes", [])) <= set(spec["dtypes"])
@@ -368,11 +409,16 @@ def page_name_values(manifest: dict) -> dict:
     library = manifest["library"]
     upstream = manifest.get("upstream") or {}
     vendor = (manifest.get("vendor") or {}).get("name")
+    collector = (manifest.get("collector") or {}).get("name")
+    arm = vendor or collector
+    has_collector_token = "{collector}" in desc().page_name
     return {
         "library12": library["commit"][:12],
         "upstream12": (upstream.get("commit") or "")[:12],
         "version": f"-{library['version']}" if library.get("version") else "",
-        "vendor": f"-{vendor}" if vendor else "",
+        "vendor": f"-{vendor}" if (has_collector_token and vendor) else ("" if has_collector_token else (f"-{arm}" if arm else "")),
+        "collector": f"-{collector}" if collector else "",
+        "arm": f"-{arm}" if arm else "",
         "dirty": "-dirty" if (library.get("dirty") or upstream.get("dirty")) else "",
         "timing": (f"-timing-v{manifest['timing_policy']['version']}"
                    if manifest.get('timing_policy', {}).get('version', 1) > 1 else ''),

@@ -148,11 +148,19 @@ def validate(manifest, run_dir):
     census = {}
     if not manifest.get('verification_files'):
         raise ValueError('v2 requires the successful verification census')
+    collector_skips = dict((manifest.get('collector') or {}).get('skipped_families') or {})
     for name in manifest['verification_files']:
         for row in read(name):
             key = cell(row)
             if key in census or row.get('status') not in ('ok', 'skipped'):
                 raise ValueError(f'{name}: duplicate or failed verification cell {key}')
+            if key[1] in collector_skips:
+                reason = collector_skips[key[1]]
+                if row['status'] != 'skipped' or reason not in key[-1]:
+                    raise ValueError(
+                        f'{name}: collector-skipped family {key[1]!r} must be skipped with '
+                        f'declared reason {reason!r} in its note'
+                    )
             census[key] = row['status']
     bases = {key[:-1] for key in census}
     all_expected = expected_cells(manifest)
@@ -256,8 +264,17 @@ def validate(manifest, run_dir):
         unverified_rows = {key: status for key, status in actual.items() if key[:-1] in unverified}
         checked_rows = {key: status for key, status in actual.items()
                         if key[:-1] not in unverified and key[:-1] not in omitted}
+        bad_unverified = False
+        for key, status in unverified_rows.items():
+            if key[1] in collector_skips:
+                if status != 'skipped' or collector_skips[key[1]] not in key[-1]:
+                    bad_unverified = True
+                    break
+            elif status != 'ok':
+                bad_unverified = True
+                break
         if (checked_rows != expected or {key[:-1] for key in unverified_rows} != unverified
-                or any(status != 'ok' for status in unverified_rows.values())):
+                or bad_unverified):
             raise ValueError(f'{name}: missing, unexpected or status-changed timed cells')
         if ({key[:-1] for key in omitted_rows} != omitted
                 or any(status != 'skipped' for status in omitted_rows.values())):

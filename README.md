@@ -66,6 +66,35 @@ list of `{name, version, commit, path, note, tag, sha256}`, merged into the mani
 and printed on the page's provenance section independently of Cargo-dependency provenance, so an
 external baseline's revision is visible even when it is not a Cargo dependency.
 
+### External-collector arms (`external_collectors` / `--collector`)
+
+An external baseline that runs in its own interpreter or process rather than inside the measured
+binary (for example a Python PyTorch runner or a Julia runner) is declared under
+`external_collectors` in `benchmarks/campaign.yaml`, keyed by a provider name listed in
+`external_providers`:
+
+```yaml
+external_collectors:
+  torch:
+    command: ["python3", "scripts/benchmark_torch.py"]
+    env:
+      OMP_NUM_THREADS: "{threads}"
+      MKL_NUM_THREADS: "{threads}"
+    skipped_families:
+      full_piv_lu: "PyTorch has no full-pivoting LU API"
+    optional: true
+```
+
+Recording with `--collector <name>` skips `build_script` and `link_preflight`, resolves `command`
+against the campaign root (`{python}` expands to the recorder's Python interpreter), scrubs
+ambient `vendor_env`, injects the collector's per-row `env` (substituting `{threads}`), and invokes
+`command` through the campaign's pinned/idle protocol with the same `info` / `verify` / `run` CLI
+contract as the measured harness. A suite may narrow a collector arm's families with
+`runs[].collector_families`; families listed under `skipped_families` must be emitted as
+`status=skipped` carrying the declared reason in `note` (and validate as declared skips under
+timing v2, including at unverified shapes). The manifest records `collector:` and hashes the
+collector script in `binary.sha256`.
+
 ### Which CPUs a thread row runs on
 
 A suite's `cpu_sets` pairs each of its `threads` with the measured CPUs, by position. It is

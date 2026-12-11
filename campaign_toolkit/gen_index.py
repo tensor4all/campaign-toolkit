@@ -45,8 +45,8 @@ import subprocess
 import sys
 
 from . import descriptor, hostinfo, pin_recorded
-from .campaign import (below_timing_baseline, coverage_of, load, page_relative, page_source, run_spec,
-                       vendor_engines)
+from .campaign import (below_timing_baseline, collector_engines, coverage_of, load, page_relative,
+                       page_source, run_spec, vendor_engines)
 
 
 def git(checkout, *args):
@@ -160,7 +160,11 @@ def collect():
     have_checkouts = all((checkout / ".git").exists() for checkout in checkouts.values())
     pages, declared = {}, []
     for suite in suites:
-        arms = vendor_engines(run_spec(suite)["engines"]) or [None]
+        suite_engines = run_spec(suite)["engines"]
+        v_arms = [(arm, False) for arm in vendor_engines(suite_engines)]
+        c_arms = [(arm, bool((d.collector_config(arm) or {}).get("optional")))
+                  for arm in collector_engines(suite_engines)]
+        arms = v_arms + c_arms or [(None, False)]
         wanted = _unique(list(suite["required_profiles"]) + list(suite.get("optional_profiles", [])))
         # A suite's runs live under its id and, when it was renamed, under each historical id: a
         # recording is not moved, so the cell reads both and the newest run decides it.
@@ -169,8 +173,9 @@ def collect():
         for profile in _unique(wanted + on_disk):
             required = profile in suite["required_profiles"]
             if profile in wanted:
-                declared.extend(dict(suite=suite["id"], profile=profile, vendor=arm, required=required)
-                                for arm in arms)
+                declared.extend(dict(suite=suite["id"], profile=profile, vendor=arm,
+                                     required=(required and not arm_optional))
+                                for arm, arm_optional in arms)
             manifests = [(name, mf) for name in names
                          for mf in sorted((d.data_dir / profile / name).glob("*/run.yaml"))]
             # One page per revision per arm: keep the run whose numbers the page actually holds.
@@ -186,7 +191,7 @@ def collect():
                 # No readable header means the page cannot be attributed to a run. It is still
                 # indexed -- silently dropping it would hide a page -- but the index says so.
                 status, distance = status_of(suite, m, references, checkouts, have_checkouts)
-                arm = (m.get("vendor") or {}).get("name")
+                arm = (m.get("vendor") or {}).get("name") or (m.get("collector") or {}).get("name")
                 upstream = m.get("upstream") or {}
                 row = dict(
                     suite=suite["id"], profile=profile, vendor=arm, required=required,
@@ -223,7 +228,9 @@ def collect():
             continue
         upstream = m.get("upstream") or {}
         row = dict(
-            suite=suite_id, profile=profile, vendor=(m.get("vendor") or {}).get("name"), required=False,
+            suite=suite_id, profile=profile,
+            vendor=(m.get("vendor") or {}).get("name") or (m.get("collector") or {}).get("name"),
+            required=False,
             commit=m["library"]["commit"][:12], library_commit=m["library"]["commit"],
             upstream=upstream.get("commit", "")[:12], upstream_commit=upstream.get("commit", ""),
             upstream_ref=upstream.get("ref") or "", version=m["library"].get("version"),
