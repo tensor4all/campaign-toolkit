@@ -114,28 +114,34 @@ class FrequencyTest(unittest.TestCase):
     def test_the_guard_status_reuses_the_manifest_problem_shape(self):
         low = {"freq_khz": {"min": 2_400_000, "mean": 2_450_000.0}, "temp_max_c": 80.0,
                "sample_count": 2}
-        status, problems = frequency.guard(2_500_000, low)
+        status, problems = frequency.guard(2_500_000, low, cells=2)
         self.assertEqual(status, "below_min_freq")
         self.assertEqual(len(problems), 1)
         self.assertIn("2400000", problems[0])
         self.assertEqual(frequency.guard(2_500_000, {"freq_khz": None, "temp_max_c": None,
-                                                     "sample_count": 1}),
+                                                     "sample_count": 1}, cells=1),
                          ("unmeasured", ["the profile declares min_freq_khz 2500000, but no "
                                          "scaling_cur_freq sample was readable for this row"]))
-        self.assertEqual(frequency.guard(None, low), ("ok", []))
+        self.assertEqual(frequency.guard(None, low, cells=2), ("ok", []))
         self.assertEqual(frequency.guard(None, {"freq_khz": None, "temp_max_c": None,
-                                                "sample_count": 0}), ("ok", []))
+                                                "sample_count": 0}, cells=0), ("ok", []))
         # A row whose cells all failed has cells == 0: not a frequency-floor violation.
         empty_stats = {"freq_khz": None, "temp_max_c": None, "sample_count": 0}
         self.assertEqual(frequency.guard(2_500_000, empty_stats, cells=0), ("ok", []))
         self.assertEqual(frequency.guard(2_500_000, empty_stats, cells=1)[0], "unmeasured")
+        # `cells` is a required keyword argument so callers cannot silently fall back to unmeasured.
+        with self.assertRaises(TypeError):
+            frequency.guard(2_500_000, empty_stats)
 
     def test_the_run_schema_rejects_a_zero_sampling_interval(self):
         packaged = TOOLKIT / "campaign_toolkit/schemas/benchmark-run.schema.json"
         top_level = TOOLKIT / "schemas/benchmark-run.schema.json"
         self.assertEqual(packaged.read_bytes(), top_level.read_bytes())
         schema = json.loads(packaged.read_text())
-        interval = schema["properties"]["threads"]["properties"]["frequency"]["properties"]["interval_s"]
+        freq_schema = schema["properties"]["threads"]["properties"]["frequency"]
+        self.assertIn("cells > 0", freq_schema["description"])
+        self.assertIn("cells == 0", freq_schema["description"])
+        interval = freq_schema["properties"]["interval_s"]
         self.assertEqual(interval["minimum"], 0.001)
         jsonschema_lite.validate(10.0, interval)
         with self.assertRaises(jsonschema_lite.ValidationError):
@@ -219,6 +225,13 @@ class FrequencyTest(unittest.TestCase):
             freq_khz=None, temp_max_c=None, status="ok", problems=[],
         )
         self.assertEqual(validate_run.frequency_errors(zero_cells), [])
+        zero_cells_unmeasured = self._frequency_manifest(
+            min_freq_khz=2_500_000, cells=0, samples=[], sample_count=0,
+            freq_khz=None, temp_max_c=None, status="unmeasured",
+            problems=["the profile declares min_freq_khz 2500000, but no sample"],
+        )
+        zero_errors = validate_run.frequency_errors(zero_cells_unmeasured)
+        self.assertTrue(any("cells == 0" in e and "must be ok" in e for e in zero_errors), zero_errors)
         missing_freq = self._frequency_manifest(
             min_freq_khz=2_500_000, cells=1, sample_count=1,
             freq_khz=None, temp_max_c=None, status="ok", problems=[],

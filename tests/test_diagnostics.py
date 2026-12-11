@@ -178,9 +178,11 @@ class DiagnosticsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'JSON list of numbers'):
                 diagnostics.read_tensor(bad_json)
 
-    def test_row_major_dump_order_is_enforced_on_write_read_and_compare(self):
-        # Fixed 2x3 matrix [[1, 2, 3], [4, 5, 6]]: row-major vs column-major share sum, sum_sq,
-        # and max_abs, differ on weighted, and differ entry-wise at row-major index 1 (2.0 vs 4.0).
+    def test_characterize_row_major_sequence_order_on_write_read_and_compare(self):
+        # Characterization test: write_tensor/read_tensor preserve flat sequence order verbatim
+        # (they do not enforce 2D layout on write), and a column-major vs row-major mismatch is
+        # caught by `weighted` and by `compare_full` at row-major index 1 (2.0 vs 4.0) for the
+        # fixed 2x3 matrix [[1, 2, 3], [4, 5, 6]], while sum, sum_sq, and max_abs still match.
         row_major = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
         col_major = [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]
         with tempfile.TemporaryDirectory() as tmp:
@@ -302,6 +304,65 @@ class DiagnosticsTest(unittest.TestCase):
             rec_off = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, full_tensor_below=0)
             self.assertIs(rec_off['ok'], True)
             self.assertEqual(rec_off['cells'][0]['problems'], [])
+
+    def test_output_elements_escape_hatch_passes_full_tensor_and_scalars_gates(self):
+        # #129(c): when m and n are blank, an explicit output_elements column supplies the size so
+        # full_tensor_below > 0 runs the full-tensor gate (below threshold) or scalars (at/above)
+        # instead of failing with full_tensor:unknown_size.
+        vals16 = [float(i + 1) * 0.5 for i in range(16)]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            dir_a, dir_b = tmp / 'arm_a', tmp / 'arm_b'
+            dir_a.mkdir()
+            dir_b.mkdir()
+            diagnostics.write_tensor(dir_a / 'out.f64', vals16)
+            diagnostics.write_tensor(dir_b / 'out.f64', vals16)
+            self.write(dir_a / 'verify-small-1t.csv', [self.row(
+                vals16, m='', n='', output_elements='16', tensor_file='out.f64')])
+            self.write(dir_b / 'verify-small-1t.csv', [self.row(
+                vals16, m='', n='', row='ref', output_elements='16', tensor_file='out.f64')])
+            rec = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, full_tensor_below=32)
+            self.assertIs(rec['ok'], True)
+            self.assertEqual(rec['status'], 'clean')
+            cell = rec['cells'][0]
+            self.assertEqual(cell['elements'], 16)
+            self.assertEqual(cell['comparison'], 'full')
+            self.assertIs(cell['agreed'], True)
+            self.assertEqual(cell['problems'], [])
+
+            # At or above threshold, explicit output_elements passes under scalars without a dump.
+            self.write(dir_a / 'verify-small-1t.csv', [self.row(
+                vals16, m='', n='', output_elements='64', tensor_file='')])
+            self.write(dir_b / 'verify-small-1t.csv', [self.row(
+                vals16, m='', n='', row='ref', output_elements='64', tensor_file='')])
+            rec_scalars = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, full_tensor_below=32)
+            self.assertIs(rec_scalars['ok'], True)
+            self.assertEqual(rec_scalars['cells'][0]['elements'], 64)
+            self.assertEqual(rec_scalars['cells'][0]['comparison'], 'scalars')
+            self.assertEqual(rec_scalars['cells'][0]['problems'], [])
+
+            # Explicit output_elements also catches a tensor dump of the wrong length.
+            diagnostics.write_tensor(dir_a / 'out.f64', vals16[:8])
+            diagnostics.write_tensor(dir_b / 'out.f64', vals16[:8])
+            self.write(dir_a / 'verify-small-1t.csv', [self.row(
+                vals16[:8], m='', n='', output_elements='16', tensor_file='out.f64')])
+            self.write(dir_b / 'verify-small-1t.csv', [self.row(
+                vals16[:8], m='', n='', row='ref', output_elements='16', tensor_file='out.f64')])
+            rec_len = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, full_tensor_below=32)
+            self.assertIs(rec_len['ok'], False)
+            self.assertEqual(rec_len['cells'][0]['problems'], ['full_tensor:length'])
+
+    def test_broken_verify_csv_symlink_raises_value_error_not_file_not_found(self):
+        # #129(f): a broken symlink matched by verify-*.csv glob raises ValueError cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            dir_a, dir_b = tmp / 'arm_a', tmp / 'arm_b'
+            dir_a.mkdir()
+            dir_b.mkdir()
+            self.write(dir_a / 'verify-small-1t.csv', [self.row(ARM_A)])
+            (dir_b / 'verify-small-1t.csv').symlink_to(tmp / 'does-not-exist.csv')
+            with self.assertRaisesRegex(ValueError, 'broken or missing verify CSV'):
+                diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b})
 
 
 def _git(cwd, *args):
@@ -429,7 +490,8 @@ class CrossImplementationRecorderTest(unittest.TestCase):
             suite['verify'] = verify_block
         suite_path.write_text(yaml.safe_dump(suite, sort_keys=False))
 
-    def _record_fixture(self, label, write_own_verify, extra_args=(), publish=False):
+    def _record_fixture(self, label, write_own_verify, extra_args=(), publish=False,
+                        build_side_effect=None):
         original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
         source_csv = self.root / RUN_A_REL / original['result_files'][0]
         pin = {'FIXTURE_REV': self.rev, 'FIXTURE_DIRTY': 'false',
@@ -455,7 +517,9 @@ class CrossImplementationRecorderTest(unittest.TestCase):
         argv = ['fixture-cpu', 'fixture-kernels', '--threads', '1', '--label', label,
                 *([] if publish else ['--no-publish']), *extra_args]
         with contextlib.ExitStack() as stack, contextlib.redirect_stderr(io.StringIO()) as err:
-            stack.enter_context(mock.patch.object(record_run, 'build', return_value=pin))
+            build_kwargs = ({'side_effect': build_side_effect} if build_side_effect is not None
+                            else {'return_value': pin})
+            stack.enter_context(mock.patch.object(record_run, 'build', **build_kwargs))
             stack.enter_context(mock.patch.object(record_run, 'boost_state', return_value={}))
             stack.enter_context(mock.patch.object(record_run.observer_audit, 'offenders', return_value=([], [], 0)))
             stack.enter_context(mock.patch.object(record_run.os, 'sched_getaffinity', create=True, return_value={8}))
@@ -845,17 +909,47 @@ class CrossImplementationRecorderTest(unittest.TestCase):
         self.assertIn('algo', str(code))
         self.assertIn('at least two declared arms', str(code))
 
-        # 4. Two arms resolving to the same source are refused before timing.
+        # 4. Two arms resolving to the same source are refused before build, verify, or timing.
+        def fail_build(*_args, **_kwargs):
+            raise AssertionError('build should not run')
+
         self._configure_suite_verify({
             'full_tensor_below': 0,
             'arms': [{'name': 'algo'}, {'name': 'ref'}],
         })
         code, _, timing_calls, _ = self._record_fixture(
             'same-source', lambda d, _env: self._write_arm_verify(d, 'algo', self._values_for),
-            extra_args=['--verify-arm', f'algo={ref_dir}', '--verify-arm', f'ref={ref_dir}'])
+            extra_args=['--verify-arm', f'algo={ref_dir}', '--verify-arm', f'ref={ref_dir}'],
+            build_side_effect=fail_build)
         self.assertIsInstance(code, SystemExit)
         self.assertEqual(timing_calls, [])
         self.assertIn('resolve to the same verify CSV', str(code))
+
+        # 4b. A typo'd/missing --verify-arm path or broken verify-*.csv symlink fails at plan
+        # resolution before build, verify, or timing (#129(d)/(f)).
+        missing_dir = pathlib.Path(self.tmp.name) / 'no-such-arm-dir'
+        self._configure_suite_verify({
+            'full_tensor_below': 0,
+            'arms': [{'name': 'algo'}, {'name': 'ref'}],
+        })
+        code, _, timing_calls, _ = self._record_fixture(
+            'missing-arm-path', lambda d, _env: None,
+            extra_args=['--verify-arm', f'ref={missing_dir}'],
+            build_side_effect=fail_build)
+        self.assertIsInstance(code, SystemExit)
+        self.assertEqual(timing_calls, [])
+        self.assertIn('does not exist', str(code))
+
+        broken_dir = pathlib.Path(self.tmp.name) / 'broken-arm-dir'
+        broken_dir.mkdir()
+        (broken_dir / 'verify-small-1t.csv').symlink_to(missing_dir / 'verify-small-1t.csv')
+        code, _, timing_calls, _ = self._record_fixture(
+            'broken-arm-symlink', lambda d, _env: None,
+            extra_args=['--verify-arm', f'ref={broken_dir}'],
+            build_side_effect=fail_build)
+        self.assertIsInstance(code, SystemExit)
+        self.assertEqual(timing_calls, [])
+        self.assertIn('broken or missing verify CSV', str(code))
 
         # 5. Unknown element count under full_tensor_below > 0 fails verify before timing.
         self._write_arm_verify(

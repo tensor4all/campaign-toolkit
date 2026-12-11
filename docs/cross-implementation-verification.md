@@ -45,6 +45,8 @@ threads` by default) and reports, per cell, `status` (in one file only, or not `
 `malformed:<name>` (a diagnostic that is absent, blank or not a number - reported, never raised)
 or the name of every value that disagrees. A file whose header lacks a key column, or that has
 two rows for one cell, is refused: either would merge distinct cells and lose their disagreements.
+Comparing a file against itself (identical path, symlink, or hardlink) is also refused; `compare_arms`
+enforces the same distinct-source rule across all arms' `verify-*.csv` files and full-tensor dumps.
 
 The constants and the shift are part of the contract: every arm must produce the same `w_i` for
 the same `i`, or the comparison is meaningless. Position matters here precisely because these
@@ -81,7 +83,27 @@ verify:
 ```
 
 The arm without `verify_dir` is the arm the current `record_run` records; `--verify-arm NAME=PATH`
-overrides or supplies any declared arm's `verify-*.csv` directory (or file) on the command line.
+overrides or supplies a declared arm's `verify-*.csv` directory (or file) on the command line for a
+multi-arm suite. Three hard failures guard this contract:
+
+* **Single-arm / undeclared override refusal:** `--verify-arm` is refused when `NAME` is not
+  declared in `suite.verify.arms` or when `suite.verify.arms` declares at most one arm (passing an
+  override on a single-arm suite fails instead of being ignored). Every declared `verify_dir` and
+  `--verify-arm` path is also checked at plan resolution before building or running `verify`.
+* **Identical-source refusal:** `compare_csvs` and `compare_arms` refuse when two arms resolve to
+  the same `verify-*.csv` file or the same full-tensor dump file (same path, symlink, or hardlink).
+* **`full_tensor:unknown_size` and the `output_elements` escape hatch:** `compare_arms` derives a
+  cell's element count from an explicit `output_elements` column in `verify-*.csv` if present, else
+  `m * n * batch` (`batch` defaulting to `1`). When `full_tensor_below > 0` and neither is
+  available (e.g., `m` and `n` are blank and `output_elements` is absent/blank), the cell fails
+  with `full_tensor:unknown_size` rather than silently downgrading to `scalars` (and `validate_run`
+  rejects any manifest that omits `full_tensor:unknown_size` or claims `comparison: full` for an
+  `elements: null` cell, or omits `full_tensor_rtol`/`full_tensor_atol` when `full_tensor_below > 0`
+  or any cell claims `comparison: full`). Non-matrix or contraction suites whose `m`/`n` columns
+  are blank should emit the non-negative integer `output_elements` column on each row of
+  `verify-*.csv`; when `output_elements < full_tensor_below`, the full-tensor gate runs and also
+  verifies that the tensor dump length equals `output_elements`, and when
+  `output_elements >= full_tensor_below` the cell passes under `scalars`.
 
 `run.yaml` records what was done:
 

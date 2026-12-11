@@ -251,7 +251,15 @@ def _normalize_arm_paths(arm_name, source):
         p = pathlib.Path(source)
         if not p.exists():
             raise ValueError(f"arm {arm_name!r}: path {p} does not exist")
-        paths = sorted(p.glob("verify-*.csv")) if p.is_dir() else [p]
+        if p.is_dir():
+            paths = sorted(p.glob("verify-*.csv"))
+            missing = [str(x) for x in paths if not x.exists()]
+            if missing:
+                raise ValueError(
+                    f"arm {arm_name!r}: broken or missing verify CSV(s): {', '.join(missing)}"
+                )
+        else:
+            paths = [p]
     else:
         paths = [pathlib.Path(x) for x in source]
         missing = [str(p) for p in paths if not p.exists()]
@@ -260,6 +268,39 @@ def _normalize_arm_paths(arm_name, source):
     if not paths:
         raise ValueError(f"arm {arm_name!r}: no verify-*.csv files found")
     return paths
+
+
+def check_arm_sources(arm_paths):
+    """Validate that every arm source exists, holds `verify-*.csv` files, and is distinct.
+
+    Returns `{arm_name: [Path, ...]}` for the validated arms. Raises ValueError when a path does
+    not exist (including a broken symlink), a directory contains no `verify-*.csv` files, a matched
+    `verify-*.csv` entry is a broken symlink or cannot be stat'd, or any two arms resolve to the
+    same `verify-*.csv` file (identical path, symlink, or hardlink).
+    """
+    normalized = {name: _normalize_arm_paths(name, src) for name, src in arm_paths.items()}
+    seen_files = {}
+    for name, paths in normalized.items():
+        for path in paths:
+            resolved = path.resolve()
+            try:
+                st = resolved.stat()
+            except OSError as exc:
+                raise ValueError(
+                    f"arm {name!r}: cannot stat verify CSV {path}: {exc}"
+                ) from exc
+            file_id = (st.st_dev, st.st_ino)
+            if file_id in seen_files:
+                other_name, other_path = seen_files[file_id]
+                if other_name != name:
+                    raise ValueError(
+                        f"arms {other_name!r} and {name!r} resolve to the same verify CSV "
+                        f"({other_path} and {resolved}); cross-implementation comparison "
+                        f"requires distinct sources"
+                    )
+            else:
+                seen_files[file_id] = (name, resolved)
+    return normalized
 
 
 def _read_arm(arm_name, paths, key):
@@ -302,28 +343,19 @@ def compare_arms(arm_paths, key=KEY, tolerance=TOLERANCE, full_tensor_below=0,
     against it via `compare_csvs` (for the four diagnostics at `tolerance`) and, for cells with
     fewer than `full_tensor_below` output elements, entry-wise via `compare_full` at `rtol`/`atol`
     on each arm's row-major `tensor_file` dump.
+
+    Raises ValueError when fewer than two arms are given, when an arm path or matched
+    `verify-*.csv` is missing or a broken symlink, when a file lacks a key column or repeats a
+    cell, or when any two arms resolve to the same `verify-*.csv` file or the same full-tensor
+    dump file (same path, symlink, or hardlink). When `full_tensor_below > 0` and a cell's element
+    count cannot be derived (`m`/`n` blank and no `output_elements` column), the cell fails with
+    `full_tensor:unknown_size` instead of silently downgrading to `scalars`.
     """
     key = tuple(key)
     if not isinstance(arm_paths, dict) or len(arm_paths) < 2:
         raise ValueError("cross-implementation comparison requires at least two arms")
     arm_names = list(arm_paths)
-    normalized = {name: _normalize_arm_paths(name, src) for name, src in arm_paths.items()}
-    seen_files = {}
-    for name, paths in normalized.items():
-        for path in paths:
-            resolved = path.resolve()
-            st = resolved.stat()
-            file_id = (st.st_dev, st.st_ino)
-            if file_id in seen_files:
-                other_name, other_path = seen_files[file_id]
-                if other_name != name:
-                    raise ValueError(
-                        f"arms {other_name!r} and {name!r} resolve to the same verify CSV "
-                        f"({other_path} and {resolved}); cross-implementation comparison "
-                        f"requires distinct sources"
-                    )
-            else:
-                seen_files[file_id] = (name, resolved)
+    normalized = check_arm_sources(arm_paths)
     arm_rows = {}
     arm_dirs = {}
     for name, paths in normalized.items():

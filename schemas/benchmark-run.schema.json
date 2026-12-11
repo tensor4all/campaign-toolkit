@@ -636,7 +636,7 @@
             "ok",
             "rows"
           ],
-          "description": "Per-row samples of each measured CPU's `cpufreq/scaling_cur_freq` and the highest hwmon temperature, taken during the cells (#119). `ok` is false when a row's measured CPUs fell below the profile's optional `min_freq_khz` (or a declared floor could not be measured); such a run is recorded but not published. Absent from manifests recorded before this field existed.",
+          "description": "Per-row samples of each measured CPU's `cpufreq/scaling_cur_freq` and the highest hwmon temperature, taken during the cells (#119). `ok` is false when a row's measured CPUs fell below the profile's optional `min_freq_khz` (or a declared floor could not be measured on a row with `cells > 0`; a row with `cells == 0`, whose cells all failed, is `ok` here because the failure is recorded in `failed_cells`); such a run is recorded but not published. Absent from manifests recorded before this field existed.",
           "properties": {
             "interval_s": {
               "type": "number",
