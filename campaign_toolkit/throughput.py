@@ -4,8 +4,14 @@ The package knows nothing about any campaign's workloads: the operation count fo
 series (which engine comes from which recorded run, its colour and marker) and the family list all
 arrive as a small config document, so the same code serves any suite that records square problems.
 
-One SVG per family (one panel per thread budget, side by side) plus a markdown file of the same
-name holding the plotted numbers, so a reader - or a model - can read the trend without a
+A series names the run it draws on by `{engine, tier, vendor}` -- the run's own recorded metadata --
+so a profile whose run list is ordered differently, or one served by another suite's runs, still
+charts the intended lines; the older positional `run: [0, 3]` stays readable as a fallback. The
+thread panels are the thread counts the selected runs actually recorded for that family, never a
+list from the config, so no panel can name a budget nobody measured.
+
+One SVG per family (one panel per measured thread budget, side by side) plus a markdown file of the
+same name holding the plotted numbers, so a reader - or a model - can read the trend without a
 rasteriser. The drawing is `charts`: log axes with minor ticks, the legend above the panels, and
 the layout checker that fails the render when a label would overlap another or leave its panel.
 """
@@ -59,6 +65,84 @@ def _batches(cells, family, engine, threads=None):
             continue
         if f == family and row == engine and (threads is None or t == threads):
             found.add(batch)
+    return sorted(found)
+
+
+def tier_of(suite_id):
+    """The tier a recorded suite belongs to: `large` for the large-tier suite, else `daily`.
+
+    A series selects a run by tier rather than by its position in the config, so the same selection
+    serves a profile whose run list is ordered differently. The name is the declaration's own (a
+    rename is applied first), which is what the campaign's `figures.throughput.runs` and page
+    labels read.
+    """
+    return 'large' if 'large' in descriptor.canonical_suite(str(suite_id or '')) else 'daily'
+
+
+def run_meta(run_dir, manifest=None):
+    """{suite, tier, vendor, engines} of one recorded run: what a series selects on.
+
+    `engines` is empty when the manifest does not record its engine rows (an older or synthetic
+    manifest), and an empty list never selects *against* a series: unknown is not a mismatch.
+    """
+    if manifest is None:
+        manifest = yaml.safe_load((Path(run_dir) / 'run.yaml').read_text()) or {}
+    suite = descriptor.canonical_suite(str(manifest.get('suite_id') or ''))
+    return dict(suite=suite, tier=tier_of(suite), vendor=(manifest.get('vendor') or {}).get('name'),
+                engines=[descriptor.canonical_engine(e)
+                         for e in (manifest.get('run_spec') or {}).get('engines') or []])
+
+
+SELECTOR_FIELDS = ('suite', 'tier', 'vendor')
+
+
+def _field_matches(recorded, wanted):
+    """Whether one recorded field value answers a selector field (a value, or a list of them)."""
+    if isinstance(wanted, (list, tuple, set)):
+        return any(recorded == value for value in wanted)
+    return recorded == wanted
+
+
+def series_runs(spec, metas):
+    """The positions of the runs a series draws on.
+
+    Canonical: the selector the series names -- `tier` and/or `vendor` and/or `suite`, each one
+    value or a list -- read against each run's own metadata. A run qualifies when every named field
+    matches and, when the run records its engine rows, the series' own engine is one of them.
+    Legacy: `run: [0, 3]` positions, read only from a series that names no selector.
+    """
+    wanted = {name: spec[name] for name in SELECTOR_FIELDS if spec.get(name) is not None}
+    if not wanted:
+        positions = spec.get('run')
+        if positions is None:
+            return []
+        return list(positions) if isinstance(positions, list) else [positions]
+    engine = descriptor.canonical_engine(spec['engine'])
+    out = []
+    for position, meta in enumerate(metas):
+        if meta is None:
+            continue
+        if not all(_field_matches(meta.get(name), wanted[name]) for name in wanted):
+            continue
+        if meta.get('engines') and engine not in meta['engines']:
+            continue
+        out.append(position)
+    return out
+
+
+def measured_threads(family, cells_by_engine, series):
+    """The thread budgets the selected cells actually recorded for this family, sorted.
+
+    Only budgets that carry a plottable cell of one of the series' engines count, so a panel always
+    has a line in it: a thread count nobody measured is not a panel title.
+    """
+    engines = {descriptor.canonical_engine(spec['engine']) for spec in series}
+    found = set()
+    for cells in cells_by_engine.values():
+        for key in cells:
+            threads, family_of_cell, _size, _batch, note, row = _cell_fields(key)
+            if family_of_cell == family and row in engines and note in PLOTTABLE_NOTES:
+                found.add(threads)
     return sorted(found)
 
 
@@ -154,24 +238,42 @@ def _series_entries(series, cells_by_engine, family):
     return entries, columns
 
 
-def render_family(family, family_spec, series, cells_by_engine, budgets, dtype='f64'):
-    """One SVG: a panel per thread budget, side by side, log size against log throughput.
+def panels_of(family, family_spec, series, cells_by_engine, budgets, dtype='f64'):
+    """[(threads, [points per series entry])] for the thread budgets this family has data for.
+
+    `budgets` is an optional restriction (a legacy config key): the panels are always the measured
+    thread counts, and a configured budget the run did not measure is dropped rather than drawn
+    empty. A budget whose every cell lacks the two process sets a point needs is dropped too.
+    """
+    candidate = measured_threads(family, cells_by_engine, series)
+    if budgets is not None:
+        candidate = [threads for threads in candidate if threads in set(budgets)]
+    _entries, columns = _series_entries(series, cells_by_engine, family)
+    out = []
+    for threads in candidate:
+        block = [points(cells_by_engine[column['engine']], threads, family, column['engine'],
+                        family_spec['coefficient'], complex_dtype=dtype == 'c64',
+                        batch=column['batch'])
+                 for column in columns]
+        if any(block):
+            out.append((threads, block))
+    return out
+
+
+def render_family(family, family_spec, series, cells_by_engine, budgets=None, dtype='f64'):
+    """One SVG: a panel per measured thread budget, side by side, log size against log throughput.
 
     Returns (svg, dropped tick labels) so a caller can report a crowded axis.
     """
-    entries, columns = _series_entries(series, cells_by_engine, family)
-    blocks = {threads: [points(cells_by_engine[column['engine']], threads, family, column['engine'],
-                              family_spec['coefficient'], complex_dtype=dtype == 'c64',
-                              batch=column['batch'])
-                        for column in columns]
-              for threads in budgets}
-    data = [p for pts in blocks.values() for points_ in pts for p in points_]
+    entries, _columns = _series_entries(series, cells_by_engine, family)
+    measured = panels_of(family, family_spec, series, cells_by_engine, budgets, dtype)
+    data = [p for _threads, pts in measured for points_ in pts for p in points_]
     x_range = charts.log_range([p[0] for p in data]) if data else (10.0, 100.0)
     y_range = charts.log_range([max(p[1], 1e-6) for p in data]) if data else (1.0, 10.0)
     panels = [charts.xy_panel(f'{threads}T', {'label': 'n (matrix size)', 'range': x_range},
                               {'label': 'nominal GFLOP/s', 'range': y_range},
-                              [dict(entry, points=pts) for entry, pts in zip(entries, blocks[threads])])
-              for threads in budgets]
+                              [dict(entry, points=pts) for entry, pts in zip(entries, block)])
+              for threads, block in measured]
     return charts.figure(f'{family}: nominal GFLOP/s vs n', entries, panels)
 
 
@@ -181,13 +283,14 @@ def ops_label(family_spec, dtype):
     return f'4 x {label} (a complex element counts four times the real operations)' if dtype == 'c64' else label
 
 
-def data_markdown(family, family_spec, series, cells_by_engine, budgets, dtype='f64'):
+def data_markdown(family, family_spec, series, cells_by_engine, budgets=None, dtype='f64'):
     _entries, columns = _series_entries(series, cells_by_engine, family)
+    measured = dict(panels_of(family, family_spec, series, cells_by_engine, budgets, dtype))
     lines = [f'# {family} - plotted data (nominal GFLOP/s)', '',
              f'Nominal operation count: `{ops_label(family_spec, dtype)}`. Each value is the median of the process',
              'medians for that cell, `+-` is the between-start sample SD, a dot means that row is not',
              'measured in that arm, and the chart of the same name holds the same numbers.', '']
-    for threads in budgets:
+    for threads in sorted(measured):
         table = {column['label']: {x: (y, err) for x, y, err in
                                    points(cells_by_engine[column['engine']], threads, family, column['engine'],
                                           family_spec['coefficient'], complex_dtype=dtype == 'c64',
@@ -252,21 +355,28 @@ def page_markdown(config, families, budgets, dtype='f64', order='c', revisions=N
     return '\n'.join(lines) + '\n'
 
 
-def write_report(run_dirs, config, out_dir, budgets=(1, 4, 8), dtype='f64', order='c'):
-    """Write `throughput-<family>-<version>.svg` and `.md` for every family in the config."""
+def write_report(run_dirs, config, out_dir, budgets=None, dtype='f64', order='c', runs_meta=None):
+    """Write `throughput-<family>-<version>.svg` and `.md` for every family in the config.
+
+    Each series draws on the runs its `{tier, vendor, suite}` selector names (`series_runs`); a
+    series that names none keeps the historical `run: [positions]` form. The thread panels are the
+    budgets the selected runs measured for that family; `budgets` is only an optional restriction.
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     # A run that was not recorded is `None`: its cells are empty and the page says so.
     cells_by_run = [load_run(run_dir, dtype=dtype, order=order) if run_dir is not None else {}
                     for run_dir in run_dirs]
+    metas = (runs_meta if runs_meta is not None
+             else [run_meta(run_dir) if run_dir is not None else None for run_dir in run_dirs])
     # A series may name several runs (a daily suite and the large-tier suite, say): the cells are
     # merged, and a size measured in both keeps the later run's value.
     cells_by_series = {}
     for spec in config['series']:
-        indexes = spec['run'] if isinstance(spec['run'], list) else [spec['run']]
         merged = {}
-        for index in indexes:
-            merged.update(cells_by_run[index])
+        for position in series_runs(spec, metas):
+            if 0 <= position < len(cells_by_run):
+                merged.update(cells_by_run[position])
         cells_by_series[spec['engine']] = merged
     written, dropped = [], []
     for family, family_spec in config['families'].items():

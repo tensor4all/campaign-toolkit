@@ -42,6 +42,9 @@ table{border-collapse:collapse;width:100%;margin:.5rem 0 1.2rem;font-variant-num
 th,td{border-bottom:1px solid #e3e3e3;padding:.25rem .4rem;text-align:left}
 th{background:#f5f5f5}
 .summary{background:#f7f7f7;padding:.4rem .6rem;border-left:3px solid #ccc}
+details{margin:.3rem 0 .9rem}
+summary{cursor:pointer;font-weight:600;margin:.2rem 0}
+summary code{background:none}
 nav{font-size:.9em;margin-bottom:1rem}
 """ + charts.CSS
 
@@ -414,10 +417,16 @@ def historical_names_note(page, site_root, root=None):
 
 
 def render_page(page, site_root, root, blob, repo_ref, title):
-    """Write `<page>.html`: the Markdown page as HTML, with a back link and its source link."""
+    """Write `<page>.html`: the Markdown page as HTML, with a back link and its source link.
+
+    The page is Markdown and stays Markdown; the only thing the HTML adds is `md_in_html`, which
+    lets a page fold its tables and its provenance in `<details>` (`markdown="1"`) without moving
+    the numbers out of the Markdown that `check_generated` compares.
+    """
     import markdown
     out = page.with_suffix('.html')
-    body = markdown.markdown(page.read_text(errors='replace'), extensions=['tables', 'fenced_code'])
+    body = markdown.markdown(page.read_text(errors='replace'),
+                             extensions=['tables', 'fenced_code', 'md_in_html'])
     up = pathlib.Path(*(['..'] * (len(page.relative_to(site_root).parts) - 1)))
     rel = page.relative_to(root)
     source = (f'<a href="{html.escape(blob)}/blob/{html.escape(repo_ref)}/{html.escape(str(rel))}">source</a>'

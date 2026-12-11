@@ -85,9 +85,9 @@ def throughput_figures(spec, runs, out_dir):
         for variant in variants:
             dtype, order = variant.get('dtype', 'f64'), variant['order']
             target = out_dir / 'throughput' / profile / (f'{dtype}-{order}' if len(variants) > 1 else '')
-            written, _ = throughput.write_report(run_dirs, config, target,
-                                                 budgets=tuple(config.get('budgets', (1, 4, 8))),
-                                                 dtype=dtype, order=order)
+            # The thread panels come from the runs' own recorded thread budgets, not from a config
+            # list: a panel can only name a budget the data has.
+            written, _ = throughput.write_report(run_dirs, config, target, dtype=dtype, order=order)
             out += [dict(kind='throughput', dtype=dtype, order=order, revisions=revisions,
                          title=f'{profile} {family} ({dtype}, {order.upper()} order): nominal GFLOP/s vs n',
                          svg=target / f'throughput-{family}-{version}.svg',

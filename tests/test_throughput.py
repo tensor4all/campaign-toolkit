@@ -265,5 +265,119 @@ class BatchPointsTest(unittest.TestCase):
         self.assertEqual(row.count('+-'), 2)   # both extents at n=16, side by side
 
 
+class SeriesSelectionTest(unittest.TestCase):
+    """A series selects its runs by {engine, tier, vendor}, and the panels follow the recorded data.
+
+    The fixture is deliberately small and explicit: four runs, two tiers, two vendor arms, each run
+    with its own scale, so a line drawn from the wrong run shows a different number.
+    """
+
+    FAMILIES = {'gemm': {'coefficient': 2.0, 'label': '2n^3'}}
+    SERIES = [
+        {'engine': 'fork', 'label': 'fork', 'colour': '#111',
+         'tier': ['daily', 'large'], 'vendor': 'mkl'},
+        {'engine': 'lapack-openblas', 'label': 'OpenBLAS', 'colour': '#222',
+         'tier': 'daily', 'vendor': 'openblas'},
+    ]
+
+    def _run(self, root, name, suite, vendor, engines, rows):
+        """One recorded run; `rows` is [(threads, n, base ms)], one value per engine."""
+        run = pathlib.Path(root) / name
+        run.mkdir(parents=True)
+        lines = ['status,dtype,order,m,n,threads,family,note,row,samples_ms\n']
+        for threads, size, base in rows:
+            for factor, engine in enumerate(engines, 1):
+                lines.append(f'ok,f64,c,{size},{size},{threads},gemm,,{engine},'
+                             f'"[{base * factor}, {base * factor}]"\n')
+        (run / 'run0-gemm.csv').write_text(''.join(lines))
+        (run / 'run1-gemm.csv').write_text(''.join(lines))
+        (run / 'run.yaml').write_text(yaml.safe_dump({
+            'suite_id': suite, 'vendor': {'name': vendor}, 'target_profile': 'p',
+            'result_files': ['run0-gemm.csv', 'run1-gemm.csv'],
+            'run_spec': {'engines': list(engines)}}))
+        return run
+
+    def _four_runs(self, tmp):
+        """Daily and large-tier runs of both arms, each with a scale of its own."""
+        return [self._run(tmp, 'daily-mkl', 'kernels', 'mkl', ['fork', 'lapack-mkl'], [(1, 64, 1.0)]),
+                self._run(tmp, 'daily-openblas', 'kernels', 'openblas', ['fork', 'lapack-openblas'],
+                          [(1, 64, 2.0)]),
+                self._run(tmp, 'large-mkl', 'kernels-large', 'mkl', ['fork', 'lapack-mkl'], [(1, 1024, 4.0)]),
+                self._run(tmp, 'large-openblas', 'kernels-large', 'openblas',
+                          ['fork', 'lapack-openblas'], [(1, 1024, 8.0)])]
+
+    def _config(self, series=None, **extra):
+        return {'version': 'v9', 'page': {'title': 'throughput', 'notes': []},
+                'series': series or self.SERIES, 'families': self.FAMILIES, **extra}
+
+    def test_a_series_selects_its_runs_by_engine_tier_and_vendor_not_by_position(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = self._four_runs(tmp)
+            metas = [throughput.run_meta(run) for run in runs]
+            self.assertEqual([meta['tier'] for meta in metas], ['daily', 'daily', 'large', 'large'])
+            self.assertEqual(throughput.tier_of('kernels-large'), 'large')
+            self.assertEqual(throughput.tier_of('kernels'), 'daily')
+            self.assertEqual(throughput.series_runs(self.SERIES[0], metas), [0, 2])   # fork: daily+large mkl
+            self.assertEqual(throughput.series_runs(self.SERIES[1], metas), [1])      # openblas: daily only
+            # The engine row is part of the selection: no vendor-openblas run measured MKL's row.
+            self.assertEqual(throughput.series_runs(
+                {'engine': 'lapack-mkl', 'tier': 'daily', 'vendor': 'openblas'}, metas), [])
+
+            straight, reverse = pathlib.Path(tmp) / 'straight', pathlib.Path(tmp) / 'reverse'
+            throughput.write_report(runs, self._config(), straight)
+            throughput.write_report(list(reversed(runs)), self._config(), reverse)
+            table = (straight / 'throughput-gemm-v9.md').read_text()
+            # Not vacuous: the numbers are the intended runs' own (2 * n^3 / ms), and a reordered
+            # run list draws the same ones.
+            self.assertIn('| 64 | 0.524 +- 0 | 0.131 +- 0 |', table)          # daily mkl / daily openblas
+            self.assertIn('| 1024 | 537 +- 0 | . |', table)                   # large mkl, no openblas there
+            self.assertEqual(table, (reverse / 'throughput-gemm-v9.md').read_text())
+            # The positional form is what breaks under a reordered list; that is why it is a fallback.
+            positional = [dict(spec, **{'run': [0, 1]}) for spec in self.SERIES]
+            for spec in positional:
+                spec.pop('tier')
+                spec.pop('vendor')
+            throughput.write_report(list(reversed(runs)), self._config(positional), pathlib.Path(tmp) / 'old')
+            self.assertNotEqual(table, (pathlib.Path(tmp) / 'old' / 'throughput-gemm-v9.md').read_text())
+
+    def test_the_thread_panels_are_the_budgets_the_runs_measured(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # The daily run measured 1T and 4T; the large-tier run only 1T. No run measured 8T.
+            runs = [self._run(tmp, 'daily-mkl', 'kernels', 'mkl', ['fork'], [(1, 64, 1.0), (4, 64, 0.5)]),
+                    self._run(tmp, 'large-mkl', 'kernels-large', 'mkl', ['fork'], [(1, 1024, 4.0)])]
+            series = [self.SERIES[0]]
+            cells = throughput.load_run(runs[0])
+            self.assertEqual(throughput.measured_threads('gemm', {'fork': cells}, series), [1, 4])
+            out = pathlib.Path(tmp) / 'data'
+            written, _ = throughput.write_report(runs, self._config(series, budgets=[1, 4, 8]), out)
+            self.assertEqual(written, ['gemm'])
+            svg = (out / 'throughput-gemm-v9.svg').read_text()
+            self.assertIn('>1T<', svg)      # measured by both runs
+            self.assertIn('>4T<', svg)      # measured by the daily run only
+            self.assertNotIn('>8T<', svg)   # configured nowhere, measured nowhere: no panel, no title
+            self.assertIn('## 4T', (out / 'throughput-gemm-v9.md').read_text())
+            # Without the config's list the panels are the same: the data decides, not the config.
+            throughput.write_report(runs, self._config(series), pathlib.Path(tmp) / 'data2')
+            self.assertEqual((out / 'throughput-gemm-v9.svg').read_text(),
+                             (pathlib.Path(tmp) / 'data2' / 'throughput-gemm-v9.svg').read_text())
+
+
+    def test_the_old_positional_form_still_draws_the_same_table(self):
+        """`run: [0, 3]` is kept, and draws what the selector that names those runs draws.
+
+        The canonical form is `{engine, tier, vendor}`; a config written before it names positions,
+        and a page built from it must not change because the selector was added.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = self._four_runs(tmp)
+            legacy = [{'engine': 'fork', 'label': 'fork', 'colour': '#111', 'run': [0, 2]},
+                      {'engine': 'lapack-openblas', 'label': 'OpenBLAS', 'colour': '#222', 'run': [1]}]
+            throughput.write_report(runs, self._config(legacy), pathlib.Path(tmp) / 'legacy')
+            throughput.write_report(runs, self._config(), pathlib.Path(tmp) / 'selected')
+            # Positions 0 and 2 are the daily and the large MKL runs; 1 is the daily OpenBLAS one.
+            self.assertEqual((pathlib.Path(tmp) / 'legacy' / 'throughput-gemm-v9.md').read_text(),
+                             (pathlib.Path(tmp) / 'selected' / 'throughput-gemm-v9.md').read_text())
+
+
 if __name__ == '__main__':
     unittest.main()

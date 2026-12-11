@@ -4,16 +4,26 @@
 Only the numbers that came from a verified run are published: every row here was
 gated by the harness's verify pass before the timing pass started. A run whose verify was
 narrowed to some shapes (`verification.grid`) says so above its tables, and which shapes the
-pass covered. The report
-repeats the run's provenance in its own header, because a table that is copied
-into a discussion without its commit is the thing this repository exists to stop.
+pass covered.
+
+The page is read in this order, so a reader meets the result before the paperwork: a five-line
+summary (hardware, date, library revision and version, vendor arm, host role), the charts (or the
+profile's chart page), then the tables - one per (family, regime, dtype, order), thread budgets as
+columns, families folded open on the campaign's default variant - and, folded at the end, the
+measurement conditions and provenance the run recorded. The prose every page of a campaign would
+otherwise repeat (what a cell means, and what these numbers cannot show) lives in
+`docs/measurement-scope.md`, which the page links; the campaign's own shared prose stays in its
+suite declaration, which the page links too. The Markdown is the source of truth: the site renders
+it, and `<details>` is the only thing added for the HTML.
 """
 import argparse
 import csv
 import hashlib
 import itertools
 import math
+import os
 import pathlib
+import re
 import statistics
 import subprocess
 import sys
@@ -21,7 +31,7 @@ import sys
 import yaml
 
 from . import allocation, descriptor
-from .campaign import below_timing_baseline, case_dims, load, provider_of, same_name
+from .campaign import below_timing_baseline, case_dims, load, page_relative, provider_of, same_name
 
 
 def columns():
@@ -595,6 +605,152 @@ def thin_groups(manifest):
     return {group for group, repeats in lost.items() if aa - len(repeats) < 2}
 
 
+SCOPE_DOC = 'docs/measurement-scope.md'
+
+
+def scope_url(manifest):
+    """Where the measurement-scope document a page links to lives: the toolkit revision the run
+    recorded, so a page never links prose its own toolkit did not have. A manifest without that
+    revision (v1) links `main`, which is where its prose lives now."""
+    commit = str((manifest.get('toolkit') or {}).get('commit') or '')
+    ref = commit if re.fullmatch(r'[0-9a-f]{7,40}', commit) else 'main'
+    return f'https://github.com/tensor4all/campaign-toolkit/blob/{ref}/{SCOPE_DOC}'
+
+
+def chart_page(d, manifest):
+    """Where the site's chart page sits, relative to the page this report is published at.
+
+    The charts are drawn into `<result>/figures/` when the site is built and the page is published
+    at `page_relative(...)`, one level below `<result>/index.html`, which groups them by profile.
+    The link is computed from the published location, so it is what a reader of the site follows:
+    the copy of this Markdown in the run directory is the source of the publication, and its links
+    are resolved against where the page is published, not where it is written.
+    """
+    page = pathlib.Path(page_relative(manifest['target_profile'], manifest['suite_id'], manifest))
+    site_root = page.parent.parent.parent        # <result>/<profile>/<suite>/<page>.md
+    return os.path.relpath(site_root / 'index.html', page.parent).replace(os.sep, '/')
+
+
+def summary_lines(manifest, report, library, vendor):
+    """The three to five lines that open a page: hardware, date, library, vendor arm, host role.
+
+    Everything else a page has to say -- its conditions, its provenance, the method behind its
+    cells -- is folded at the end, so the first screen of a page is the run's identity and then
+    its numbers.
+    """
+    host = manifest['host']
+    lines = [f"- hardware: `{host['cpu']}`, `{host['logical_cpus']}` logical CPUs, "
+             f"L3 `{host['l3']}`, profile `{manifest['target_profile']}`, host `{host['hostname']}`",
+             f"- timestamp: `{manifest['timestamp']}`",
+             f"- {report['library_label']}: `{library['commit']}`"
+             + (" **(dirty)**" if library['dirty'] else '')
+             + (f", {report['library_version_label']} `{library['version'] or '-'}`"
+                if report.get('library_version_label') else '')
+             + f", features `{', '.join(library['features']) or 'default'}`"]
+    if vendor.get('name'):
+        parts = [f"`{vendor['name']}`" + (f" {vendor['version']}" if vendor.get('version') else ''),
+                 f"linked {vendor.get('linkage', '?')}",
+                 f"kernel `{vendor['corename']}`" if vendor.get('corename')
+                 else 'kernel not reported by the vendor']
+        if vendor.get('parallel'):
+            parts.append(f"{vendor['parallel']} threading")
+        if vendor.get('config'):
+            parts.append(f"config `{vendor['config']}`")
+        lines.append('- vendor arm: ' + ', '.join(parts))
+    else:
+        lines.append('- vendor arm: none (this run measured no vendor library)')
+    role = (manifest.get('host') or {}).get('role', 'development')
+    lines.append(f"- host role: `{role}`" + (
+        " — **provisional**: recorded on a development host, superseded by the measurement host's "
+        "dataset" if role != 'measurement' else ' — published dataset host'))
+    return lines
+
+
+def chart_lines(d, manifest):
+    """The charts section: the profile's chart page for this dataset, or a statement that the
+    campaign declares none (a page without charts must not read like a page that lost them)."""
+    profile = manifest['target_profile']
+    declared = (d.data.get('figures') or {}).get('throughput') if isinstance(d.data, dict) else None
+    if not declared:
+        return ["This campaign declares no throughput chart for this run to draw; the tables below "
+                "are its dataset.",
+                f"The campaign's site page groups whatever charts it does have under `{profile}` "
+                f"([`index.html`]({chart_page(d, manifest)}))."]
+    return [f"The charts against size are on the campaign's index page "
+            f"([`index.html`]({chart_page(d, manifest)})), under the `{profile}` profile: one per "
+            f"family, drawn from the runs its current pages hold.",
+            "The tables below hold the same numbers; a chart is a view of them, not a second "
+            "measurement."]
+
+
+def legend_lines(manifest, report, min_ratio):
+    """The short legend beside the first table: what a column is, and a link to the method.
+
+    It replaces the paragraphs the site's pages used to repeat word for word; those live in
+    `docs/measurement-scope.md` now, so a change to them changes one file and every page at once.
+    """
+    marks = ("measured, `*` a declared row with no measurement here, `!` a between-start range over "
+             "5%, `p` a position effect over 5%, and a `·` a difference inside the band")
+    if report.get('verdicts', True) and min_ratio > 1:
+        marks += f"; below the timing baseline `·` also covers a ratio within {min_ratio:.2f}×"
+    return ["Each value is milliseconds: the median of the process medians ± their sample SD, and `W`",
+            "the median within-process SD. A thread budget is a column. `vs <row>` is the",
+            "rotation-averaged ratio of that engine to the first row (`R > 1`: slower). `-` is not",
+            marks + ".",
+            f"How each mark is decided, and what these numbers cannot show: "
+            f"[measurement scope]({scope_url(manifest)})."]
+
+
+def blob_url(d, path):
+    """`https://github.com/<owner>/<repo>/blob/main/<path>` for a committed file, or None.
+
+    A campaign cloned from GitHub can link the declaration its shared prose lives in; one without a
+    remote (a local probe) prints the path without a URL instead of inventing one.
+    """
+    remote = ' '.join(_git_lines(d, 'remote', 'get-url', 'origin')).removesuffix('.git')
+    if not remote:
+        return None
+    for prefix in ('ssh://git@github.com/', 'git@github.com:'):
+        if remote.startswith(prefix):
+            remote = 'https://github.com/' + remote[len(prefix):]
+    return f'{remote}/blob/main/{path}' if remote.startswith('https://') else None
+
+
+def run_identity_lines(row_names, d, deps, external, vendor):
+    """[(engine, text)]: what this run built for each engine row.
+
+    The row's shared description (what it is, its caveat) is declared in the suite file the page
+    links; this is the half only the run can say -- the revision it measured and the vendor library
+    it linked.
+    """
+    out = []
+    for engine in row_names:
+        parts = []
+        if provider_of(engine) in d.measured_providers and deps:
+            own = [p for p in deps if same_name(p['name'], provider_of(engine))] or deps
+            parts.append(provider_text(own[0]))
+        if provider_of(engine) in d.external_providers:
+            own = [p for p in external if same_name(p['name'], provider_of(engine))]
+            if own:
+                parts.append(provider_text(own[0]))
+        if engine == f"lapack-{vendor.get('name')}":
+            # From the identity the harness read out of the library it linked, never from the arm
+            # that was requested.
+            vendor_parts = [f"linked {vendor.get('linkage', '?')}", str(vendor.get('name'))]
+            if vendor.get('version'):
+                vendor_parts[-1] += f" {vendor['version']}"
+            vendor_parts.append(f"kernel dispatched to `{vendor['corename']}`" if vendor.get('corename')
+                                else 'kernel not reported by the vendor')
+            if vendor.get('parallel'):
+                vendor_parts.append(f"{vendor['parallel']} threading")
+            if vendor.get('config'):
+                vendor_parts.append(f"config `{vendor['config']}`")
+            parts.append('; '.join(vendor_parts))
+        if parts:
+            out.append((engine, '; '.join(parts)))
+    return out
+
+
 def render(manifest, suite, rows, run_dir):
     d = descriptor.current()
     baseline = d.timing_baseline
@@ -688,23 +844,75 @@ def render(manifest, suite, rows, run_dir):
         verify_note = (verify_note.replace("Every row below passed", "Every row below at a verified "
                                             + ("shape" if narrowed_n else "budget") + " passed")
                        .replace(" on the same grid", "").replace("\non the same grid", "\n"))
+    # The declaration this page's shared prose lives in: linked, not repeated (it is one file in
+    # the campaign repository, so a page that copied it would be a second, drifting copy). The path
+    # is the name the run recorded, so an old page regenerates byte for byte even after a rename
+    # (`aliases.suites`) took that file away: the page states what its run was declared under.
+    suite_rel = (manifest.get('suite_file') or
+                 f'{d.suites_dir.relative_to(d.root).as_posix()}/{manifest["suite_id"]}.yaml')
+    suite_url = blob_url(d, suite_rel)
+    run_identity = run_identity_lines(row_names, d, deps, external, vendor)
+    # How the numbers were produced, folded under the legend: the verification the run passed, the
+    # repeat schedule behind each cell, and where its per-start ratios are. A reader who wants the
+    # tables does not have to scroll past it, and the paragraph is still one click away rather than
+    # on another page. A verify the run narrowed stays visible above the tables (`narrowed_note`),
+    # because it changes what the page may claim.
+    method = (
+        verify_note.splitlines() + [""] * bool(cross_verify_lines) + cross_verify_lines
+        if not v2 else [
+            ('Every verified cell matches a successful verification census, including operation '
+             'variants.' if narrowed_n or timed_only_threads else
+             'Every timed cell matches a successful verification census, including operation variants.'),
+            *cross_verify_lines,
+            f"Each process retains {manifest['timing_policy']['repetitions']} chronological calls; "
+            f"{manifest['run_spec']['aa']} complete process sets were declared"
+            + (f", {manifest['run_spec']['aa'] * len(manifest['run_spec']['populations']) * len(manifest['threads']['counts']) - len(manifest['failed_cells'])} of "
+               f"{manifest['run_spec']['aa'] * len(manifest['run_spec']['populations']) * len(manifest['threads']['counts'])} "
+               f"process runs are recorded (the rest FAILED)." if manifest.get('failed_cells')
+               else " and recorded."),
+            spread_guide_text(best, within),
+        ]) + [
+        'Per-start ratios and every chronological sample are in the run directory named at the '
+        'top of this page (`run*.csv`).',
+        f'How a cell, its `±`/`W` and its `vs` marks are decided, and what they cannot show: '
+        f'[measurement scope]({scope_url(manifest)}).',
+    ]
+    # The page opens with the run's identity and then its numbers: the method is one fold under the
+    # legend, and the conditions and the provenance are folded at the end (`conditions`), so
+    # neither stands between the title and the first table.
     out = [
         f"# `{manifest['suite_id']}` on `{manifest['target_profile']}`",
         "",
         *([f"> **{len(manifest['failed_cells'])} cell(s) FAILED in this run** - see the table of failed "
            f"cells below; they are not `n/a`.", ""] if manifest.get("failed_cells") else []),
-        f"- {report['library_label']}: `{library['commit']}`"
-        + (" **(dirty)**" if library["dirty"] else ""),
-        # A campaign that records a baseline says so above its tables: a page naming one
-        # revision of a two-library comparison cannot be read as a one-variable result.
-        *([f"- {report['library_version_label']}: `{library['version'] or '-'}`"]
-          if report.get("library_version_label") else []),
+        "## Summary",
+        "",
+        *summary_lines(manifest, report, library, vendor),
+        "",
+        "## Charts",
+        "",
+        *chart_lines(d, manifest),
+        "",
+        "## Results",
+        "",
+        *legend_lines(manifest, report, min_ratio),
+        "",
+        *(narrowed_note + [""] if narrowed_note else []),
+        "<details markdown=\"1\">",
+        "<summary>How these numbers were verified, and what their spread means</summary>",
+        "",
+        *method,
+        "</details>",
+        "",
+    ]
+    # Everything below is folded at the end under "Measurement conditions and provenance": the
+    # build, the harness, the guards, the hardware, and the run's own notes.
+    conditions = [
         *([f"- {report['upstream_label']}: `{upstream.get('commit') or '-'}`"
            + (" **(dirty)**" if upstream.get("dirty") else ""),
            f"- {report['upstream_ref_label']}: `{upstream.get('ref') or '-'}` / "
            f"`{upstream.get('version') or '-'}`"]
           if report.get("upstream_label") else []),
-        f"- features: `{', '.join(library['features']) or 'default'}`",
         *([f"- {report['provider_label']}: " + "; ".join(provider_text(p) for p in deps)] if deps else []),
         *(["- external providers: " + "; ".join(provider_text(p) for p in external)] if external else []),
         *([f"- external collector: `{manifest['collector']['name']}` (`{' '.join(manifest['collector']['command'])}`)"
@@ -714,11 +922,6 @@ def render(manifest, suite, rows, run_dir):
         f"- {report['harness_label']}: `{manifest['harness']['commit']}`",
         *([f"- toolkit commit: `{manifest['toolkit']['commit']}`",
            f"- measured binary SHA-256: `{manifest['binary']['sha256']}`"] if v2 else []),
-        f"- hardware profile: `{manifest['target_profile']}`",
-        f"- host role: `{(manifest.get('host') or {}).get('role', 'development')}`"
-        + (" — **provisional**: recorded on a development host, superseded by the measurement"
-           " host's dataset" if (manifest.get('host') or {}).get('role', 'development') != 'measurement'
-           else " — published dataset host"),
         *(["- CPU affinity: **unpinned** (the profile declares `pinned: false`): no CPU set, observer "
            "split or idle gate applied, so compare these cells only with other runs of this profile, "
            "never with a pinned profile's"] if manifest["threads"].get("pinned") is False else []),
@@ -726,7 +929,6 @@ def render(manifest, suite, rows, run_dir):
            f"measured cores, recorder affinity `{manifest['threads']['observer'].get('affinity') or '-'}`; "
            f"the observer audit was not run, so compare these cells only with runs recorded the "
            f"same way"] if caveat else []),
-        f"- timestamp: `{manifest['timestamp']}`",
         f"- timing policy: v{manifest['timing_policy']['version']}, "
         f"{manifest['timing_policy']['statistic']} of {manifest['timing_policy']['repetitions']} reps, "
         f"priming {manifest['timing_policy']['minimum_untimed_priming_ms']} ms "
@@ -743,46 +945,15 @@ def render(manifest, suite, rows, run_dir):
         *harness_env_line(manifest),
         f"- raw data: `{run_dir.relative_to(d.root)}/`",
         "",
-        "## What was measured",
+        "**What was measured**",
         "",
-        f"- **Workload** — {suite['workloads']['description']}",
-        f"  Source: {suite['workloads']['source']}",
-    ]
-    for spot in suite["workloads"].get("known_blind_spots", []):
-        out.append(f"  Known blind spot: {spot}")
-    out += ["- **Rows** — one row per engine in every table below:"]
-    for engine in row_names:
-        doc = suite["engines_doc"].get(engine) or suite["engines_doc"].get(d.canonical_engine(engine))
-        if doc is None:
-            out.append(f"  - `{engine}` — (undocumented in the suite declaration)")
-            continue
-        out.append(f"  - `{engine}` — {doc['summary']}")
-        out.append(f"    Identity: {doc['identity']}")
-        if doc.get("caveat"):
-            out.append(f"    Caveat: {doc['caveat']}")
-        if provider_of(engine) in d.measured_providers and deps:
-            own = [p for p in deps if same_name(p["name"], provider_of(engine))]
-            out.append("    As measured: " + "; ".join(provider_text(p) for p in (own or deps)))
-        if provider_of(engine) in d.external_providers:
-            own = [p for p in external if same_name(p["name"], provider_of(engine))]
-            if own:
-                out.append("    As measured: " + "; ".join(provider_text(p) for p in own))
-        if engine == f"lapack-{vendor.get('name')}":
-            # From the identity the harness read out of the library it linked, never from the arm
-            # that was requested.
-            parts = [f"linked {vendor.get('linkage', '?')}", str(vendor.get("name"))]
-            if vendor.get("version"):
-                parts[-1] += f" {vendor['version']}"
-            parts.append(f"kernel dispatched to `{vendor['corename']}`" if vendor.get("corename")
-                         else "kernel not reported by the vendor")
-            if vendor.get("parallel"):
-                parts.append(f"{vendor['parallel']} threading")
-            if vendor.get("config"):
-                parts.append(f"config `{vendor['config']}`")
-            out.append("    As measured: " + "; ".join(parts))
-    out += [
+        f"The `{suite['workloads'].get('name') or manifest['suite_id']}` workload, declared in "
+        f"`{suite_rel}`" + (f" ([declaration]({suite_url}))" if suite_url else '')
+        + ": its blind spots and the notes for each engine row live there, once, rather than being "
+        "repeated on every page. The lines below are what this run itself recorded.",
+        *[f"- `{engine}` as built in this run: {text}" for engine, text in run_identity],
         "",
-        "## Hardware",
+        "**Hardware**",
         "",
         f"- CPU: `{manifest['host']['cpu']}`",
         f"- logical CPUs: `{manifest['host']['logical_cpus']}`",
@@ -795,191 +966,191 @@ def render(manifest, suite, rows, run_dir):
                                                       key=lambda kv: int(kv[0]))),
         *allocation_lines(manifest, run_dir, allocation_record),
         *frequency_lines(manifest),
-        "",
-        *(narrowed_note + [""] * bool(narrowed_note)
-          + cross_verify_lines + [""] * bool(cross_verify_lines)
-          + verify_note.splitlines() if not v2 else [
-            ('Every verified cell matches a successful verification census, including operation '
-             'variants.' if narrowed_n or timed_only_threads else
-             'Every timed cell matches a successful verification census, including operation variants.'),
-            *narrowed_note,
-            *cross_verify_lines,
-            'Each cell is median of process medians ± sample SD of those medians; W is the median',
-            'within-process sample SD. All values are milliseconds. These are descriptive spreads,',
-            'not confidence intervals. The between-process spread includes the rotating-order schedule.',
-            f"Each process retains {manifest['timing_policy']['repetitions']} chronological calls; "
-            f"{manifest['run_spec']['aa']} complete process sets were declared"
-            + (f", {manifest['run_spec']['aa'] * len(manifest['run_spec']['populations']) * len(manifest['threads']['counts']) - len(manifest['failed_cells'])} of "
-               f"{manifest['run_spec']['aa'] * len(manifest['run_spec']['populations']) * len(manifest['threads']['counts'])} "
-               f"process runs are recorded (the rest FAILED)." if manifest.get('failed_cells')
-               else " and recorded."),
-            spread_guide_text(best, within),
-            *( [] if not report.get('verdicts', True) else [
-                f"The `vs {row_label(row_names[0], report)}` column is the rotation-averaged ratio",
-                f"exp(mean over starts of log(engine median / {row_label(row_names[0], report)} median)),",
-                "with the per-start ratios beside it: `R > 1`",
-                'means the engine was slower than that first-declared row in that start. It removes a',
-                'row-position',
-                'effect only under one position effect shared by the engines and stable across starts,',
-                'and only where every declared engine has a measured row (`*` marks a cell where one has',
-            ]),
-            'no row, so no ratio there is position-balanced). `!` marks a cell where some engine\'s own',
-            'per-start median range exceeds 5% of its median, and `p` a balanced cell whose estimated',
-            'position-effect ratio exceeds 1.05. Flagged cells are retained, not discarded; the',
-            'between-start variation can exceed the difference being compared.',
-            *( [] if not report.get('verdicts', True) else [
-                'The `vs` columns mark only differences larger than the spread this run recorded for those',
-                'two rows (combined between-start SD, floored at 5%), larger than the sum of the two rows\' `±`,',
-                'larger than each compared row\'s `W` and between-start range (max - min of the per-start',
-                'medians in the run CSVs, the magnitude behind `!` and `p`), always with the measured',
-                'library as the subject:',
-                '`🔵 <row> X faster than <row>` / `🔴 <row> X slower than <row>` '
-                '(the subject is the first column of the table, the compared row is named in',
-                'the cell, not only in the column header), `·` inside the band, within the rows\' `±` or',
-                'either compared row\'s between-start range, `?` a row\'s `W` is as large as the difference',
-                '(not evidence either way; rerun the cell), `(marginal: …)` a verdict whose largest',
-                f'spread is at least {MARGINAL:.0%} of its difference, `-` that row is not',
-                'measured in this arm. `notes` carries the cell warnings (`*` a declared row has no measurement,',
-            ]),
-
-            '`!` between-start range over 5%, `p` position effect over 5%, dispatch-dominated means the',
-            'row is under 20 us so 4T/8T pay thread-region start-up). Per-start ratios and every',
-            'chronological sample are in the run directory named at the top of this page (`run*.csv`).',
-            'These describe the recorded revisions; they are not a regression claim.',
-            *([f'Below the timing baseline (see the header) `·` also means a ratio within {min_ratio:.2f}×.']
-              if report.get('verdicts', True) and min_ratio > 1 else []),
-        ]),
-        "",
     ]
-    out += failed_cells_lines(manifest)
-    stubbed = set()
+    # One folded block per (family, dtype, order): a reader opens the family and the arithmetic
+    # they came for, and the thread budgets of one family sit side by side as columns, so a single
+    # row can be read across the budgets the run measured instead of hunting for a later table.
+    tables = []
+    folds = {}
+    notes = []
+    stubbed, noted = set(), set()
+    verdicts_on = bool(report.get("verdicts", True))
+    subject = (report.get('subject') or row_label(row_names[0], report))
+    # The columns each thread budget contributes after the row values: one verdict per compared
+    # row, the verification, and the notes that explain the cell's warnings.
+    extra = ((len(row_names) - 1 if verdicts_on else 0) + (1 if has_cross_verify else 0)
+             + (1 if v2 else 0))
+
+    def cell_group(regime, case, dtype, axis_values, threads):
+        """One thread budget's cells for one case, in the order the header names the columns."""
+        key = (regime, case, dtype, *axis_values, threads)
+        measured = best.get(key) or {}
+        cells = []
+        for engine in row_names:
+            times = measured.get(engine, [])
+            if times and v2:
+                cells.append(f"{statistics.median(times):.6g} ± {statistics.stdev(times):.6g} "
+                             f"(W {statistics.median(within[key][engine]):.6g})")
+            else:
+                cells.append(f"{min(times):.4f}" if times else "-")
+        if not v2:
+            if has_cross_verify:
+                cells.append(cell_verification_text(cross_verify_cells.get(key)))
+            return cells
+        if not measured:
+            # Not measured at this budget: the cell says so rather than pretending the shape had
+            # no comparison, and no note is invented for a case that has no rows at all.
+            return cells + [''] * extra
+        balanced, between, position = cell_statistics(series, key, row_names)
+        forks = measured.get(row_names[0]) or []
+        fork_us = statistics.median(forks) if forks else None
+        if verdicts_on:
+            verdicts = comparison_verdict(best, within, key, row_names, min_ratio)
+            for engine in row_names[1:]:
+                cells.append(verdict_text(verdicts.get(engine), fork_us,
+                                          row_label(engine, report), subject))
+        if has_cross_verify:
+            entry = cross_verify_cells.get(key)
+            if entry is None and " [" in case:
+                entry = cross_verify_cells.get(
+                    (regime, case.split(" [", 1)[0], dtype, *axis_values, threads))
+            cells.append(cell_verification_text(entry))
+        warnings = []
+        if not balanced:
+            warnings.append('`*` one row has no measurement here')
+        if between > 0.05:
+            warnings.append('`!` between-start range over 5%')
+        if position and position > 1.05:
+            warnings.append('`p` position effect over 5%')
+        if fork_us is not None and fork_us < DISPATCH_US:
+            warnings.append('dispatch-dominated (row under 20 us)')
+        cells.append('; '.join(warnings) if warnings else '')
+        return cells
+
     for population in manifest["run_spec"]["populations"]:
         regime = population["regime"]
         # A regime can carry more than one population (two shape grids cannot share one), and
         # both are labelled with the same regime in the CSV, so the cases are narrowed to this
         # population's families rather than to the whole regime.
-        families = set(population["families"])
         # A declared axis is taken from what the run recorded; a manifest that predates the
         # axis still gets its tables split by what its rows actually carry, so two values of
         # an axis are never pooled into one table.
         axis_values_lists = [(manifest["run_spec"].get(axis) or sorted({row[axis] for row in rows}))
                              for axis in axes]
+        counts = manifest["threads"]["counts"]
         for dtype in manifest["run_spec"]["dtypes"]:
             for axis_values in itertools.product(*axis_values_lists):
-                for threads in manifest["threads"]["counts"]:
-                    section = ", ".join([regime, dtype]
-                                        + [f"{v} {a}" for v, a in zip(axis_values, axes)]
-                                        + [f"{threads}T"])
-                    head = 3 + len(axis_values)
-                    cases = sorted({k[1] for k in best
-                                    if k[0] == regime and k[2] == dtype
-                                    and k[3:head] == axis_values and k[head] == threads
-                                    and k[1].split("/")[0] in families})
+                head = 3 + len(axis_values)
+                # The order axis is what a page is folded by: it is the variant a reader chooses
+                # between, so it labels the fold rather than repeating in every heading inside it.
+                order = axis_values[axes.index('order')] if 'order' in axes else None
+                by_family = {}
+                for family in population["families"]:
+                    by_family[family] = {}
+                    for threads in counts:
+                        by_family[family][threads] = sorted({
+                            k[1] for k in best
+                            if k[0] == regime and k[2] == dtype
+                            and k[3:head] == axis_values and k[head] == threads
+                            and k[1].split("/")[0] == family})
+                for threads in counts:
+                    # Every process set of this group failed: no table would be drawn for any of
+                    # its families, and an absent section reads as "not measured".
+                    if any(by_family[f][threads] for f in by_family):
+                        continue
+                    if (regime, threads) in stubbed or (regime, threads) not in thin_groups(manifest):
+                        continue
+                    stubbed.add((regime, threads))
                     broke = [c for c in manifest.get("failed_cells") or []
                              if c["regime"] == regime and c["threads"] == threads]
-                    if not cases and (regime, threads) in thin_groups(manifest) and (regime, threads) not in stubbed:
-                        stubbed.add((regime, threads))
-                        # Every process set of this group failed: no table would be drawn, and an
-                        # absent section reads as "not measured".
-                        out += [f"## {regime}, {threads}T - FAILED", "",
-                                f"No numbers are published for this group: {len(broke)} of its "
-                                f"{manifest['run_spec']['aa']} process sets failed, and fewer than two "
-                                f"survived (a cell needs two to have a between-process spread). Any "
-                                f"surviving set is in the run's CSVs. See the failed-cells table.", ""]
+                    tables += [f"## {regime}, {threads}T - FAILED", "",
+                               f"No numbers are published for this group: {len(broke)} of its "
+                               f"{manifest['run_spec']['aa']} process sets failed, and fewer than two "
+                               f"survived (a cell needs two to have a between-process spread). Any "
+                               f"surviving set is in the run's CSVs. See the failed-cells table below.",
+                               ""]
+                for family in population["families"]:
+                    by_thread = by_family[family]
+                    cases = sorted(set().union(*by_thread.values()))
                     if not cases:
                         continue
-                    out.append(f"## {section} "
-                               f"(CPU {manifest['threads']['cpu_sets'].get(str(threads), '?')}"
-                               f"{allocation_tag(manifest, threads, allocation_record)})")
-                    out.append("")
-                    if broke:
-                        out += [f"**Incomplete: process set(s) "
-                                f"{', '.join(str(c['repeat']) for c in broke)} of this group FAILED "
-                                f"(see the failed-cells table); these numbers come from the surviving "
-                                f"process sets only" + ("; its row rotation is incomplete, so the `vs` "
-                                "ratios no longer remove a row-position effect" if v2 else "") + ".**", ""]
-                    # v2 drops the raw ratio column - the per-start ratios and every chronological
-                    # sample are in the run's own CSVs - and keeps one verdict column per other row
-                    # plus a separate notes column for the cell's warnings.
-                    # A campaign whose rows are two modes of one library carries no verdict: a
-                    # ratio between two schedules of the same code is not a comparison between
-                    # implementations, and a column of coloured ratios invites it to be read as one.
-                    verdicts_on = bool(report.get("verdicts", True))
-                    if has_cross_verify:
-                        out.append("| case | " + " | ".join(f"{row_label(e, report)} (ms)" for e in row_names) + " |"
-                                   + ("" if not v2 or not verdicts_on
-                                      else "".join(f" vs `{row_label(e, report)}` |" for e in row_names[1:]))
-                                   + " verify |"
-                                   + (" notes |" if v2 else ""))
-                        columns = (1 + len(row_names)
-                                   + (len(row_names) - 1 if v2 and verdicts_on else 0)
-                                   + (2 if v2 else 1))
-                    else:
-                        out.append("| case | " + " | ".join(f"{row_label(e, report)} (ms)" for e in row_names) + " |"
-                                   + ("" if not v2 or not verdicts_on
-                                      else "".join(f" vs `{row_label(e, report)}` |" for e in row_names[1:]))
-                                   + (" notes |" if v2 else " |"))
-                        columns = (len(row_names) + (2 if not v2
-                                                     else (2 + len(row_names) - 1 if verdicts_on else 1)))
-                    out.append("|" + "---|" * columns)
-                    subject = (report.get('subject')
-                               or row_label(row_names[0], report))
+                    heading = ", ".join([regime] + [f"{v} {a}" for v, a in zip(axis_values, axes)
+                                                    if a != 'order'])
+                    block = folds.setdefault((family, dtype, order), [])
+                    block += [f"### {family}, {heading}", ""]
+                    # The CPU set each budget ran on is part of the table's own conditions: a
+                    # thread count without the cores it was given is not a comparable column.
+                    block += ["Threads: " + ", ".join(
+                        f"`{t}T` (CPU {manifest['threads']['cpu_sets'].get(str(t), '?')}"
+                        f"{allocation_tag(manifest, t, allocation_record)})" for t in counts), ""]
+                    for threads in counts:
+                        broke = [c for c in manifest.get("failed_cells") or []
+                                 if c["regime"] == regime and c["threads"] == threads]
+                        if not broke:
+                            continue
+                        # A lost process set is stated next to the numbers it costs, and the
+                        # column names the budget it belongs to.
+                        label = f"{threads}T: " if len(counts) > 1 else ""
+                        block += [f"**{label}Incomplete: process set(s) "
+                                  f"{', '.join(str(c['repeat']) for c in broke)} of this group FAILED "
+                                  f"(see the failed-cells table); these numbers come from the surviving "
+                                  f"process sets only"
+                                  + ("; its row rotation is incomplete, so the `vs` ratios no longer "
+                                     "remove a row-position effect" if v2 else "") + ".**", ""]
+                    labels = []
+                    for threads in counts:
+                        suffix = f" {threads}T" if len(counts) > 1 else ""
+                        for engine in row_names:
+                            # v1 records the minimum of its repeats; v2 the between-process median
+                            # of process medians and its spread.
+                            labels.append(f"{row_label(engine, report)}{suffix or ' (ms)'}")
+                        # v2 drops the raw ratio column - the per-start ratios and every
+                        # chronological sample are in the run's own CSVs - and keeps one verdict
+                        # column per other row plus a separate notes column for the cell's warnings.
+                        # A campaign whose rows are two modes of one library carries no verdict: a
+                        # ratio between two schedules of the same code is not a comparison between
+                        # implementations, and a column of coloured ratios invites it to be read
+                        # as one.
+                        if v2 and verdicts_on:
+                            for engine in row_names[1:]:
+                                labels.append(f"vs `{row_label(engine, report)}`{suffix or ''}")
+                        if has_cross_verify:
+                            labels.append(f"verify{suffix or ''}")
+                        if v2:
+                            labels.append(f"notes{suffix or ''}")
+                    block += ["| case | " + " | ".join(labels) + " |",
+                              "|" + "---|" * (len(labels) + 1)]
                     for case in cases:
                         cells = []
-                        key = (regime, case, dtype, *axis_values, threads)
-                        for engine in row_names:
-                            times = best.get(key, {}).get(engine, [])
-                            if times and v2:
-                                cells.append(f"{statistics.median(times):.6g} ± {statistics.stdev(times):.6g} "
-                                             f"(W {statistics.median(within[key][engine]):.6g})")
-                            else:
-                                cells.append(f"{min(times):.4f}" if times else "-")
-                        if v2:
-                            balanced, between, position = cell_statistics(series, key, row_names)
-                            forks = best.get(key, {}).get(row_names[0]) or []
-                            fork_us = statistics.median(forks) if forks else None
-                            if verdicts_on:
-                                verdicts = comparison_verdict(best, within, key, row_names, min_ratio)
-                                for engine in row_names[1:]:
-                                    cells.append(verdict_text(
-                                        verdicts.get(engine), fork_us, row_label(engine, report), subject))
-                            if has_cross_verify:
-                                v_entry = cross_verify_cells.get(key)
-                                if v_entry is None and " [" in case:
-                                    v_entry = cross_verify_cells.get(
-                                        (regime, case.split(" [", 1)[0], dtype, *axis_values, threads))
-                                cells.append(cell_verification_text(v_entry))
-                            notes = []
-                            if not balanced:
-                                notes.append('`*` one row has no measurement here')
-                            if between > 0.05:
-                                notes.append('`!` between-start range over 5%')
-                            if position and position > 1.05:
-                                notes.append('`p` position effect over 5%')
-                            if fork_us is not None and fork_us < DISPATCH_US:
-                                notes.append('dispatch-dominated (row under 20 us)')
-                            cells.append('; '.join(notes) if notes else '')
-                        elif has_cross_verify:
-                            cells.append(cell_verification_text(cross_verify_cells.get(key)))
-                        out.append(f"| `{case}` | " + " | ".join(cells) + " |")
-                    out.append("")
-                    if not population.get("skipped") and threads in [t for (r, t) in skipped
-                                                                     if r == regime]:
-                        cases_skipped = sorted(skipped[(regime, threads)])
-                        out.append(f"Not applicable to these shapes and reported as skipped: "
-                                   f"{', '.join('`' + c + '`' for c in cases_skipped)}.")
-                        out.append("")
+                        for threads in counts:
+                            cells += cell_group(regime, case, dtype, axis_values, threads)
+                        block.append(f"| `{case}` | " + " | ".join(cells) + " |")
+                    block.append("")
         # A run that recorded its skips records them once for the population, and that record is
         # what the page quotes: it is what the harness reported, not a re-reading of its CSVs.
         if population.get("skipped"):
-            out.append(f"Not applicable to this population's shapes and reported as skipped: "
-                       f"{', '.join('`' + c + '`' for c in population['skipped'])}.")
-            out.append("")
+            notes += [f"Not applicable to this population's shapes and reported as skipped: "
+                      f"{', '.join('`' + c + '`' for c in population['skipped'])}.", ""]
+        for (r, t) in sorted(skipped, key=lambda rt: (rt[0], rt[1])):
+            if r != regime or (regime, t) in noted or population.get("skipped"):
+                continue
+            noted.add((regime, t))
+            label = f"{t}T: " if len(counts) > 1 else ""
+            notes += [f"{label}Not applicable to these shapes and reported as skipped: "
+                      f"{', '.join('`' + c + '`' for c in sorted(skipped[(regime, t)]))}.", ""]
+    # The folds: f64 and forward order open, because they are what the run exists to report; the
+    # other variants are one click away rather than three tables down.
+    for (family, dtype, order), block in folds.items():
+        summary = f"<code>{family}</code>: {dtype}" + (f", {order} order" if order else '')
+        opened = ' open' if dtype == 'f64' and order in (None, 'f') else ''
+        tables += [f"<details{opened} markdown=\"1\">", f"<summary>{summary}</summary>", "",
+                   *block, "</details>", ""]
+    tables += notes
+    tables += failed_cells_lines(manifest)
     if v2:
-        out.append('Repeated process sets describe observed repeatability under the recorded order '
+        tables += ['Repeated process sets describe observed repeatability under the recorded order '
                    'schedule; they are not a paired baseline/candidate experiment and do not '
-                   'establish equal performance between engines.')
-        out.append('')
+                   'establish equal performance between engines.', '']
     elif manifest["run_spec"]["aa"] > 1:
         spreads = []
         for key, per_row in best.items():
@@ -987,15 +1158,22 @@ def render(manifest, suite, rows, run_dir):
                 if len(times) > 1 and min(times) > 0:
                     spreads.append(max(times) / min(times))
         if spreads:
-            out.append(f"A/A across {manifest['run_spec']['aa']} complete set repeats: "
-                       f"median max/min {statistics.median(spreads):.3f}, "
-                       f"worst {max(spreads):.3f}. A comparison is made from paired repeats, "
-                       f"not from one table read twice.")
-            out.append("")
+            tables.append(f"A/A across {manifest['run_spec']['aa']} complete set repeats: "
+                          f"median max/min {statistics.median(spreads):.3f}, "
+                          f"worst {max(spreads):.3f}. A comparison is made from paired repeats, "
+                          f"not from one table read twice.")
+            tables.append("")
     else:
-        out.append("This run made a single complete set, so it carries no A/A: it is a scan, "
-                   "not a paired comparison.")
-        out.append("")
+        tables.append("This run made a single complete set, so it carries no A/A: it is a scan, "
+                      "not a paired comparison.")
+        tables.append("")
+    out += tables
+    # The conditions, the provenance and the method come after the numbers: a reader who needs
+    # them wants them at the end of the page, not between its title and its first table.
+    out += ["## Measurement conditions and provenance", "",
+            "<details markdown=\"1\">",
+            "<summary>What this run measured, how, and on what hardware</summary>",
+            "", *conditions, "</details>", ""]
     return "\n".join(out).rstrip("\n") + "\n"
 
 
@@ -1115,3 +1293,4 @@ def main(argv=None, root=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+
