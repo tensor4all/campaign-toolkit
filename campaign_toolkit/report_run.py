@@ -30,7 +30,7 @@ import sys
 
 import yaml
 
-from . import allocation, descriptor
+from . import allocation, descriptor, quiet_cell
 from .campaign import below_timing_baseline, case_dims, load, page_relative, provider_of, same_name
 
 
@@ -500,6 +500,21 @@ def frequency_lines(manifest):
         out.append("  - **This run measured a row below its profile's `min_freq_khz`; it is not "
                    "published.**")
     return out
+
+
+def quiet_cell_lines(manifest, run_dir=None):
+    """One summary line for the Slurm job-side quiet-cell harness, or `[]` when unused.
+
+    Reads `manifest['quiet_cell']` first and falls back to `quiet.json` beside `run.yaml`,
+    so both `record_run`-integrated runs and runs wrapped externally by `scripts/bench_ram.sh`
+    surface their RAM-staging and service stop/restore state in one line on the page.
+    """
+    record = manifest.get("quiet_cell")
+    if not record and run_dir is not None:
+        record = quiet_cell.read_sidecar(run_dir)
+    if not record:
+        return []
+    return [quiet_cell.format_report_line(record)]
 
 
 def cross_verification_lines(manifest):
@@ -977,6 +992,7 @@ def render(manifest, suite, rows, run_dir):
             "recorder's own load from foreign load" if caveat else "")
          if 'idle_window_seconds' in manifest['guards']
          else "- guards: none, no idle gate applied"),
+        *quiet_cell_lines(manifest, run_dir),
         f"- command: `{manifest['command']}`",
         *harness_env_line(manifest),
         f"- raw data: `{run_dir.relative_to(d.root)}/`",
