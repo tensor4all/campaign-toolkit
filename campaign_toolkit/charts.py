@@ -341,7 +341,11 @@ def xy_panel(title, x_axis, y_axis, series):
 
 
 def short_label(label, limit=CASE_LABEL_CHARS):
-    """A label cut in the middle, so both its start (the case) and its end (the dtype) stay."""
+    """A label cut in the middle, so both its start (the case) and its end stay.
+
+    The end is the dtype on a single-row dot plot, and the order/`case_axis` token once
+    `_strip_shared_dtype` has factored a shared dtype out into the subtitle (the multi-row case).
+    """
     if len(label) <= limit:
         return label
     head = (limit - 1) * 3 // 5

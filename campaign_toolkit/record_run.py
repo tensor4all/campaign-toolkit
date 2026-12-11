@@ -982,14 +982,17 @@ def parse_verify_arm_overrides(items):
 
 
 def resolve_verify_arm_plan(suite, overrides, root):
-    """Resolve `suite.verify.arms` + CLI overrides into `(arm_plan, full_tensor_below, key)` or None.
+    """Resolve `suite.verify.arms` + CLI overrides into `(arm_plan, full_tensor_below, key, checked)`
+    or None.
 
     Returns None when `suite.verify.arms` is absent or declares at most one arm and no
     `--verify-arm` override was passed; passing `--verify-arm` against an undeclared name or a
     single-arm declaration is refused via `sys.exit`. For two or more arms, pre-checks that every
     declared/overridden arm source exists, contains `verify-*.csv` files, and is distinct across
     arms before building or running `verify`, then returns `[(arm_name, path_or_None), ...]` with
-    this run's own arm (`None`) first so `verification.arms[0]` is the recorded arm.
+    this run's own arm (`None`) first so `verification.arms[0]` is the recorded arm. `checked` is
+    that pre-check's `{arm_name: [Path, ...]}`, which the comparison passes back so the same
+    sources are not globbed and resolved a second time.
     """
     verify_cfg = suite.get("verify") or {}
     declared = list(verify_cfg.get("arms") or [])
@@ -1029,14 +1032,15 @@ def resolve_verify_arm_plan(suite, overrides, root):
     # Fail fast before link preflight, build, or verify if any pre-existing arm source is missing,
     # empty, a broken symlink, or points to the same verify CSV as another arm.
     provided = {name: src for name, src in plan if src is not None}
+    checked = {}
     if provided:
         try:
-            diagnostics.check_arm_sources(provided)
+            checked = diagnostics.check_arm_sources(provided)
         except ValueError as exc:
             sys.exit(f"ERROR: cross-implementation verification plan refused: {exc}")
     full_tensor_below = int(verify_cfg.get("full_tensor_below", 0))
     verify_key = tuple(verify_cfg.get("key") or diagnostics.KEY)
-    return plan, full_tensor_below, verify_key
+    return plan, full_tensor_below, verify_key, checked
 
 
 def covers_declared_engines(engines, suite, arm, collector=None) -> bool:
@@ -1473,7 +1477,7 @@ def main(argv=None, root=None):
     # duplicate cell aborts the run before any timing pass and publishes nothing.
     cross_verification = None
     if cross_arm:
-        arm_plan, full_tensor_below, verify_key = verify_arm_plan
+        arm_plan, full_tensor_below, verify_key, checked = verify_arm_plan
         arm_sources = {
             arm_name: ([run_dir / name for name in verification_files] if src is None else src)
             for arm_name, src in arm_plan
@@ -1486,6 +1490,7 @@ def main(argv=None, root=None):
                 full_tensor_below=full_tensor_below,
                 rtol=diagnostics.FULL_RTOL,
                 atol=diagnostics.FULL_ATOL,
+                prechecked=checked,
             )
         except ValueError as exc:
             lock.close()
@@ -1520,6 +1525,7 @@ def main(argv=None, root=None):
 
     # 2. timing, one CSV per (repeat, population, threads).
     failed_cells = []
+    unannotated_csvs = []
     frequency_rows = {}
     sampling_interval = None
     row_sample_columns = d.row_sample_columns
@@ -1603,17 +1609,25 @@ def main(argv=None, root=None):
                     row["samples"].append(sample_file.name)
                     row["_samples"].extend(sampler.samples)
                     cell_csv = run_dir / f"{stem}.csv"
-                    if (any(row_sample_columns.get(k) for k in frequency.SAMPLE_STATS)
+                    # `frequency.wanted_columns` is the same declaration `annotate_csv` reads, so
+                    # the two cannot drift. A skip is collected and reported once (below): a
+                    # systematic problem would otherwise print one warning per cell.
+                    if (frequency.wanted_columns(row_sample_columns)
                             and not frequency.annotate_csv(cell_csv, cell_frequency, row_sample_columns)):
-                        print(f"WARNING: skipped row-sample annotation for {cell_csv.name} "
-                              f"(empty or ragged CSV); declared row_samples.columns were not added",
-                              file=sys.stderr)
+                        unannotated_csvs.append(cell_csv.name)
         moved = sources_moved()
         if moved:
             for source, why in moved:
                 print(f'ERROR: recording stopped after process set {rep}: {source}: {why}',
                       file=sys.stderr)
             sys.exit(1)
+
+    # A skipped annotation keeps the cell (an unannotated CSV is still a measurement), but it is
+    # said once and names every CSV that got no declared columns.
+    if unannotated_csvs:
+        print(f"WARNING: skipped row-sample annotation for {len(unannotated_csvs)} cell CSV(s) "
+              f"(missing, empty or ragged); declared row_samples.columns were not added: "
+              + ", ".join(sorted(set(unannotated_csvs))), file=sys.stderr)
 
     # The bound (#163): one failed cell is a hole, recorded and carried on the page; when *every*
     # timing cell of the run failed there is nothing to publish and the cause is the build or the

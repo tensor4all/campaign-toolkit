@@ -46,7 +46,10 @@ threads` by default) and reports, per cell, `status` (in one file only, or not `
 or the name of every value that disagrees. A file whose header lacks a key column, or that has
 two rows for one cell, is refused: either would merge distinct cells and lose their disagreements.
 Comparing a file against itself (identical path, symlink, or hardlink) is also refused; `compare_arms`
-enforces the same distinct-source rule across all arms' `verify-*.csv` files and full-tensor dumps.
+enforces the same rule across all arms' `verify-*.csv` files, and refuses a full-tensor dump two
+arms share for each cell it actually reads (see the identical-source refusal below). A path that
+does not exist is not refused by `compare_csvs` itself: the read raises `FileNotFoundError`, and
+`compare_arms`, which validates its arm sources first, refuses a missing one as a `ValueError`.
 
 The constants and the shift are part of the contract: every arm must produce the same `w_i` for
 the same `i`, or the comparison is meaningless. Position matters here precisely because these
@@ -90,8 +93,12 @@ multi-arm suite. Three hard failures guard this contract:
   declared in `suite.verify.arms` or when `suite.verify.arms` declares at most one arm (passing an
   override on a single-arm suite fails instead of being ignored). Every declared `verify_dir` and
   `--verify-arm` path is also checked at plan resolution before building or running `verify`.
-* **Identical-source refusal:** `compare_csvs` and `compare_arms` refuse when two arms resolve to
-  the same `verify-*.csv` file or the same full-tensor dump file (same path, symlink, or hardlink).
+* **Identical-source refusal:** `compare_csvs` refuses a file against itself (same path, symlink,
+  or hardlink), and `compare_arms` refuses two arms whose `verify-*.csv` files resolve to one file
+  (same path, symlink, or hardlink). Two arms sharing one **full-tensor dump** are refused only
+  where that dump is read: the dump identity check runs per cell that takes the full-tensor path
+  (`full_tensor_below > 0`, both rows `ok`, both `tensor_file`s resolvable), so arms that name one
+  dump under `full_tensor_below: 0` are compared under `scalars` and are not refused.
 * **`full_tensor:unknown_size` and the `output_elements` escape hatch:** `compare_arms` derives a
   cell's element count from an explicit `output_elements` column in `verify-*.csv` if present, else
   `m * n * batch` (`batch` defaulting to `1`). When `full_tensor_below > 0` and neither is

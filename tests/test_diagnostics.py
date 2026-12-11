@@ -352,6 +352,65 @@ class DiagnosticsTest(unittest.TestCase):
             self.assertIs(rec_len['ok'], False)
             self.assertEqual(rec_len['cells'][0]['problems'], ['full_tensor:length'])
 
+    def test_a_shared_tensor_dump_is_refused_only_on_the_full_tensor_path(self):
+        # #132 note 1: the docs and `compare_arms`' docstring say where the dump identity check
+        # runs. Both arms naming one dump passes under `scalars` (no dump is read), and the same
+        # pair is refused once `full_tensor_below` puts the cell on the full-tensor path.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            dir_a = tmp / 'arm_a'
+            dir_a.mkdir()
+            nested = dir_a / 'nested'
+            nested.mkdir()
+            diagnostics.write_tensor(nested / 'out.f64', ARM_A)     # one dump, two arms
+            self.write(dir_a / 'verify-small-1t.csv',
+                       [self.row(ARM_A, tensor_file='nested/out.f64')])
+            self.write(nested / 'verify-small-1t.csv',
+                       [self.row(ARM_A, row='ref', tensor_file='out.f64')])
+            rec = diagnostics.compare_arms({'algo': dir_a, 'ref': nested}, full_tensor_below=0)
+            self.assertIs(rec['ok'], True)
+            self.assertEqual(rec['cells'][0]['comparison'], 'scalars')
+            with self.assertRaisesRegex(ValueError, 'resolve to the same tensor dump'):
+                diagnostics.compare_arms({'algo': dir_a, 'ref': nested}, full_tensor_below=16)
+
+    def test_a_symlink_loop_is_the_same_value_error_as_a_missing_source(self):
+        # #132 note 7: `Path.resolve()` reports a symlink loop as `RuntimeError` before Python 3.13
+        # and as `OSError` after, so a bare resolve() escaped the recorder's `except ValueError`.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            dir_a = tmp / 'arm_a'
+            dir_a.mkdir()
+            self.write(dir_a / 'verify-small-1t.csv', [self.row(ARM_A)])
+            loop = tmp / 'loop'
+            loop.symlink_to(loop)
+            with self.assertRaises(ValueError):
+                diagnostics.check_arm_sources({'algo': loop})
+            with mock.patch.object(pathlib.Path, 'resolve',
+                                   side_effect=RuntimeError('Symlink loop')):
+                with self.assertRaisesRegex(ValueError, 'cannot stat verify CSV'):
+                    diagnostics.check_arm_sources({'algo': dir_a})
+
+    def test_a_prechecked_arm_source_is_not_globbed_and_resolved_again(self):
+        # #132 note 8: the recorder's plan-time pre-check hands its mapping to `compare_arms`, so
+        # the declared arms are normalized once in a run, not twice.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            dir_a, dir_b = tmp / 'arm_a', tmp / 'arm_b'
+            dir_a.mkdir()
+            dir_b.mkdir()
+            self.write(dir_a / 'verify-small-1t.csv', [self.row(ARM_A)])
+            self.write(dir_b / 'verify-small-1t.csv', [self.row(ARM_A, row='ref')])
+            checked = diagnostics.check_arm_sources({'ref': dir_b})
+            once = diagnostics._normalize_arm_paths
+
+            def normalize(name, source):
+                self.assertNotIn(name, checked, f'{name} was normalized a second time')
+                return once(name, source)
+
+            with mock.patch.object(diagnostics, '_normalize_arm_paths', side_effect=normalize):
+                rec = diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, prechecked=checked)
+            self.assertIs(rec['ok'], True)
+
     def test_broken_verify_csv_symlink_raises_value_error_not_file_not_found(self):
         # #129(f): a broken symlink matched by verify-*.csv glob raises ValueError cleanly.
         with tempfile.TemporaryDirectory() as tmp:

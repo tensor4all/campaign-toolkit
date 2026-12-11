@@ -151,6 +151,10 @@ def compare_csvs(path_a, path_b, key=KEY, tolerance=TOLERANCE):
     column, or that has two rows for one cell, is refused with ValueError: either would collapse
     distinct cells into one and silently drop their disagreements. Comparing a file against
     itself is also refused with ValueError.
+
+    A path that does not exist, a broken symlink and a symlink loop are not refused here: the
+    read raises `FileNotFoundError`/`OSError` from the arm source it cannot open. `check_arm_sources`
+    (which `compare_arms` calls) turns those into the ValueError a caller can act on.
     """
     pa, pb = pathlib.Path(path_a), pathlib.Path(path_b)
     if pa.exists() and pb.exists() and pa.samefile(pb):
@@ -270,22 +274,32 @@ def _normalize_arm_paths(arm_name, source):
     return paths
 
 
-def check_arm_sources(arm_paths):
+def check_arm_sources(arm_paths, prechecked=None):
     """Validate that every arm source exists, holds `verify-*.csv` files, and is distinct.
 
     Returns `{arm_name: [Path, ...]}` for the validated arms. Raises ValueError when a path does
     not exist (including a broken symlink), a directory contains no `verify-*.csv` files, a matched
-    `verify-*.csv` entry is a broken symlink or cannot be stat'd, or any two arms resolve to the
-    same `verify-*.csv` file (identical path, symlink, or hardlink).
+    `verify-*.csv` entry is a broken symlink or cannot be stat'd (a symlink loop included), or any
+    two arms resolve to the same `verify-*.csv` file (identical path, symlink, or hardlink). The
+    loop is a `RuntimeError` from `Path.resolve()` before Python 3.13 and an `OSError` after, so
+    both become the one ValueError a caller handles.
+
+    `prechecked` is a mapping this function returned for some of the arms earlier (the recorder's
+    plan-time pre-check, which has to fail before a build): those arms keep the paths resolved then
+    and are not globbed or existence-checked a second time. The cross-arm identity pass still
+    covers every arm, the pre-checked ones included, because that is what refuses one file reached
+    through two arms.
     """
-    normalized = {name: _normalize_arm_paths(name, src) for name, src in arm_paths.items()}
+    prechecked = prechecked or {}
+    normalized = {name: prechecked.get(name) or _normalize_arm_paths(name, src)
+                  for name, src in arm_paths.items()}
     seen_files = {}
     for name, paths in normalized.items():
         for path in paths:
-            resolved = path.resolve()
             try:
+                resolved = path.resolve()
                 st = resolved.stat()
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 raise ValueError(
                     f"arm {name!r}: cannot stat verify CSV {path}: {exc}"
                 ) from exc
@@ -335,7 +349,7 @@ def _resolve_tensor_path(base_dir, rel):
 
 
 def compare_arms(arm_paths, key=KEY, tolerance=TOLERANCE, full_tensor_below=0,
-                 rtol=FULL_RTOL, atol=FULL_ATOL):
+                 rtol=FULL_RTOL, atol=FULL_ATOL, prechecked=None):
     """Compare two or more arms' `verify-*.csv` files cell by cell and return the `verification:` record.
 
     `arm_paths` is an ordered mapping `{arm_name: dir_or_csv_or_list_of_csvs}` with at least two
@@ -346,16 +360,23 @@ def compare_arms(arm_paths, key=KEY, tolerance=TOLERANCE, full_tensor_below=0,
 
     Raises ValueError when fewer than two arms are given, when an arm path or matched
     `verify-*.csv` is missing or a broken symlink, when a file lacks a key column or repeats a
-    cell, or when any two arms resolve to the same `verify-*.csv` file or the same full-tensor
-    dump file (same path, symlink, or hardlink). When `full_tensor_below > 0` and a cell's element
+    cell, or when any two arms resolve to the same `verify-*.csv` file (same path, symlink, or
+    hardlink). A shared full-tensor *dump* is refused only where the dump is read: the identity
+    check runs per cell that takes the full-tensor path (`full_tensor_below > 0`, both rows `ok`,
+    both dumps resolvable), so two arms naming one dump under `full_tensor_below: 0` are compared
+    under `scalars` and pass. When `full_tensor_below > 0` and a cell's element
     count cannot be derived (`m`/`n` blank and no `output_elements` column), the cell fails with
     `full_tensor:unknown_size` instead of silently downgrading to `scalars`.
+
+    `prechecked` is `check_arm_sources`' result for the arms a caller already validated (see
+    there): those arms are not globbed or resolved a second time, but they are still part of the
+    cross-arm identity pass.
     """
     key = tuple(key)
     if not isinstance(arm_paths, dict) or len(arm_paths) < 2:
         raise ValueError("cross-implementation comparison requires at least two arms")
     arm_names = list(arm_paths)
-    normalized = check_arm_sources(arm_paths)
+    normalized = check_arm_sources(arm_paths, prechecked)
     arm_rows = {}
     arm_dirs = {}
     for name, paths in normalized.items():
