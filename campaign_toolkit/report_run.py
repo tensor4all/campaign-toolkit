@@ -608,13 +608,16 @@ def thin_groups(manifest):
 SCOPE_DOC = 'docs/measurement-scope.md'
 
 
-def scope_url(manifest):
-    """Where the measurement-scope document a page links to lives: the toolkit revision the run
-    recorded, so a page never links prose its own toolkit did not have. A manifest without that
-    revision (v1) links `main`, which is where its prose lives now."""
-    commit = str((manifest.get('toolkit') or {}).get('commit') or '')
-    ref = commit if re.fullmatch(r'[0-9a-f]{7,40}', commit) else 'main'
-    return f'https://github.com/tensor4all/campaign-toolkit/blob/{ref}/{SCOPE_DOC}'
+def scope_url(manifest=None):
+    """Where the measurement-scope document a page links to lives.
+
+    Always points at `main` in `tensor4all/campaign-toolkit`: `docs/measurement-scope.md` documents
+    the current renderer's page layout and cell conventions, and historical v2 runs whose recorded
+    `toolkit.commit` predates the document (as well as v1 runs without a toolkit commit, or runs
+    recorded on an unmerged commit) would carry a 404 link if pointed at `toolkit.commit`. Pointing
+    at `main` is also checkout-independent across editable clones and installed wheels.
+    """
+    return f'https://github.com/tensor4all/campaign-toolkit/blob/main/{SCOPE_DOC}'
 
 
 def chart_page(d, manifest):
@@ -688,10 +691,29 @@ def legend_lines(manifest, report, min_ratio):
 
     It replaces the paragraphs the site's pages used to repeat word for word; those live in
     `docs/measurement-scope.md` now, so a change to them changes one file and every page at once.
+    Only v2 pages carry `±`, `W`, `vs` verdicts and `notes` warnings; a v1 page prints only its
+    own best-wall-time wording, and a v2 page with `verdicts: false` omits the `vs`/`·` prose.
     """
+    v2 = manifest['timing_policy']['version'] == 2
+    if not v2:
+        return [
+            "Times are milliseconds, the best wall time per case and engine row; a thread budget "
+            "is a column and `-` is not measured.",
+            f"What these numbers cannot show: [measurement scope]({scope_url(manifest)}).",
+        ]
+    verdicts_on = bool(report.get('verdicts', True))
+    if not verdicts_on:
+        return [
+            "Each value is milliseconds: the median of the process medians ± their sample SD, and `W`",
+            "the median within-process SD. A thread budget is a column. `-` is not measured,",
+            "`*` a declared row with no measurement here, `!` a between-start range over 5%,",
+            "and `p` a position effect over 5%.",
+            f"How each mark is decided, and what these numbers cannot show: "
+            f"[measurement scope]({scope_url(manifest)}).",
+        ]
     marks = ("measured, `*` a declared row with no measurement here, `!` a between-start range over "
              "5%, `p` a position effect over 5%, and a `·` a difference inside the band")
-    if report.get('verdicts', True) and min_ratio > 1:
+    if min_ratio > 1:
         marks += f"; below the timing baseline `·` also covers a ratio within {min_ratio:.2f}×"
     return ["Each value is milliseconds: the median of the process medians ± their sample SD, and `W`",
             "the median within-process SD. A thread budget is a column. `vs <row>` is the",
@@ -863,8 +885,12 @@ def render(manifest, suite, rows, run_dir):
     # tables does not have to scroll past it, and the paragraph is still one click away rather than
     # on another page. A verify the run narrowed stays visible above the tables (`narrowed_note`),
     # because it changes what the page may claim.
+    verdicts_on = bool(report.get("verdicts", True))
     method = (
-        verify_note.splitlines() + [""] * bool(cross_verify_lines) + cross_verify_lines
+        verify_note.splitlines() + [""] * bool(cross_verify_lines) + cross_verify_lines + [
+            'The recorded timings are in the run directory named in the provenance section below '
+            '(`run*.csv`).',
+        ]
         if not v2 else [
             ('Every verified cell matches a successful verification census, including operation '
              'variants.' if narrowed_n or timed_only_threads else
@@ -877,12 +903,16 @@ def render(manifest, suite, rows, run_dir):
                f"process runs are recorded (the rest FAILED)." if manifest.get('failed_cells')
                else " and recorded."),
             spread_guide_text(best, within),
-        ]) + [
-        'Per-start ratios and every chronological sample are in the run directory named at the '
-        'top of this page (`run*.csv`).',
-        f'How a cell, its `±`/`W` and its `vs` marks are decided, and what they cannot show: '
-        f'[measurement scope]({scope_url(manifest)}).',
-    ]
+            'Per-start ratios and every chronological sample are in the run directory named in the '
+            'provenance section below (`run*.csv`).',
+            (f'How a cell, its `±`/`W` and its `vs` marks are decided, and what they cannot show: '
+             f'[measurement scope]({scope_url(manifest)}).'
+             if verdicts_on else
+             f'How a cell, its `±`/`W` and its notes are decided, and what they cannot show: '
+             f'[measurement scope]({scope_url(manifest)}).'),
+        ])
+    method_summary = ("How these numbers were verified, and what their spread means"
+                      if v2 else "How these numbers were verified")
     # The page opens with the run's identity and then its numbers: the method is one fold under the
     # legend, and the conditions and the provenance are folded at the end (`conditions`), so
     # neither stands between the title and the first table.
@@ -905,7 +935,7 @@ def render(manifest, suite, rows, run_dir):
         "",
         *(narrowed_note + [""] if narrowed_note else []),
         "<details markdown=\"1\">",
-        "<summary>How these numbers were verified, and what their spread means</summary>",
+        f"<summary>{method_summary}</summary>",
         "",
         *method,
         "</details>",
@@ -981,7 +1011,6 @@ def render(manifest, suite, rows, run_dir):
     notes = []
     stubbed, incomplete_noted = set(), set()
     placed_csv_skipped, pop_skipped_regimes = set(), set()
-    verdicts_on = bool(report.get("verdicts", True))
     subject = (report.get('subject') or row_label(row_names[0], report))
     # The columns each thread budget contributes after the row values: one verdict per compared
     # row, the verification, and the notes that explain the cell's warnings.

@@ -5,7 +5,7 @@ site, so a chart can never drift from the runs it claims to show. The descriptor
 charts a campaign has:
 
 * `figures.throughput`: size-against-throughput charts (`throughput`), the chart config plus the
-  (suite, vendor arm) whose current page's run fills each run position the config names; the
+  (suite, vendor arm) runs the config's series select from (or address by legacy run position); the
   config's `variants` (or the legacy `orders`, at `f64`) say which `(dtype, order)` datasets
   each get their own chart set, filed under `throughput/<profile>/<dtype>-<order>/`;
 * `figures.cases`: suites whose current pages each get a case dot plot (`charts.dot_plot`),
@@ -82,6 +82,9 @@ def throughput_figures(spec, runs, out_dir):
         # campaign builds from these entries state it beside the charts (`write_report` prints
         # the same line into each set's README, one owner for the wording).
         revisions = throughput.revisions_line(run_dirs, config.get('page', {}).get('run_labels'))
+        metas = [throughput.run_meta(run_dir, tiers=config.get('tiers')) if run_dir is not None else None
+                 for run_dir in run_dirs]
+        notes = throughput.unmatched_series_notes(config['series'], metas)
         for variant in variants:
             dtype, order = variant.get('dtype', 'f64'), variant['order']
             target = out_dir / 'throughput' / profile / (f'{dtype}-{order}' if len(variants) > 1 else '')
@@ -89,8 +92,9 @@ def throughput_figures(spec, runs, out_dir):
             # `budgets` list in the config only restricts them (never invents an empty panel).
             budgets = tuple(config['budgets']) if config.get('budgets') else None
             written, _ = throughput.write_report(run_dirs, config, target, budgets=budgets,
-                                                 dtype=dtype, order=order)
+                                                 dtype=dtype, order=order, runs_meta=metas)
             out += [dict(kind='throughput', dtype=dtype, order=order, revisions=revisions,
+                         notes=notes,
                          title=f'{profile} {family} ({dtype}, {order.upper()} order): nominal GFLOP/s vs n',
                          svg=target / f'throughput-{family}-{version}.svg',
                          data=target / f'throughput-{family}-{version}.md')

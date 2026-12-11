@@ -34,9 +34,11 @@ it, not the HTML).
 
 ## A cell
 
-Each cell is the median of process medians, ± the sample SD of those medians; `W` is the median
-within-process sample SD. All values are milliseconds. These are descriptive spreads, not
-confidence intervals. The between-process spread includes the rotating-order schedule.
+On v2 pages (`timing_policy` version 2), each cell is the median of process medians, ± the sample
+SD of those medians; `W` is the median within-process sample SD. All values are milliseconds. These
+are descriptive spreads, not confidence intervals. The between-process spread includes the
+rotating-order schedule. Legacy v1 pages (`timing_policy` version 1) print each cell as the best
+wall time in milliseconds across repeats, with no `±`, `W`, `vs`, or `notes` columns.
 
 Repeated process sets describe observed repeatability under the recorded order schedule; they are
 not a paired baseline/candidate experiment and do not establish equal performance between engines.

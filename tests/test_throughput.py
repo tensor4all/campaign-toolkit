@@ -305,6 +305,7 @@ class SeriesSelectionTest(unittest.TestCase):
     """
 
     FAMILIES = {'gemm': {'coefficient': 2.0, 'label': '2n^3'}}
+    TIERS = {'kernels': 'daily', 'kernels-large': 'large'}
     SERIES = [
         {'engine': 'fork', 'label': 'fork', 'colour': '#111',
          'tier': ['daily', 'large'], 'vendor': 'mkl'},
@@ -340,15 +341,20 @@ class SeriesSelectionTest(unittest.TestCase):
 
     def _config(self, series=None, **extra):
         return {'version': 'v9', 'page': {'title': 'throughput', 'notes': []},
+                'tiers': dict(self.TIERS),
                 'series': series or self.SERIES, 'families': self.FAMILIES, **extra}
 
     def test_a_series_selects_its_runs_by_engine_tier_and_vendor_not_by_position(self):
         with tempfile.TemporaryDirectory() as tmp:
             runs = self._four_runs(tmp)
-            metas = [throughput.run_meta(run) for run in runs]
+            metas = [throughput.run_meta(run, tiers=self.TIERS) for run in runs]
             self.assertEqual([meta['tier'] for meta in metas], ['daily', 'daily', 'large', 'large'])
-            self.assertEqual(throughput.tier_of('kernels-large'), 'large')
-            self.assertEqual(throughput.tier_of('kernels'), 'daily')
+            # No substring guessing: without a config `tiers:` map or suite declaration, tier is None.
+            self.assertIsNone(throughput.tier_of('kernels-large'))
+            self.assertIsNone(throughput.tier_of('kernels'))
+            self.assertEqual(throughput.tier_of('kernels-large', tiers=self.TIERS), 'large')
+            self.assertEqual(throughput.tier_of('kernels', tiers=self.TIERS), 'daily')
+            self.assertEqual(throughput.tier_of('sweep-a', tiers={'sweep-a': 'nightly'}), 'nightly')
             self.assertEqual(throughput.series_runs(self.SERIES[0], metas), [0, 2])   # fork: daily+large mkl
             self.assertEqual(throughput.series_runs(self.SERIES[1], metas), [1])      # openblas: daily only
             # The engine row is part of the selection: no vendor-openblas run measured MKL's row.
@@ -364,6 +370,8 @@ class SeriesSelectionTest(unittest.TestCase):
             self.assertIn('| 64 | 0.524 +- 0 | 0.131 +- 0 |', table)          # daily mkl / daily openblas
             self.assertIn('| 1024 | 537 +- 0 | . |', table)                   # large mkl, no openblas there
             self.assertEqual(table, (reverse / 'throughput-gemm-v9.md').read_text())
+            # When every series matches a run, no unmatched-series note appears on the page.
+            self.assertNotIn('matched no run', (straight / 'README.md').read_text())
             # The positional form is what breaks under a reordered list; that is why it is a fallback.
             positional = [dict(spec, **{'run': [0, 1]}) for spec in self.SERIES]
             for spec in positional:
@@ -371,6 +379,51 @@ class SeriesSelectionTest(unittest.TestCase):
                 spec.pop('vendor')
             throughput.write_report(list(reversed(runs)), self._config(positional), pathlib.Path(tmp) / 'old')
             self.assertNotEqual(table, (pathlib.Path(tmp) / 'old' / 'throughput-gemm-v9.md').read_text())
+
+    def test_tier_of_reads_suite_declaration_and_respects_config_tiers_and_aliases(self):
+        import shutil
+        from campaign_toolkit import declarations, descriptor
+        fixture = pathlib.Path(__file__).resolve().parent / 'fixture'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / 'campaign'
+            shutil.copytree(fixture, root)
+            suite_path = root / 'benchmarks/suites/fixture-kernels.yaml'
+            suite_data = yaml.safe_load(suite_path.read_text())
+            suite_data['tier'] = 'heavy'
+            suite_path.write_text(yaml.safe_dump(suite_data, sort_keys=False))
+            desc_path = root / 'benchmarks/campaign.yaml'
+            desc_data = yaml.safe_load(desc_path.read_text())
+            desc_data['aliases'] = {'suites': {'old-fixture': 'fixture-kernels'}}
+            desc_path.write_text(yaml.safe_dump(desc_data, sort_keys=False))
+            self.assertEqual(declarations.check(root), [])
+            descriptor.set_root(root)
+            self.assertEqual(throughput.tier_of('fixture-kernels'), 'heavy')
+            self.assertEqual(throughput.tier_of('old-fixture'), 'heavy')
+            self.assertEqual(throughput.tier_of('fixture-kernels', tiers={'fixture-kernels': 'custom'}), 'custom')
+            self.assertEqual(throughput.tier_of('fixture-kernels', tiers={'old-fixture': 'custom'}), 'custom')
+            # An undeclared suite is never guessed from its name, even if it contains 'large'.
+            self.assertIsNone(throughput.tier_of('undeclared-large-suite'))
+
+    def test_unmatched_series_emits_a_page_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = self._four_runs(tmp)
+            metas = [throughput.run_meta(run, tiers=self.TIERS) for run in runs]
+            series = [
+                self.SERIES[0],
+                {'engine': 'orphan', 'label': 'no-selector', 'colour': '#333'},
+                {'engine': 'lapack-mkl', 'label': 'mkl-on-openblas', 'colour': '#444',
+                 'tier': 'daily', 'vendor': 'openblas'},
+            ]
+            self.assertEqual(throughput.unmatched_series_notes(series, metas), [
+                'Series `no-selector` matched no run.',
+                'Series `mkl-on-openblas` matched no run.',
+            ])
+            out = pathlib.Path(tmp) / 'unmatched'
+            throughput.write_report(runs, self._config(series), out)
+            readme = (out / 'README.md').read_text()
+            self.assertIn('Series `no-selector` matched no run.', readme)
+            self.assertIn('Series `mkl-on-openblas` matched no run.', readme)
+            self.assertNotIn('Series `fork` matched no run.', readme)
 
     def test_the_thread_panels_are_the_budgets_the_runs_measured(self):
         with tempfile.TemporaryDirectory() as tmp:

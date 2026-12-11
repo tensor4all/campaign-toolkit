@@ -144,17 +144,62 @@ class PageOrderTest(unittest.TestCase):
     def test_the_fold_holds_the_tables_and_the_legend_sits_beside_the_first_one(self):
         results = _section(self.text, '## Results')
         legend, first = results.split('<details', 1)
-        self.assertIn('[measurement scope](', legend)
-        self.assertIn('A thread budget is a column', legend)
+        expected_v1_legend = (
+            "Times are milliseconds, the best wall time per case and engine row; a thread budget "
+            "is a column and `-` is not measured.\n"
+            "What these numbers cannot show: "
+            "[measurement scope](https://github.com/tensor4all/campaign-toolkit/blob/main/"
+            "docs/measurement-scope.md)."
+        )
+        self.assertEqual(legend.strip(), expected_v1_legend)
+        # A v1 page has no ±, W, vs or notes columns, so none of the v2 legend or method prose may
+        # appear anywhere on it.
+        for v2_only in ('±', 'sample SD', '`W`', '`vs ', 'rotation-averaged',
+                        'between-start range', 'position effect', 'Per-start ratios'):
+            self.assertNotIn(v2_only, self.text)
         # The method paragraph is one fold away, under the legend and above the tables; the tables
         # themselves are the folds that are open.
-        self.assertIn('<summary>How these numbers were verified', first)
+        self.assertIn('<summary>How these numbers were verified</summary>', first)
         tables = results[results.index('<details open markdown="1">'):]
         self.assertTrue(tables.startswith('<details open markdown="1">'))
         self.assertIn('<summary><code>mul</code>: f64</summary>', tables)
         self.assertNotIn('How these numbers were verified', tables)
         # The verify note's "every row below" now has the tables below it again.
         self.assertLess(results.index('Every row below passed'), len(results))
+
+    def test_v2_legend_tracks_verdicts_and_baseline_while_v1_keeps_its_own_wording(self):
+        v1 = report_run.legend_lines(self.manifest, {'verdicts': True}, 1.0)
+        self.assertEqual(v1, [
+            "Times are milliseconds, the best wall time per case and engine row; a thread budget "
+            "is a column and `-` is not measured.",
+            "What these numbers cannot show: "
+            "[measurement scope](https://github.com/tensor4all/campaign-toolkit/blob/main/"
+            "docs/measurement-scope.md).",
+        ])
+        v2_manifest = copy.deepcopy(self.manifest)
+        v2_manifest['timing_policy'] = {'version': 2, 'statistic': 'median', 'repetitions': 5,
+                                        'minimum_untimed_priming_ms': 250}
+        v2_with_verdicts = '\n'.join(report_run.legend_lines(v2_manifest, {'verdicts': True}, 1.10))
+        for token in ('median of the process medians ± their sample SD', '`W`', '`vs <row>`',
+                      'rotation-averaged ratio', '`*`', '`!`', '`p`', '`·`', '1.10×'):
+            self.assertIn(token, v2_with_verdicts)
+        v2_no_verdicts = '\n'.join(report_run.legend_lines(v2_manifest, {'verdicts': False}, 1.10))
+        for token in ('median of the process medians ± their sample SD', '`W`', '`*`', '`!`', '`p`'):
+            self.assertIn(token, v2_no_verdicts)
+        for absent in ('`vs ', 'rotation-averaged', '`·`', '1.10×'):
+            self.assertNotIn(absent, v2_no_verdicts)
+
+    def test_scope_url_avoids_dead_links_for_runs_predating_the_scope_doc(self):
+        expected = 'https://github.com/tensor4all/campaign-toolkit/blob/main/docs/measurement-scope.md'
+        # A v2 run recorded before `docs/measurement-scope.md` existed carries a real toolkit SHA
+        # whose tree does not have that file; regenerating it must not emit a 404 blob/<sha> URL.
+        pre_doc = copy.deepcopy(self.manifest)
+        pre_doc['timing_policy']['version'] = 2
+        pre_doc['toolkit'] = {'commit': '591d0bb51538a000000000000000000000000000', 'dirty': False}
+        self.assertEqual(report_run.scope_url(pre_doc), expected)
+        self.assertNotIn('591d0bb51538', report_run.scope_url(pre_doc))
+        # A v1 manifest (no toolkit block) resolves to the same live URL.
+        self.assertEqual(report_run.scope_url(self.manifest), expected)
 
     def test_the_folded_page_is_rendered_as_html_not_left_as_markdown(self):
         page = self.root / 'result' / 'fixture-cpu' / 'fixture-kernels' / f'{self.manifest["suite_id"]}.md'

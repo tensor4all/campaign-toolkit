@@ -571,7 +571,7 @@
       "additionalProperties": false,
       "properties": {
         "throughput": {
-          "description": "Size-against-throughput charts (`campaign_toolkit.throughput`): the chart config, and the (suite, vendor arm) whose current page's run fills each run position the config's series name.",
+          "description": "Size-against-throughput charts (`campaign_toolkit.throughput`): the chart config, and the (suite, vendor arm) runs the config's series select from (or address by legacy run position).",
           "type": "object",
           "required": [
             "config",

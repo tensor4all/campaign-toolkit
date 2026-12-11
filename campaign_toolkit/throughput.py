@@ -69,18 +69,43 @@ def _batches(cells, family, engine, threads=None):
     return sorted(found)
 
 
-def tier_of(suite_id):
-    """The tier a recorded suite belongs to: `large` for the large-tier suite, else `daily`.
+def _suite_tier(suite_id):
+    """The `tier:` field from the active campaign's suite declaration, or None."""
+    if not suite_id:
+        return None
+    try:
+        path = descriptor.current().suite_path(suite_id)
+    except descriptor.DescriptorError:
+        return None
+    if not path.is_file():
+        return None
+    data = yaml.safe_load(path.read_text()) or {}
+    return data.get('tier') if isinstance(data, dict) else None
 
-    A series selects a run by tier rather than by its position in the config, so the same selection
-    serves a profile whose run list is ordered differently. The name is the declaration's own (a
-    rename is applied first), which is what the campaign's `figures.throughput.runs` and page
-    labels read.
+
+def tier_of(suite_id, tiers=None, suite=None):
+    """The tier a recorded suite belongs to, from a config `tiers:` mapping or its declaration.
+
+    No campaign tier vocabulary is hard-coded in the package: a chart config may declare
+    `tiers: {<suite>: <tier>}`, or the suite declaration itself may set `tier: <name>`. Historical
+    suite ids are resolved through `aliases.suites` first; returns None when neither declares one.
     """
-    return 'large' if 'large' in descriptor.canonical_suite(str(suite_id or '')) else 'daily'
+    raw = str(suite_id or '')
+    canonical = descriptor.canonical_suite(raw)
+    if tiers:
+        if canonical in tiers:
+            return tiers[canonical]
+        if raw in tiers:
+            return tiers[raw]
+        for name, tier in tiers.items():
+            if descriptor.canonical_suite(str(name)) == canonical:
+                return tier
+    if isinstance(suite, dict) and suite.get('tier') is not None:
+        return suite['tier']
+    return _suite_tier(canonical)
 
 
-def run_meta(run_dir, manifest=None):
+def run_meta(run_dir, manifest=None, tiers=None):
     """{suite, tier, vendor, engines} of one recorded run: what a series selects on.
 
     `engines` is empty when the manifest does not record its engine rows (an older or synthetic
@@ -89,7 +114,8 @@ def run_meta(run_dir, manifest=None):
     if manifest is None:
         manifest = yaml.safe_load((Path(run_dir) / 'run.yaml').read_text()) or {}
     suite = descriptor.canonical_suite(str(manifest.get('suite_id') or ''))
-    return dict(suite=suite, tier=tier_of(suite), vendor=(manifest.get('vendor') or {}).get('name'),
+    return dict(suite=suite, tier=tier_of(suite, tiers=tiers),
+                vendor=(manifest.get('vendor') or {}).get('name'),
                 engines=[descriptor.canonical_engine(e)
                          for e in (manifest.get('run_spec') or {}).get('engines') or []])
 
@@ -138,6 +164,16 @@ def series_runs(spec, metas):
             continue
         out.append(position)
     return out
+
+
+def unmatched_series_notes(series, metas):
+    """Page notes naming every configured series that matched no run."""
+    notes = []
+    for spec in series:
+        if not series_runs(spec, metas):
+            name = spec.get('label') or spec.get('engine') or repr(spec)
+            notes.append(f'Series `{name}` matched no run.')
+    return notes
 
 
 def measured_threads(family, cells_by_engine, series):
@@ -341,7 +377,7 @@ def revisions_line(run_dirs, labels=None):
     return line
 
 
-def page_markdown(config, families, budgets, dtype='f64', order='c', revisions=None):
+def page_markdown(config, families, budgets, dtype='f64', order='c', revisions=None, notes=None):
     """The page that links the charts: a table of contents, then one section per family."""
     page = config.get('page', {})
     version = config.get('version', 'v1')
@@ -349,6 +385,8 @@ def page_markdown(config, families, budgets, dtype='f64', order='c', revisions=N
     # instead of four copies of the same title.
     lines = [f'# {page.get("title", "Throughput charts")} ({dtype}, {order.upper()} order)', '']
     lines += [line for line in page.get('notes', [])]
+    if notes:
+        lines += list(notes)
     if revisions:
         lines.append(revisions)
     lines += ['', '## Contents', '',
@@ -380,14 +418,20 @@ def write_report(run_dirs, config, out_dir, budgets=None, dtype='f64', order='c'
     # A run that was not recorded is `None`: its cells are empty and the page says so.
     cells_by_run = [load_run(run_dir, dtype=dtype, order=order) if run_dir is not None else {}
                     for run_dir in run_dirs]
+    tiers = config.get('tiers')
     metas = (runs_meta if runs_meta is not None
-             else [run_meta(run_dir) if run_dir is not None else None for run_dir in run_dirs])
+             else [run_meta(run_dir, tiers=tiers) if run_dir is not None else None for run_dir in run_dirs])
     # A series may name several runs (a daily suite and the large-tier suite, say): the cells are
     # merged, and a size measured in both keeps the later run's value.
     cells_by_series = {}
+    unmatched_notes = []
     for spec in config['series']:
+        matched = series_runs(spec, metas)
+        if not matched:
+            name = spec.get('label') or spec.get('engine') or repr(spec)
+            unmatched_notes.append(f'Series `{name}` matched no run.')
         merged = {}
-        for position in series_runs(spec, metas):
+        for position in matched:
             if not (0 <= position < len(cells_by_run)):
                 name = spec.get('label') or spec.get('engine') or repr(spec)
                 raise ValueError(
@@ -407,5 +451,6 @@ def write_report(run_dirs, config, out_dir, budgets=None, dtype='f64', order='c'
         written.append(family)
     (out_dir / 'README.md').write_text(page_markdown(
         config, written, budgets, dtype, order,
-        revisions_line(run_dirs, config.get('page', {}).get('run_labels'))))
+        revisions_line(run_dirs, config.get('page', {}).get('run_labels')),
+        notes=unmatched_notes))
     return written, dropped

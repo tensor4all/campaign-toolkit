@@ -387,8 +387,8 @@ charts (or the link to the profile's chart page), then the tables -- one per
 paragraph (verification, repeat schedule) one fold under the legend -- and, folded at the end, the
 measurement conditions and provenance the run recorded. The prose every page
 would otherwise repeat word for word (what a cell means, how a `vs` mark is decided, and what
-these numbers cannot show) is `docs/measurement-scope.md`, linked from each page at the toolkit
-revision the run recorded; the prose specific to one suite stays in its declaration, which the
+these numbers cannot show) is `docs/measurement-scope.md`, linked from each page on `main`; the
+prose specific to one suite stays in its declaration, which the
 page links too. The Markdown is the source of truth -- the site renders it, and `<details>` is the
 only HTML-only addition -- and no number is computed for the page: the order and the grouping
 changed, the cells did not.
@@ -400,18 +400,23 @@ changed, the cells did not.
 A `figures.throughput` series selects the runs it draws from by the runs' own recorded metadata:
 
 ```yaml
+tiers:
+  colmat-kernels: daily
+  colmat-kernels-large: large
 series:
   - {engine: colmat, tier: [daily, large], vendor: mkl}     # daily and large-tier MKL runs
   - {engine: lapack-openblas, tier: daily, vendor: openblas}
 ```
 
-`tier` is `large` for the large-tier suite and `daily` for every other one, `vendor` is the run's
+`tier` comes from the chart config's `tiers:` mapping (suite id to tier name) or the suite
+declaration's `tier:` field (no tier vocabulary is hard-coded in the package), `vendor` is the run's
 vendor arm, and `suite` (a suite id) narrows further; each field takes one value or a list, every
 named field must match, and a run that records its engine rows must carry the series' engine. The
 thread panels are the thread counts those runs measured for that family, so no panel can name a
 budget nobody measured (a `budgets` list, if present, only restricts them). A series that names no
 selector keeps the historical `run: [0, 3]` positions; that form is a fallback, because it draws a
-different line when the run list is ordered differently.
+different line when the run list is ordered differently. A series that matches no run prints a
+``Series `<name>` matched no run.`` note on the chart page instead of disappearing silently.
 
 ### Renaming a suite or an engine
 
@@ -460,7 +465,7 @@ not committed. The descriptor declares them (all optional):
 figures:
   throughput:                      # size against nominal GFLOP/s (campaign_toolkit.throughput)
     config: benchmarks/throughput.yaml
-    runs:                          # the run positions the config's series name
+    runs:                          # the (suite, vendor arm) runs the config's series select from
       - {suite: faer-kernels, vendor: mkl}
       - {suite: faer-kernels, vendor: openblas}
   cases: [tcbench]                 # one dot plot per current page: cases x engines, log time
