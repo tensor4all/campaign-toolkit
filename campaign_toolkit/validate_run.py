@@ -244,6 +244,74 @@ def allocation_errors(manifest):
     return errors
 
 
+def frequency_errors(manifest, run_dir=None):
+    """`threads.frequency` has to agree with the rest of the manifest and with itself (#119).
+
+    Absent is absent: a manifest recorded before this field existed is valid and is not treated as
+    an empty record full of nulls. When present, every measured row needs a record naming its own
+    CPU set, a row that says it is unobserved must name no observer, a `below_min_freq` or
+    `unmeasured` status must carry a problem, and the raw sample sidecars it names must be beside
+    the cells. Whether the guard failed is the recorder's and `publish_report`'s business, not a
+    malformed manifest.
+    """
+    threads = manifest["threads"]
+    record = threads.get("frequency")
+    if record is None:
+        return []
+    errors = []
+    for t in threads["counts"]:
+        if str(t) not in record["rows"]:
+            errors.append(f"threads.frequency has no record for the {t}T row")
+    for key, row in record["rows"].items():
+        if key not in threads["cpu_sets"]:
+            errors.append(f"threads.frequency.rows[{key}] is not a row of threads.cpu_sets")
+        elif row["cpus"] != threads["cpu_sets"][key]:
+            errors.append(f"threads.frequency.rows[{key}].cpus {row['cpus']!r} is not "
+                          f"threads.cpu_sets[{key}] {threads['cpu_sets'][key]!r}")
+        if row["unobserved"] and row["observer_cpus"] is not None:
+            errors.append(f"threads.frequency.rows[{key}] is unobserved but names observer CPUs")
+        if not row["unobserved"] and not row["observer_cpus"]:
+            errors.append(f"threads.frequency.rows[{key}] names no observer and is not unobserved")
+        freq = row["freq_khz"]
+        floor = row["min_freq_khz"]
+        status = row["status"]
+        if status in ("below_min_freq", "unmeasured"):
+            if not row["problems"]:
+                errors.append(f"threads.frequency.rows[{key}] is {status} and lists no problem")
+            if floor is None:
+                errors.append(f"threads.frequency.rows[{key}] is {status} without a declared min_freq_khz")
+        elif row["problems"]:
+            errors.append(f"threads.frequency.rows[{key}] is ok but lists a problem")
+        if status == "below_min_freq" and (freq is None or floor is None or freq["min"] >= floor):
+            errors.append(f"threads.frequency.rows[{key}] says below_min_freq but its samples do not "
+                          f"show a frequency below {floor}")
+        if status == "unmeasured" and freq is not None:
+            errors.append(f"threads.frequency.rows[{key}] says unmeasured but records a frequency")
+        if status == "ok" and floor is not None:
+            if freq is None:
+                errors.append(f"threads.frequency.rows[{key}] declares min_freq_khz {floor} but records "
+                              f"no frequency and is not unmeasured")
+            elif freq["min"] < floor:
+                errors.append(f"threads.frequency.rows[{key}] is ok but fell to {freq['min']} kHz, "
+                              f"below its min_freq_khz {floor}")
+        if row["cells"] != len(row["samples"]):
+            errors.append(f"threads.frequency.rows[{key}] names {len(row['samples'])} sample file(s) "
+                          f"for {row['cells']} cell(s)")
+        if row["sample_count"] < row["cells"]:
+            errors.append(f"threads.frequency.rows[{key}] has fewer samples than cells")
+        if row["sample_count"] == 0 and row["temp_max_c"] is not None:
+            errors.append(f"threads.frequency.rows[{key}] records a temperature from no samples")
+        if run_dir is not None:
+            for name in row["samples"]:
+                if pathlib.PurePosixPath(name).name != name:
+                    errors.append(f"threads.frequency.rows[{key}] sample {name!r} is not beside the cells")
+                elif not (pathlib.Path(run_dir) / name).is_file():
+                    errors.append(f"threads.frequency.rows[{key}] sample {name!r} is not in the run directory")
+    if record["ok"] != all(not row["problems"] for row in record["rows"].values()):
+        errors.append("threads.frequency.ok disagrees with the problems its rows list")
+    return errors
+
+
 def validate(path, check_git=True, allow_pre_release=False):
     errors = []
     manifest = load(path)
@@ -268,6 +336,7 @@ def validate(path, check_git=True, allow_pre_release=False):
                       f"{str(profile.get('pinned', True)).lower()}, and the manifest says otherwise")
 
     errors += allocation_errors(manifest)
+    errors += frequency_errors(manifest, pathlib.Path(path).parent)
 
     suite_file, suite = find_suite(manifest["suite_id"])
     if suite is None:

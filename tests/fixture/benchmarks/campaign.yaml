@@ -69,6 +69,12 @@ csv_columns:
   - status
   - note
 
+row_samples:
+  columns:
+    freq_khz_min: freq_khz_min
+    freq_khz_mean: freq_khz_mean
+    temp_max_c: temp_max_c
+
 report:
   library_label: fixture-rs commit
   provider_label: fixdeps provider

@@ -42,7 +42,7 @@ import time
 
 import yaml
 
-from . import allocation, descriptor, hostinfo, observer_audit
+from . import allocation, descriptor, hostinfo, observer_audit, frequency
 from . import link_preflight
 from .campaign import (canonical_engines, check_cpu_sets, cpu_sets_for, engines_for_vendor, populations,
                        provider_of, same_populations, threads_for, vendor_engines)
@@ -113,6 +113,22 @@ def format_cpu_list(cpus):
     """`[0,1,2,3,12,13]` -> `'0-3,12-13'`, the form the manifests and the refusal messages use."""
     return ", ".join(f"{low}" if high == low else f"{low}-{high}"
                      for low, high in ranges(sorted(cpus)))
+
+
+def frequency_observer(profile, threads, measured_spec):
+    """Where a row's frequency samples are taken from, and whether that is an observer at all.
+
+    A profile that declares `thread_rows` names the observer per budget; its empty string is the
+    honest "no observer" case (evo2 16T, ohtaka 128T), not a reason to omit the row. A profile
+    without `thread_rows` gets the CPUs outside the measured row's L3 domains, the same split
+    the recorder uses. The source string is recorded so the reader knows which one applied.
+    """
+    for row in profile.get("thread_rows") or []:
+        if str(row.get("threads")) == str(threads):
+            return {"cpus": parse_cpu_list(row.get("observer")) if row.get("observer") else set(),
+                    "source": "the profile's thread_rows"}
+    return {"cpus": observer_cpus({"row": measured_spec}),
+            "source": "the host topology (the profile declares no thread_rows)"}
 
 
 def observer_affinity(cpu_sets):
@@ -1241,24 +1257,54 @@ def main(argv=None, root=None):
 
     # 2. timing, one CSV per (repeat, population, threads).
     failed_cells = []
+    frequency_rows = {}
+    row_sample_columns = d.row_sample_columns
     for rep in range(args.aa):
         for population in covered:
             for t in threads:
                 stem = f"run{rep}-{population['regime']}-{t}t"
-                r = subprocess.run([str(pinned), cpu_sets[str(t)], "--", str(binary), "run", *harness_args,
-                                    "--threads", str(t),
-                                    "--n", ",".join(population["n"]),
-                                    "--batch", ",".join(str(b) for b in population["batch"]),
-                                    "--dtype", ",".join(dtypes),
-                                    "--family", ",".join(population["families"]),
-                                    "--regime", population["regime"],
-                                    "--rows", ",".join(engines),
-                                    "--reps", str(args.reps), "--prime-ms", str(args.prime_ms),
-                                    *(['--statistic', 'median', '--rotate-rows', str(rep % len(engines))]
-                                      if v2 else []),
-                                    "--csv", str(run_dir / f"{stem}.csv")],
-                                   env={**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv')},
-                                   capture_output=True, text=True)
+                measured_spec = cpu_sets[str(t)]
+                observer = frequency_observer(profile, t, measured_spec) if is_pinned else None
+                sampler = (frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
+                           if is_pinned else None)
+                try:
+                    if sampler:
+                        sampler.start()
+                    r = subprocess.run([str(pinned), measured_spec, "--", str(binary), "run", *harness_args,
+                                        "--threads", str(t),
+                                        "--n", ",".join(population["n"]),
+                                        "--batch", ",".join(str(b) for b in population["batch"]),
+                                        "--dtype", ",".join(dtypes),
+                                        "--family", ",".join(population["families"]),
+                                        "--regime", population["regime"],
+                                        "--rows", ",".join(engines),
+                                        "--reps", str(args.reps), "--prime-ms", str(args.prime_ms),
+                                        *(['--statistic', 'median', '--rotate-rows', str(rep % len(engines))]
+                                          if v2 else []),
+                                        "--csv", str(run_dir / f"{stem}.csv")],
+                                       env={**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv')},
+                                       capture_output=True, text=True)
+                finally:
+                    if sampler:
+                        sampler.stop()
+                cell_frequency = frequency.summarise(sampler.samples) if sampler else None
+                sample_file = run_dir / f"{stem}.freq.csv"
+                if sampler:
+                    frequency.write_samples(sample_file, sampler.samples)
+                if is_pinned:
+                    row = frequency_rows.setdefault(str(t), {
+                        "cpus": measured_spec,
+                        "observer_cpus": format_cpu_list(observer["cpus"]) or None,
+                        "observer_source": observer["source"],
+                        "unobserved": not observer["cpus"],
+                        "min_freq_khz": profile.get("min_freq_khz"),
+                        "samples": [],
+                        "cells": 0,
+                        "_samples": [],
+                    })
+                    if sampler and sampler.pin_error:
+                        row["observer_source"] += (f"; the sampling thread could not be pinned: "
+                                                   f"{sampler.pin_error}")
                 (run_dir / f"{stem}.guard").write_text(r.stderr)
                 guards.append(f"{stem}.guard")
                 if r.returncode == 75:
@@ -1267,6 +1313,8 @@ def main(argv=None, root=None):
                 if r.returncode != 0:
                     # One failed cell must not cost the run (#163): archive, record, go on. No retry.
                     record = failed_cell(stem, population["regime"], t, rep, r, run_dir)
+                    if sample_file.exists():
+                        sample_file.replace(run_dir / record["archive"] / sample_file.name)
                     failed_cells.append(record)
                     print(f"WARNING: cell {stem} FAILED (status {record['status']}, {record['kind']}"
                           f"{', ' + record['signal_name'] if 'signal_name' in record else ''}); archived at "
@@ -1276,6 +1324,11 @@ def main(argv=None, root=None):
                     sys.exit(f"ERROR: no CSV produced for {population['regime']} {t}T")
                 csvs.append(str(run_dir / f"{stem}.csv"))
                 cell_csvs.setdefault(t, []).append(run_dir / f"{stem}.csv")
+                if is_pinned:
+                    row["cells"] += 1
+                    row["samples"].append(sample_file.name)
+                    row["_samples"].extend(sampler.samples)
+                    frequency.annotate_csv(run_dir / f"{stem}.csv", cell_frequency, row_sample_columns)
         moved = sources_moved()
         if moved:
             for source, why in moved:
@@ -1304,6 +1357,27 @@ def main(argv=None, root=None):
             print("ERROR: the CPU set the measured processes were given is not the one the rows "
                   "declare; the run is recorded with the finding and will not be published:\n  "
                   + "\n  ".join(allocation.problems_of(allocation_record)), file=sys.stderr)
+    # The per-row clock and temperature record (#119). A row below its profile's optional
+    # `min_freq_khz` is recorded with a problem, exactly like a bad allocation: the page says so,
+    # the run exits non-zero and publish_report refuses it.
+    frequency_record = None
+    if is_pinned:
+        rows = {}
+        for key, row in frequency_rows.items():
+            samples = row.pop("_samples")
+            stats = frequency.summarise(samples)
+            row.update(stats)
+            row["status"], row["problems"] = frequency.guard(row["min_freq_khz"], stats)
+            rows[key] = row
+        frequency_record = {"interval_s": frequency.DEFAULT_INTERVAL_S,
+                            "source": frequency.SOURCE,
+                            "ok": all(not row["problems"] for row in rows.values()),
+                            "rows": rows}
+        if not frequency_record["ok"]:
+            details = [problem for row in rows.values() for problem in row["problems"]]
+            print("ERROR: the measured CPUs did not hold the profile's frequency floor; the run is "
+                  "recorded with the finding and will not be published:\n  "
+                  + "\n  ".join(details), file=sys.stderr)
     skipped = skipped_of(csvs)
     recorded = []
     for population in covered:
@@ -1351,6 +1425,7 @@ def main(argv=None, root=None):
             "cpu_sets": cpu_sets,
             "pinned": is_pinned,
             **({"allocation": allocation_record} if allocation_record else {}),
+            **({"frequency": frequency_record} if frequency_record else {}),
             **({"observer": observer_record} if observer_record else {}),
             "env": {k: os.environ.get(k) for k in d.vendor_env},
             "note": "the vendor's budget is set by the harness from the row's thread count and "
@@ -1419,7 +1494,7 @@ def main(argv=None, root=None):
                    env=dict(os.environ, CAMPAIGN_ROOT=str(d.root)),
                    cwd=str(pathlib.Path(__file__).resolve().parent.parent), check=True)
     code = 0
-    if allocation_record and not allocation_record["ok"]:
+    if (allocation_record and not allocation_record["ok"]) or (frequency_record and not frequency_record["ok"]):
         # The page above carries the warning; a run that measured something other than its label is
         # not published and does not exit 0 (#172).
         lock.close()

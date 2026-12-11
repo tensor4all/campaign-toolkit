@@ -453,6 +453,36 @@ def allocation_lines(manifest, run_dir=None, allocation_record=None):
     return out
 
 
+def frequency_lines(manifest):
+    """The page lines for `threads.frequency`: per row, the clock and temperature held during the
+    cells, where the samples were taken from, and a warning for every row below its declared floor.
+    A manifest recorded before this field existed has no lines and is not an error.
+    """
+    record = manifest["threads"].get("frequency")
+    if not record:
+        return []
+    out = [f"- CPU frequency / temperature: sampled every {record['interval_s']:g} s from "
+           f"{record['source']}"]
+    for key, row in sorted(record["rows"].items(), key=lambda kv: int(kv[0])):
+        freq = row.get("freq_khz")
+        freq_text = (f"min {freq['min']} kHz, mean {freq['mean']} kHz" if freq
+                     else "frequency not readable (null)")
+        temp_text = (f"max {row['temp_max_c']:g} °C" if row.get("temp_max_c") is not None
+                     else "temperature not readable (null)")
+        where = ("**unobserved** (no observer CPU declared; sampled from the recorder's own CPUs)"
+                 if row.get("unobserved") else f"observer `{row.get('observer_cpus') or '-'}`")
+        guard = (f"; min_freq_khz {row['min_freq_khz']}"
+                 if row.get("min_freq_khz") is not None else "; no frequency floor declared")
+        flag = ("  **WARNING: " + "; ".join(row["problems"]) + "**"
+                if row.get("problems") else "")
+        out.append(f"  - {key}T: {freq_text}; {temp_text}; {where}{guard} "
+                   f"({row['cells']} cell(s), {row['sample_count']} sample(s)){flag}")
+    if not record["ok"]:
+        out.append("  - **This run measured a row below its profile's `min_freq_khz`; it is not "
+                   "published.**")
+    return out
+
+
 def failed_cells_lines(manifest):
     """The page's record of cells that were measured and broke (#163), or nothing.
 
@@ -678,6 +708,7 @@ def render(manifest, suite, rows, run_dir):
                                    for t, c in sorted(manifest["threads"]["cpu_sets"].items(),
                                                       key=lambda kv: int(kv[0]))),
         *allocation_lines(manifest, run_dir, allocation_record),
+        *frequency_lines(manifest),
         "",
         *(narrowed_note + [""] * bool(narrowed_note) + verify_note.splitlines() if not v2 else [
             ('Every verified cell matches a successful verification census, including operation '

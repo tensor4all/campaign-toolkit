@@ -8,6 +8,7 @@ campaign.
 """
 import contextlib
 import copy
+import csv
 import hashlib
 import io
 import json
@@ -27,8 +28,8 @@ sys.path.insert(0, str(TOOLKIT))
 
 from campaign_toolkit import (  # noqa: E402
     allocation,
-    campaign, check_generated, compare_runs, declarations, descriptor, gen_index, jsonschema_lite,
-    pin_recorded, publish_report, record_run, report_run, union_index, validate_run,
+    campaign, check_generated, compare_runs, declarations, descriptor, frequency, gen_index,
+    jsonschema_lite, pin_recorded, publish_report, record_run, report_run, union_index, validate_run,
 )
 
 FIXTURE = TOOLKIT / "tests/fixture"
@@ -92,6 +93,20 @@ class FixtureCampaignTest(unittest.TestCase):
         guard = mock.patch.object(record_run, 'require_commits_on_remote')
         self.remote_guard = guard.start()
         self.addCleanup(guard.stop)
+        # #119: a record test must not read the host's real cpufreq/hwmon. A small fake tree with
+        # fixed values stands in, so a recorded cell's manifest and sidecar are deterministic.
+        self.sysfs = pathlib.Path(self.tmp.name) / 'sysfs'
+        for cpu in range(8):
+            cpufreq = self.sysfs / f'sys/devices/system/cpu/cpu{cpu}/cpufreq'
+            cpufreq.mkdir(parents=True, exist_ok=True)
+            (cpufreq / 'scaling_cur_freq').write_text(str(3_000_000 - cpu * 1000))
+        hwmon = self.sysfs / 'sys/class/hwmon/hwmon0'
+        hwmon.mkdir(parents=True, exist_ok=True)
+        (hwmon / 'temp1_input').write_text('45500')
+        (hwmon / 'temp2_input').write_text('47500')
+        telemetry = mock.patch.object(frequency, 'SYSFS_ROOT', str(self.sysfs))
+        telemetry.start()
+        self.addCleanup(telemetry.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -186,6 +201,126 @@ class FixtureCampaignTest(unittest.TestCase):
         declared['profiles'][0].pop('pinned')
         profiles.write_text(yaml.safe_dump(declared))
         self.assertTrue(any('threads.pinned' in e for e in validate_run.validate(str(run / 'run.yaml'))))
+
+    def _profile_with_frequency_row(self, min_freq=None, observer='1-7'):
+        profiles = self.root / 'benchmarks/profiles.yaml'
+        declared = yaml.safe_load(profiles.read_text())
+        declared['profiles'][0]['thread_rows'] = [
+            {'threads': 1, 'measured': '0', 'observer': observer}]
+        if min_freq is not None:
+            declared['profiles'][0]['min_freq_khz'] = min_freq
+        profiles.write_text(yaml.safe_dump(declared))
+
+    def _record_with_frequency(self, label, min_freq=None, observer='1-7', sysfs=None):
+        """Record one 1T cell with the profile above, and a fake topology so it is host-independent."""
+        original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
+        source_csv = self.root / RUN_A_REL / original['result_files'][0]
+        pin = {'FIXTURE_REV': original['library']['commit'], 'FIXTURE_DIRTY': 'false',
+               'FIXTURE_DIR': str(self.checkout), 'BUILD_FEATURES': '', 'BIN_DIR': str(self.root)}
+        self._profile_with_frequency_row(min_freq, observer)
+
+        def process(args, **kwargs):
+            if '--csv' in args:
+                shutil.copyfile(source_csv, args[args.index('--csv') + 1])
+            return subprocess.CompletedProcess(args, 0, stdout='all comparisons within tolerance',
+                                               stderr='')
+
+        with contextlib.ExitStack() as stack:
+            for patch in self._record_patches(original, pin):
+                stack.enter_context(patch)
+            stack.enter_context(mock.patch.object(record_run, 'l3_domain', return_value={0}))
+            stack.enter_context(mock.patch.object(record_run, 'online_cpus',
+                                                  return_value=set(range(16))))
+            stack.enter_context(mock.patch.object(record_run.subprocess, 'run', side_effect=process))
+            if sysfs is not None:
+                stack.enter_context(mock.patch.object(frequency, 'SYSFS_ROOT', str(sysfs)))
+            code = record_run.main(['fixture-cpu', 'fixture-kernels', '--threads', '1',
+                                    '--label', label, '--allow-local-commits'], root=self.root)
+        run = sorted((self.root / RUN_A_REL).parent.glob(f'*-{label}'))[-1]
+        return code, run
+
+    def test_a_cell_records_frequency_and_temperature_beside_it_and_in_the_csv(self):
+        # #119: the observer names where the samples come from, the row's manifest says what they
+        # were, the CSV carries the campaign's declared columns, and the page states both.
+        code, run = self._record_with_frequency('freq', min_freq=2_500_000)
+        self.assertEqual(code, 0)
+        manifest = campaign.load(run / 'run.yaml')
+        record = manifest['threads']['frequency']
+        self.assertEqual(record['interval_s'], 10.0)
+        self.assertTrue(record['ok'])
+        row = record['rows']['1']
+        self.assertEqual(row['cpus'], '0')
+        self.assertEqual(row['observer_cpus'], '1-7')
+        self.assertIs(row['unobserved'], False)
+        self.assertEqual(row['min_freq_khz'], 2_500_000)
+        self.assertEqual(row['freq_khz'], {'min': 3_000_000, 'mean': 3_000_000.0})
+        self.assertEqual(row['temp_max_c'], 47.5)
+        self.assertEqual(row['sample_count'], 1)
+        self.assertEqual(row['samples'], ['run0-small-1t.freq.csv'])
+        self.assertEqual(row['status'], 'ok')
+        self.assertEqual(row['problems'], [])
+        sidecar = run / 'run0-small-1t.freq.csv'
+        self.assertTrue(sidecar.is_file())
+        with open(sidecar, newline='') as handle:
+            samples = list(csv.DictReader(handle))
+        self.assertEqual([(s['sample'], s['cpu'], s['freq_khz'], s['temp_max_c'])
+                          for s in samples], [('0', '0', '3000000', '47.5')])
+        with open(run / 'run0-small-1t.csv', newline='') as handle:
+            cells = list(csv.DictReader(handle))
+        self.assertEqual({cell['freq_khz_min'] for cell in cells}, {'3000000'})
+        self.assertEqual({cell['freq_khz_mean'] for cell in cells}, {'3000000.0'})
+        self.assertEqual({cell['temp_max_c'] for cell in cells}, {'47.5'})
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        self.assertEqual(report_run.main(['--run-dir', str(run)], root=self.root), 0)
+        report = (run / 'report.md').read_text()
+        self.assertIn('CPU frequency / temperature: sampled every 10 s', report)
+        self.assertIn('observer `1-7`', report)
+        self.assertIn('min 3000000 kHz, mean 3000000.0 kHz', report)
+        self.assertIn('max 47.5 °C', report)
+
+    def test_a_row_below_the_declared_min_freq_is_not_published(self):
+        code, run = self._record_with_frequency('slow', min_freq=3_100_000)
+        self.assertEqual(code, 1)
+        manifest = campaign.load(run / 'run.yaml')
+        record = manifest['threads']['frequency']
+        self.assertIs(record['ok'], False)
+        row = record['rows']['1']
+        self.assertEqual(row['status'], 'below_min_freq')
+        self.assertTrue(row['problems'])
+        self.assertIn('3100000', row['problems'][0])
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        # This fixture run is a probe (`--allow-local-commits`), which publish refuses first.
+        # Take that flag off to reach the frequency guard's own refusal.
+        manifest_path = run / 'run.yaml'
+        probe = campaign.load(manifest_path)
+        probe.pop('local_commits_allowed', None)
+        manifest_path.write_text(yaml.safe_dump(probe, sort_keys=False))
+        with self.assertRaisesRegex(SystemExit, 'min_freq_khz'):
+            publish_report.main([str(run)], root=self.root)
+
+    def test_missing_frequency_files_are_null_and_the_run_still_validates(self):
+        empty = pathlib.Path(self.tmp.name) / 'no-sysfs'
+        empty.mkdir()
+        code, run = self._record_with_frequency('nosysfs', sysfs=empty)
+        self.assertEqual(code, 0)
+        row = campaign.load(run / 'run.yaml')['threads']['frequency']['rows']['1']
+        self.assertEqual(row['status'], 'ok')
+        self.assertIsNone(row['freq_khz'])
+        self.assertIsNone(row['temp_max_c'])
+        self.assertEqual(row['sample_count'], 1)
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        with open(run / 'run0-small-1t.csv', newline='') as handle:
+            cell = next(csv.DictReader(handle))
+        self.assertEqual(cell['freq_khz_min'], '')
+        self.assertEqual(cell['temp_max_c'], '')
+
+    def test_a_manifest_recorded_before_frequency_is_absent_not_null_and_still_valid(self):
+        run = self.root / RUN_A_REL
+        manifest = campaign.load(run / 'run.yaml')
+        self.assertNotIn('frequency', manifest['threads'])
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        self.assertEqual(report_run.main(['--run-dir', str(run)], root=self.root), 0)
+        self.assertNotIn('CPU frequency / temperature', (run / 'report.md').read_text())
 
     def test_coverage_is_judged_against_the_profiles_own_thread_rows(self):
         # `profile_threads` gives one profile its own budgets. The recorder writes
