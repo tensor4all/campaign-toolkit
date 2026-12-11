@@ -1,0 +1,144 @@
+"""Unit tests for the per-row clock/temperature sampler (#119).
+
+Nothing here reads the host's real /sys: every test builds a fake tree (and, where a clock is
+needed, a fake clock), so the expected min/mean/max are exact and the test stays small.
+"""
+import csv
+import pathlib
+import sys
+import tempfile
+import unittest
+
+TOOLKIT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(TOOLKIT))
+
+from campaign_toolkit import frequency, record_run  # noqa: E402
+
+
+def fake_sysfs(root, freqs, temps=(45.0,)):
+    """A sysfs tree with one cpufreq file per CPU and one hwmon temp file per value."""
+    root = pathlib.Path(root)
+    for cpu, khz in freqs.items():
+        directory = root / f"sys/devices/system/cpu/cpu{cpu}/cpufreq"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "scaling_cur_freq").write_text(str(khz))
+    hwmon = root / "sys/class/hwmon/hwmon0"
+    hwmon.mkdir(parents=True, exist_ok=True)
+    for stale in hwmon.glob("temp*_input"):
+        stale.unlink()
+    for index, celsius in enumerate(temps, start=1):
+        (hwmon / f"temp{index}_input").write_text(str(int(celsius * 1000)))
+    return root
+
+
+class FrequencyTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+
+    def test_min_mean_max_are_exact_at_a_fixed_fake_clock(self):
+        freqs = fake_sysfs(self.root / "sysfs", {0: 3_000_000, 1: 2_999_000}, (45.0, 47.5))
+        clock = iter([100.0, 110.0, 120.0])
+        sampler = frequency.Sampler({0, 1}, root=freqs, clock=lambda: next(clock))
+        # The clock is fake and time does not advance between takes, so the test is exact.
+        for khz0, khz1, temp in ((3_000_000, 2_999_000, 45.0),
+                                 (2_998_000, 3_000_000, 47.5),
+                                 (3_000_000, 2_998_000, 46.0)):
+            fake_sysfs(freqs, {0: khz0, 1: khz1}, (temp,))
+            sampler.take()
+        self.assertEqual([s["timestamp"] for s in sampler.samples], [100.0, 110.0, 120.0])
+        summary = frequency.summarise(sampler.samples)
+        self.assertEqual(summary["freq_khz"]["min"], 2_998_000)
+        self.assertEqual(summary["freq_khz"]["mean"], round(17_995_000 / 6, 3))
+        self.assertEqual(summary["temp_max_c"], 47.5)
+        self.assertEqual(summary["sample_count"], 3)
+        sidecar = self.root / "run0-small-1t.freq.csv"
+        frequency.write_samples(sidecar, sampler.samples)
+        with open(sidecar, newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows), 6)
+        self.assertEqual([row["timestamp_unix"] for row in rows],
+                         ["100.0", "100.0", "110.0", "110.0", "120.0", "120.0"])
+        self.assertEqual([row["freq_khz"] for row in rows],
+                         ["3000000", "2999000", "2998000", "3000000", "3000000", "2998000"])
+        self.assertEqual([row["temp_max_c"] for row in rows],
+                         ["45.0", "45.0", "47.5", "47.5", "46.0", "46.0"])
+
+    def test_a_missing_sysfs_file_is_null_not_zero_and_not_a_crash(self):
+        empty = self.root / "empty"
+        empty.mkdir()
+        sampler = frequency.Sampler({0, 1}, root=empty, clock=lambda: 7.0)
+        sampler.take()
+        summary = frequency.summarise(sampler.samples)
+        self.assertIsNone(summary["freq_khz"])
+        self.assertIsNone(summary["temp_max_c"])
+        sidecar = self.root / "empty.freq.csv"
+        frequency.write_samples(sidecar, sampler.samples)
+        with open(sidecar, newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual([(row["cpu"], row["freq_khz"], row["temp_max_c"]) for row in rows],
+                         [("0", "", ""), ("1", "", "")])
+
+    def test_a_row_with_no_observer_still_samples_and_is_marked_unobserved(self):
+        profile = {"name": "p", "thread_rows": [
+            {"threads": 1, "measured": "0", "observer": ""},
+            {"threads": 2, "measured": "0,1", "observer": "2-3"},
+        ]}
+        absent = record_run.frequency_observer(profile, 1, "0")
+        present = record_run.frequency_observer(profile, 2, "0,1")
+        self.assertEqual(absent["cpus"], set())
+        self.assertEqual(present["cpus"], {2, 3})
+        # The same sampler, with the absent observer, still takes a sample from the fake tree.
+        freqs = fake_sysfs(self.root / "sysfs", {0: 2_500_000}, (40.0,))
+        sampler = frequency.Sampler({0}, observer=absent["cpus"], root=freqs, clock=lambda: 1.0)
+        sampler.take()
+        self.assertEqual(frequency.summarise(sampler.samples)["freq_khz"]["min"], 2_500_000)
+
+    def test_the_guard_status_reuses_the_manifest_problem_shape(self):
+        low = {"freq_khz": {"min": 2_400_000, "mean": 2_450_000.0}, "temp_max_c": 80.0,
+               "sample_count": 2}
+        status, problems = frequency.guard(2_500_000, low)
+        self.assertEqual(status, "below_min_freq")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("2400000", problems[0])
+        self.assertEqual(frequency.guard(2_500_000, {"freq_khz": None, "temp_max_c": None,
+                                                     "sample_count": 1}),
+                         ("unmeasured", ["the profile declares min_freq_khz 2500000, but no "
+                                         "scaling_cur_freq sample was readable for this row"]))
+        self.assertEqual(frequency.guard(None, low), ("ok", []))
+        self.assertEqual(frequency.guard(None, {"freq_khz": None, "temp_max_c": None,
+                                                "sample_count": 0}), ("ok", []))
+
+    def test_campaign_declared_columns_are_appended_to_an_existing_csv(self):
+        path = self.root / "cell.csv"
+        path.write_text("row,total_ms,note\nmul,1.5,\n")
+        stats = {"freq_khz": {"min": 2_998_000, "mean": 2_999_500.5},
+                 "temp_max_c": 47.5, "sample_count": 2}
+        columns = {"freq_khz_min": "freq_min_khz", "freq_khz_mean": "freq_mean_khz",
+                   "temp_max_c": "temp_c"}
+        self.assertTrue(frequency.annotate_csv(path, stats, columns))
+        with open(path, newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(list(rows[0]), ["row", "total_ms", "note", "freq_min_khz",
+                                         "freq_mean_khz", "temp_c"])
+        self.assertEqual(rows[0]["freq_min_khz"], "2998000")
+        self.assertEqual(rows[0]["freq_mean_khz"], "2999500.5")
+        self.assertEqual(rows[0]["temp_c"], "47.5")
+        # A harness value already present is not overwritten; a null statistic is blank, not 0.
+        path.write_text("row,freq_min_khz\nmul,123\n")
+        frequency.annotate_csv(path, {"freq_khz": None, "temp_max_c": None, "sample_count": 0},
+                               {"freq_khz_min": "freq_min_khz", "temp_max_c": "temp_c"})
+        with open(path, newline="") as handle:
+            row = next(csv.DictReader(handle))
+        self.assertEqual(row["freq_min_khz"], "123")
+        self.assertEqual(row["temp_c"], "")
+
+    def test_an_empty_sysfs_tree_writes_a_header_only_sidecar(self):
+        sidecar = self.root / "nothing.freq.csv"
+        frequency.write_samples(sidecar, [])
+        self.assertEqual(sidecar.read_text(), ",".join(frequency.SAMPLE_FIELDS) + "\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

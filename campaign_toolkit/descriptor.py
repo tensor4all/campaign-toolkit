@@ -299,6 +299,15 @@ class Descriptor:
     def csv_columns(self) -> list:
         return list(self.data.get("csv_columns", []))
 
+    @property
+    def row_sample_columns(self) -> dict:
+        """`row_samples.columns`: statistic -> this campaign's CSV column name ({} if none).
+
+        The recorder reads the per-cell frequency/temperature statistics from sysfs; the
+        campaign names the columns they land in, so the package holds no campaign's naming.
+        """
+        return dict((self.data.get("row_samples") or {}).get("columns") or {})
+
     # ---- report / presentation -----------------------------------------
     @property
     def report(self) -> dict:

@@ -398,6 +398,34 @@
         "minLength": 1
       }
     },
+    "row_samples": {
+      "description": "The per-cell frequency/temperature statistics the recorder adds to each CSV (#119). The package reads sysfs; each campaign names the columns here, so the toolkit holds no campaign's naming. Absent means the recorder writes the raw `<cell>.freq.csv` sidecar and the manifest fields but adds no CSV columns.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "columns"
+      ],
+      "properties": {
+        "columns": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "freq_khz_min": {
+              "type": "string",
+              "minLength": 1
+            },
+            "freq_khz_mean": {
+              "type": "string",
+              "minLength": 1
+            },
+            "temp_max_c": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
     "case_axes": {
       "description": "CSV columns, beyond regime/family/dtype/shape/batch/row/threads, that identify a cell. A declared axis is part of the key a report table and a comparison are grouped by -- two values are two cells and are never pooled -- and it is printed in the case label and in each report section heading. `k`, the third index of a three-index shape, is read from the CSV whenever the column is declared and needs no entry here.",
       "type": "array",

@@ -60,6 +60,12 @@ def publish(run_dir):
                  f"(threads.allocation.ok is false); the page would state a placement nobody got. "
                  f"Nothing published:\n  " + "\n  ".join(
                      f"{key}T: {p}" for key, row in allocation["rows"].items() for p in row["problems"]))
+    frequency = (manifest["threads"] or {}).get("frequency")
+    if frequency and not frequency["ok"]:
+        sys.exit(f"ERROR: {run_dir}/run.yaml records a row that cannot show it held the "
+                 f"profile's min_freq_khz (threads.frequency.ok is false); the cells were measured "
+                 f"under a clock dip or with no readable clock. Nothing published:\n  " + "\n  ".join(
+                     f"{key}T: {p}" for key, row in frequency["rows"].items() for p in row["problems"]))
     # The recorder validates before it publishes, but a hand-run publication has to meet the same
     # bar: publishing is what makes a number citable, so it is not a step that may skip the gate.
     check = descriptor.run_module("validate_run", [str(run_dir / "run.yaml")],

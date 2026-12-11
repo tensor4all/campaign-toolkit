@@ -116,6 +116,11 @@
           }
         }
       }
+    },
+    "min_freq_khz": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Optional floor for the measured CPUs' `scaling_cur_freq` during a cell (#119). A row whose sampled frequency falls below it is recorded with a problem, the recorder exits non-zero and the run is not published. Absent means no guard: the samples are recorded and nothing is refused."
     }
   }
 }

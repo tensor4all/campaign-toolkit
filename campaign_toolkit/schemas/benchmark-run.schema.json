@@ -589,6 +589,131 @@
             }
           }
         },
+        "frequency": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "interval_s",
+            "source",
+            "ok",
+            "rows"
+          ],
+          "description": "Per-row samples of each measured CPU's `cpufreq/scaling_cur_freq` and the highest hwmon temperature, taken during the cells (#119). `ok` is false when a row's measured CPUs fell below the profile's optional `min_freq_khz` (or a declared floor could not be measured); such a run is recorded but not published. Absent from manifests recorded before this field existed.",
+          "properties": {
+            "interval_s": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "source": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "rows": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cpus",
+                  "observer_cpus",
+                  "observer_source",
+                  "unobserved",
+                  "min_freq_khz",
+                  "samples",
+                  "cells",
+                  "freq_khz",
+                  "temp_max_c",
+                  "sample_count",
+                  "status",
+                  "problems"
+                ],
+                "properties": {
+                  "cpus": {
+                    "type": "string",
+                    "description": "The row's measured CPUs as declared (the same string as `threads.cpu_sets`)."
+                  },
+                  "observer_cpus": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "The CPUs the sampling thread was pinned to; null when the row declares no observer."
+                  },
+                  "observer_source": {
+                    "type": "string"
+                  },
+                  "unobserved": {
+                    "type": "boolean",
+                    "description": "True when the row has no observer CPU: the samples were taken from the recorder's own CPUs, at the same rate, and the manifest says so instead of omitting the row."
+                  },
+                  "min_freq_khz": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "description": "The profile's declared floor for this row, or null when it declares none (no guard)."
+                  },
+                  "samples": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "The raw sample sidecars (`<cell>.freq.csv`) beside this row's cells, relative to the run directory."
+                  },
+                  "cells": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "freq_khz": {
+                    "type": [
+                      "object",
+                      "null"
+                    ],
+                    "additionalProperties": false,
+                    "required": [
+                      "min",
+                      "mean"
+                    ],
+                    "properties": {
+                      "min": {
+                        "type": "integer"
+                      },
+                      "mean": {
+                        "type": "number"
+                      }
+                    }
+                  },
+                  "temp_max_c": {
+                    "type": [
+                      "number",
+                      "null"
+                    ],
+                    "description": "The highest hwmon temperature seen during the row; null when no sensor was readable."
+                  },
+                  "sample_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "status": {
+                    "enum": [
+                      "ok",
+                      "below_min_freq",
+                      "unmeasured"
+                    ]
+                  },
+                  "problems": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "pinned": {
           "type": "boolean",
           "description": "Whether the measured process was pinned to `cpu_sets`. False on a profile declaring `pinned: false`: the CPU sets are then `unpinned`, no observer split or idle gate applied, and the run is not comparable with a pinned profile's. Absent from manifests recorded before this field existed, which were all pinned."
