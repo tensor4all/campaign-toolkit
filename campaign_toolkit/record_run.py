@@ -1445,6 +1445,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     env = dict(os.environ)
     if quiet_session is not None and quiet_session.enable_ram and quiet_session.stage_tmp_dir is not None:
         env["TMPDIR"] = str(quiet_session.stage_tmp_dir)
+        env["PINNED_EVIDENCE_DIR"] = str(quiet_session.stage_root / "failed-evidence")
     if profile.get("placement"):
         env["PINNED_PLACEMENT"] = profile["placement"]  # the label, the launcher and the check share one source (#176)
     for variable in d.vendor_env:

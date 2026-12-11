@@ -597,11 +597,11 @@ ssh evo2 "cd \$HOME/work/colmat-evo2/small-mkl && sbatch --parsable --chdir=\$HO
   --export=ALL,PYTHONPATH=\$HOME/work/campaign-toolkit,CAMPAIGN_QUIET_CELL=1 scripts/evo2/run.sbatch small mkl"
 ```
 
-Invocation from `tensor4all/tenferro-benchmark` (wrapping a cell via `scripts/bench_ram.sh`):
+Invocation from `tensor4all/tenferro-benchmark` (wrapping a 16T cell via `scripts/bench_ram.sh`):
 
 ```bash
-ssh evo2 "cd \$HOME/work/tenferro-evo2 && sbatch --parsable -p bench -N 1 -n 1 -c 16 --exclusive -t 01:00:00 \
-  --wrap='\$HOME/work/campaign-toolkit/scripts/bench_ram.sh --threads 16 --quiet-json data/results/evo2-zen5-16c/cpu/quiet-\${SLURM_JOB_ID}.json -- bash scripts/evo2/run.sbatch --cell einsum-t8'"
+ssh evo2 "cd \$HOME/work/tenferro-evo2 && sbatch --parsable -p bench -N 1 -n 1 -c 16 --mem=29000M --exclusive -t 01:00:00 \
+  --wrap='\$HOME/work/campaign-toolkit/scripts/bench_ram.sh --threads 16 --quiet-json data/results/evo2-zen5-16c/cpu/quiet-\${SLURM_JOB_ID}.json -- env EVO2_THREADS=16 bash scripts/evo2/run.sbatch small_work'"
 ```
 
 ## Layout

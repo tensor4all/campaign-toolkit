@@ -454,8 +454,14 @@ class QuietCellSession:
             else None
         )
         self._prev_handlers: dict[int, object] = {}
+        self._stage_created: bool = False
+        self._stop_attempted: bool = False
+        self._closing: bool = False
 
     def _on_signal(self, signum, _frame):
+        # Never abort in-flight service restoration or RAM cleanup on a duplicate signal.
+        if self._closing:
+            return
         # Raising SystemExit lets the surrounding `with` / `finally` restore services and clean RAM.
         raise SystemExit(128 + signum)
 
@@ -479,6 +485,7 @@ class QuietCellSession:
                 )
                 try:
                     self.stage_root.mkdir(parents=True, exist_ok=True)
+                    self._stage_created = True
                     self.stage_tmp_dir = self.stage_root / "tmp"
                     self.stage_tmp_dir.mkdir(parents=True, exist_ok=True)
                     self.stage_work_dir = (
@@ -497,6 +504,7 @@ class QuietCellSession:
                         f"failed to initialize RAM stage {self.stage_root}: {exc}"
                     ) from exc
             if self.controller is not None:
+                self._stop_attempted = True
                 self.controller.stop_all()
         except BaseException:
             self.close()
@@ -603,12 +611,13 @@ class QuietCellSession:
 
     def close(self) -> None:
         """Unconditionally restore services, clean RAM stage, and restore signal handlers."""
+        self._closing = True
         try:
-            if self.controller is not None:
+            if self.controller is not None and self._stop_attempted:
                 self.controller.restore_all()
         finally:
             try:
-                if self.enable_ram and not self.cleaned:
+                if self.enable_ram and self._stage_created and not self.cleaned:
                     self.cleanup_ram()
             finally:
                 for sig, prev in self._prev_handlers.items():
@@ -617,6 +626,7 @@ class QuietCellSession:
                     except ValueError:
                         pass
                 self._prev_handlers.clear()
+                self._closing = False
 
     def __exit__(self, _exc_type, _exc, _tb) -> None:
         self.close()

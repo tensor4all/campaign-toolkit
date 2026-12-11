@@ -201,6 +201,55 @@ class QuietCellUnitTest(unittest.TestCase):
             ],
         )
 
+    def test_session_enter_budget_failure_does_not_touch_services_or_preexisting_dir(self):
+        ctl_bin, log_path = make_fake_systemctl(self.root)
+        preexisting = self.ram_root / "pre77"
+        preexisting.mkdir()
+        (preexisting / "existing.bin").write_bytes(b"x" * 200)
+
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            with quiet_cell.QuietCellSession(
+                job_id="pre77",
+                ram_root=self.ram_root,
+                max_bytes=64,
+                enable_ram=True,
+                manage_services=True,
+                systemctl=str(ctl_bin),
+                env={},
+            ):
+                self.fail("must not enter body when budget check fails")
+
+        self.assertTrue((preexisting / "existing.bin").is_file())
+        self.assertEqual(read_systemctl_log(log_path), [])
+
+    def test_session_close_ignores_reentrant_signal(self):
+        ctl_bin, log_path = make_fake_systemctl(self.root)
+        session = quiet_cell.QuietCellSession(
+            job_id="sig77",
+            ram_root=self.ram_root,
+            max_bytes=4096,
+            enable_ram=True,
+            manage_services=True,
+            systemctl=str(ctl_bin),
+            env={},
+            install_signal_handlers=False,
+        )
+        with session:
+            session._closing = True
+            # Must not raise SystemExit while cleanup/restore is already in progress.
+            session._on_signal(signal.SIGTERM, None)
+            session._closing = False
+        self.assertFalse((self.ram_root / "sig77").exists())
+        self.assertEqual(
+            read_systemctl_log(log_path),
+            [
+                ["--user", "stop", "kache.service"],
+                ["--user", "stop", "docker.service"],
+                ["--user", "start", "kache.service"],
+                ["--user", "start", "docker.service"],
+            ],
+        )
+
     def test_includes_16t_helper(self):
         self.assertTrue(quiet_cell.includes_16t("1,4,8,16"))
         self.assertTrue(quiet_cell.includes_16t("16"))
@@ -735,6 +784,13 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
             "    print('all comparisons within tolerance')\n"
             "    sys.exit(0)\n"
             "if cmd == 'run':\n"
+            "    stage = os.environ.get('CAMPAIGN_BENCH_RAM_ROOT')\n"
+            "    if stage:\n"
+            "        for var in ('TMPDIR', 'PINNED_EVIDENCE_DIR'):\n"
+            "            val = os.environ.get(var, '')\n"
+            "            if not pathlib.Path(val).is_relative_to(pathlib.Path(stage)):\n"
+            "                sys.stderr.write(f'ERROR: {var}={val!r} escaped RAM stage {stage!r}\\n')\n"
+            "                sys.exit(8)\n"
             "    csv_path = pathlib.Path(sys.argv[sys.argv.index('--csv') + 1])\n"
             "    with csv_path.open('w', newline='') as handle:\n"
             "        w = csv.writer(handle)\n"
