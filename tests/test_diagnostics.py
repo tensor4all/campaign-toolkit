@@ -416,16 +416,22 @@ class DiagnosticsTest(unittest.TestCase):
             self.assertIs(rec['ok'], True)
 
     def test_a_prechecked_arm_source_still_fails_the_cross_arm_identity_pass(self):
-        # #132 note 8 follow-up: the pre-check keeps its paths, but the identity pass still runs
-        # over every name, so one file reached through two arms is refused when `prechecked` holds
-        # one of them.
+        # #132 note 8 follow-up / #135 review 1: the two arms reach one verify CSV only through the
+        # pre-checked entry. `arm_paths` names two different directories, so normalization alone
+        # cannot produce the collision: the ValueError pins both the identity pass over pre-checked
+        # names and `prechecked`'s precedence over `arm_paths`.
         with tempfile.TemporaryDirectory() as tmp:
-            d = pathlib.Path(tmp) / 'arm'
-            d.mkdir()
-            self.write(d / 'verify-small-1t.csv', [self.row(ARM_A)])
+            tmp = pathlib.Path(tmp)
+            dir_a, dir_b = tmp / 'arm_a', tmp / 'arm_b'
+            dir_a.mkdir()
+            dir_b.mkdir()
+            self.write(dir_a / 'verify-small-1t.csv', [self.row(ARM_A)])
+            self.write(dir_b / 'verify-small-1t.csv', [self.row(ARM_A, row='ref')])
+            # Without `prechecked`, 'ref' is dir_b and the two arms compare fine.
+            self.assertIs(diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b})['ok'], True)
+            checked = diagnostics.check_arm_sources({'ref': dir_a})
             with self.assertRaisesRegex(ValueError, 'resolve to the same verify CSV'):
-                diagnostics.compare_arms({'algo': d, 'ref': d},
-                                         prechecked=diagnostics.check_arm_sources({'ref': d}))
+                diagnostics.compare_arms({'algo': dir_a, 'ref': dir_b}, prechecked=checked)
 
     def test_broken_verify_csv_symlink_raises_value_error_not_file_not_found(self):
         # #129(f): a broken symlink matched by verify-*.csv glob raises ValueError cleanly.

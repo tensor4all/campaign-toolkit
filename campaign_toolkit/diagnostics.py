@@ -289,9 +289,13 @@ def check_arm_sources(arm_paths, prechecked=None):
     and are not globbed or normalized a second time; they are still resolved and `stat`ed for the
     identity check, and a missing file is still refused. The cross-arm identity pass still covers
     every arm, the pre-checked ones included, because that is what refuses one file reached through
-    two arms. An entry in `prechecked` wins over `arm_paths` for its name: it is used as returned,
-    without checking that it names the same source `arm_paths` gives (re-deriving that would be the
-    second normalization this parameter exists to avoid).
+    two arms. The comprehension is written `prechecked.get(name) or _normalize_arm_paths(name,
+    src)`, so a truthy entry in `prechecked` wins over `arm_paths` for its name and is used as
+    returned, without checking that it names the same source `arm_paths` gives (re-deriving that
+    would be the second normalization this parameter exists to avoid); a missing entry, or one
+    whose value is empty or otherwise false, falls back to normalizing `arm_paths[name]` (this
+    function never returns an empty list for an arm, since it refuses one with no `verify-*.csv`,
+    but the `or` is what the code does).
     """
     prechecked = prechecked or {}
     normalized = {name: prechecked.get(name) or _normalize_arm_paths(name, src)
