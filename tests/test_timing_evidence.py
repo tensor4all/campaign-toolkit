@@ -778,3 +778,116 @@ class TimingEvidenceTest(unittest.TestCase):
             self.validate(bare)
         # (iii) with the note it is accepted
         self.validate(self._omitted_render_fixture(note=True))
+
+    def _job_3246579_checked_omission_fixture(self):
+        """A checked-census v2 run matching colmat-benchmark#209 / ohtaka job 3246579.
+
+        The verify census contains the omitted `full_piv_lu` 8192 `lapack-mkl` base cell under its
+        verify-side note (distinct from the timing CSV's omission note), while non-omitted cells
+        keep their multi-variant notes (`api-inclusive` and `''`) checked by 11-tuple identity.
+        """
+        engines = ['colmat', 'lapack-mkl']
+        reason = (
+            'vendor full_piv_lu (?getc2, unblocked) at 8192 is not run: '
+            'extrapolated, not measured, from a 2048 cell on 16T that exceeded '
+            '3600 s (#189) with cost scaling as n^3, so it would not fit a '
+            '30-minute allocation, see #190'
+        )
+        manifest = {
+            **{name: {'commit': 'abc', 'dirty': False}
+               for name in ('library', 'harness', 'toolkit')},
+            'binary': {'path': '/synthetic/not-executed', 'sha256': '0' * 64},
+            'timing_policy': {'version': 2, 'statistic': 'median', 'repetitions': 2,
+                              'row_rotation_step': 1},
+            'run_spec': {'aa': 2, 'dtypes': ['f64'], 'order': ['f'], 'engines': engines,
+                         'populations': [{'regime': 'linalg-ohtaka', 'families': ['full_piv_lu'],
+                                          'n': ['4096', '8192'], 'batch': [1]}]},
+            'threads': {'counts': [128]},
+            'verification_files': ['verify-linalg-ohtaka-128t.csv'],
+            'result_files': [f'run{repeat}-linalg-ohtaka-128t.csv' for repeat in range(2)],
+            'harness_env': {'FBENCH_CELL_OMIT': f'full_piv_lu|8192|*|lapack-*={reason}'},
+        }
+
+        def row(n, engine, note='', **extra):
+            return (dict(zip(timing_evidence.BASE,
+                             ('linalg-ohtaka', 'full_piv_lu', 'f64', 'f', n, n, '', '1', engine, '128')))
+                    | {'note': note, 'status': 'ok', 'samples_ms': '', 'total_ms': '',
+                       'per_item_us': '', 'rayon_threads': '128', 'vendor_threads': '128'} | extra)
+
+        census = []
+        for n in ('4096', '8192'):
+            census.append(row(n, 'colmat', 'api-inclusive'))
+            census.append(row(n, 'colmat', ''))
+            # Keep a verify-side note on the omitted base cell that differs from the timing skip note.
+            census.append(row(n, 'lapack-mkl', 'verify-census' if n == '8192' else ''))
+        self.write('verify-linalg-ohtaka-128t.csv', census)
+
+        for repeat, name in enumerate(manifest['result_files']):
+            order = engines[repeat:] + engines[:repeat]
+            timed = {'samples_ms': json.dumps([10 + repeat, 30 + repeat]),
+                     'total_ms': str(20 + repeat), 'per_item_us': str((20 + repeat) * 1000)}
+            rows = []
+            for n in ('4096', '8192'):
+                for engine in order:
+                    if engine == 'colmat':
+                        rows.append(row(n, 'colmat', 'api-inclusive', **timed))
+                        rows.append(row(n, 'colmat', '', **timed))
+                    elif n == '8192':
+                        rows.append(row(n, 'lapack-mkl',
+                                        f"omitted by the suite's declaration: {reason}",
+                                        status='skipped'))
+                    else:
+                        rows.append(row(n, 'lapack-mkl', '', **timed))
+            self.write(name, rows)
+        return manifest, reason
+
+    def test_job_3246579_declared_omission_accepts_skipped_row_with_different_census_note(self):
+        manifest, _ = self._job_3246579_checked_omission_fixture()
+        timing_evidence.validate(manifest, self.root)
+
+    def test_job_3246579_undeclared_skipped_row_is_rejected(self):
+        manifest, _ = self._job_3246579_checked_omission_fixture()
+        # Removing the declaration turns the skipped lapack-mkl 8192 row into an undeclared skip.
+        undeclared = copy.deepcopy(manifest)
+        undeclared['harness_env'].pop('FBENCH_CELL_OMIT')
+        with self.assertRaisesRegex(ValueError, 'missing, unexpected or status-changed'):
+            timing_evidence.validate(undeclared, self.root)
+
+        # Keeping the declaration for lapack-* only, skipping colmat at 8192 is still rejected.
+        name = 'run0-linalg-ohtaka-128t.csv'
+        rows = [
+            (r | {'status': 'skipped', 'samples_ms': '', 'total_ms': '', 'per_item_us': '',
+                  'note': "omitted by the suite's declaration: undeclared engine"}
+             if r['n'] == '8192' and r['row'] == 'colmat' and r['note'] == '' else r)
+            for r in self.rows(name)
+        ]
+        self.write(name, rows)
+        with self.assertRaisesRegex(ValueError, 'missing, unexpected or status-changed'):
+            timing_evidence.validate(manifest, self.root)
+
+    def test_job_3246579_declared_omission_measured_ok_is_rejected(self):
+        manifest, _ = self._job_3246579_checked_omission_fixture()
+        name = 'run0-linalg-ohtaka-128t.csv'
+        rows = [
+            (r | {'status': 'ok', 'note': 'verify-census', 'samples_ms': '[10, 30]',
+                  'total_ms': '20', 'per_item_us': '20000'}
+             if r['n'] == '8192' and r['row'] == 'lapack-mkl' else r)
+            for r in self.rows(name)
+        ]
+        self.write(name, rows)
+        with self.assertRaisesRegex(ValueError, 'declared omission cell missing or not skipped'):
+            timing_evidence.validate(manifest, self.root)
+
+    def test_job_3246579_declared_omission_without_declared_reason_is_rejected(self):
+        manifest, _ = self._job_3246579_checked_omission_fixture()
+        for bad_note in ('', "omitted by the suite's declaration: wrong reason"):
+            with self.subTest(note=bad_note):
+                for name in manifest['result_files']:
+                    rows = [
+                        (r | {'note': bad_note}
+                         if r['n'] == '8192' and r['row'] == 'lapack-mkl' else r)
+                        for r in self.rows(name)
+                    ]
+                    self.write(name, rows)
+                with self.assertRaisesRegex(ValueError, 'does not carry the declared reason'):
+                    timing_evidence.validate(manifest, self.root)
