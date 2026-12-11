@@ -1002,6 +1002,9 @@ def main(argv=None, root=None):
     # The profile's own budgets when the suite scopes some to it (`profile_threads`).
     declared_threads = threads_for(suite, args.profile)
     threads = [int(t) for t in args.threads.split(",")] if args.threads else declared_threads
+    if not covered or not threads:
+        sys.exit("ERROR: the selected regimes/families/shapes leave no population or thread row; "
+                 "nothing would be measured")
     dtypes = args.dtypes.split(",") if args.dtypes else spec["dtypes"]
     # A declared case axis -- the memory order, in the campaigns that declare one. It is part
     # of a cell's identity, so it is recorded and it is part of the coverage comparison.
@@ -1268,6 +1271,8 @@ def main(argv=None, root=None):
                 observer = frequency_observer(profile, t, measured_spec) if is_pinned else None
                 sampler = (frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
                            if is_pinned else None)
+                # Every sampler in one run is constructed with the same interval; the last one is
+                # the interval the manifest records (last wins, and they agree today).
                 if sampler:
                     sampling_interval = sampler.interval
                 try:
@@ -1304,11 +1309,13 @@ def main(argv=None, root=None):
                         "samples": [],
                         "cells": 0,
                         "_samples": [],
+                        "_pin_error": False,
                     })
                     pin_error = sampler.pin_error if sampler else None
-                    if pin_error and "; the sampling thread could not be pinned:" not in row["observer_source"]:
+                    if pin_error and not row["_pin_error"]:
                         row["observer_source"] += (f"; the sampling thread could not be pinned: "
                                                    f"{pin_error}")
+                        row["_pin_error"] = True
                 (run_dir / f"{stem}.guard").write_text(r.stderr)
                 guards.append(f"{stem}.guard")
                 if r.returncode == 75:
@@ -1365,10 +1372,11 @@ def main(argv=None, root=None):
     # `min_freq_khz` is recorded with a problem, exactly like a bad allocation: the page says so,
     # the run exits non-zero and publish_report refuses it.
     frequency_record = None
-    if is_pinned:
+    if is_pinned and sampling_interval is not None:
         rows = {}
         for key, row in frequency_rows.items():
             samples = row.pop("_samples")
+            row.pop("_pin_error", None)
             stats = frequency.summarise(samples)
             row.update(stats)
             row["status"], row["problems"] = frequency.guard(row["min_freq_khz"], stats)

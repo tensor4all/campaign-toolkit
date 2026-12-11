@@ -113,9 +113,12 @@ class FrequencyTest(unittest.TestCase):
                                                 "sample_count": 0}), ("ok", []))
 
     def test_the_run_schema_rejects_a_zero_sampling_interval(self):
-        schema = json.loads((TOOLKIT / "campaign_toolkit/schemas/benchmark-run.schema.json")
-                            .read_text())
+        packaged = TOOLKIT / "campaign_toolkit/schemas/benchmark-run.schema.json"
+        top_level = TOOLKIT / "schemas/benchmark-run.schema.json"
+        self.assertEqual(packaged.read_bytes(), top_level.read_bytes())
+        schema = json.loads(packaged.read_text())
         interval = schema["properties"]["threads"]["properties"]["frequency"]["properties"]["interval_s"]
+        self.assertEqual(interval["minimum"], 0.001)
         jsonschema_lite.validate(10.0, interval)
         with self.assertRaises(jsonschema_lite.ValidationError):
             jsonschema_lite.validate(0, interval)
@@ -143,7 +146,8 @@ class FrequencyTest(unittest.TestCase):
         sampler._thread = stuck
         sampler.stop()
         stuck.join.assert_called_once()
-        self.assertGreater(stuck.join.call_args.kwargs["timeout"], 0)
+        self.assertEqual(stuck.join.call_args.kwargs["timeout"],
+                         max(1.0, min(sampler.interval, 30.0)))
         self.assertIs(sampler._thread, stuck)
         sampler.take()
         self.assertEqual(len(sampler.samples), 1)
@@ -167,6 +171,9 @@ class FrequencyTest(unittest.TestCase):
         record = {"interval_s": 10.0, "source": frequency.SOURCE,
                   "ok": not base["problems"], "rows": {"1": base}}
         return {"threads": {"counts": [1], "cpu_sets": {"1": "0"}, "frequency": record}}
+
+    def test_frequency_errors_accepts_a_consistent_row(self):
+        self.assertEqual(validate_run.frequency_errors(self._frequency_manifest()), [])
 
     def test_frequency_errors_rejects_a_row_whose_cpus_are_not_the_declared_set(self):
         errors = validate_run.frequency_errors(self._frequency_manifest(cpus="1"))

@@ -12,10 +12,10 @@ macOS, where it reports almost nothing. The samples are retained beside the cell
 manifest. A profile may declare `min_freq_khz`; a row below it carries a problem, the recorder
 exits non-zero and the run is not published -- the same mechanics a bad CPU allocation uses.
 
-The first sample is taken before `pinned.sh` runs its idle gate and before the measured process
-starts. On a host that scales the clock down at idle that idle value is part of the row's `min`,
-so a cell that held the floor while it was measured can still trip a declared `min_freq_khz`.
-The guard is opt-in; this is stated, not corrected here.
+The first sample is taken before `pinned.sh` runs its idle gate. On a host that scales the clock
+down at idle that idle value is part of the row's `min`, so a cell that held the floor while it was
+measured can still trip a declared `min_freq_khz`. The guard is opt-in; this is stated, not
+corrected here.
 """
 from __future__ import annotations
 

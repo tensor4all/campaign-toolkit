@@ -211,7 +211,8 @@ class FixtureCampaignTest(unittest.TestCase):
             declared['profiles'][0]['min_freq_khz'] = min_freq
         profiles.write_text(yaml.safe_dump(declared))
 
-    def _record_with_frequency(self, label, min_freq=None, observer='1-7', sysfs=None, aa=1):
+    def _record_with_frequency(self, label, min_freq=None, observer='1-7', sysfs=None, aa=1,
+                               regimes=None):
         """Record one 1T cell with the profile above, and a fake topology so it is host-independent."""
         original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
         source_csv = self.root / RUN_A_REL / original['result_files'][0]
@@ -236,7 +237,8 @@ class FixtureCampaignTest(unittest.TestCase):
                 stack.enter_context(mock.patch.object(frequency, 'SYSFS_ROOT', str(sysfs)))
             code = record_run.main(['fixture-cpu', 'fixture-kernels', '--threads', '1',
                                     '--label', label, '--allow-local-commits',
-                                    *(['--aa', str(aa)] if aa != 1 else [])], root=self.root)
+                                    *(['--aa', str(aa)] if aa != 1 else []),
+                                    *(['--regimes', regimes] if regimes else [])], root=self.root)
         run = sorted((self.root / RUN_A_REL).parent.glob(f'*-{label}'))[-1]
         return code, run
 
@@ -322,6 +324,10 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertEqual(code, 0)
         record = campaign.load(run / 'run.yaml')['threads']['frequency']
         self.assertEqual(record['interval_s'], 0.25)
+
+    def test_a_filter_that_leaves_no_cell_stops_before_a_run_is_recorded(self):
+        with self.assertRaisesRegex(SystemExit, 'nothing would be measured'):
+            self._record_with_frequency('empty', regimes='no-such-regime')
 
     def test_missing_frequency_files_are_null_and_the_run_still_validates(self):
         empty = pathlib.Path(self.tmp.name) / 'no-sysfs'
