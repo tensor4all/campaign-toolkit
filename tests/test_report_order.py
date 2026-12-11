@@ -168,6 +168,96 @@ class PageOrderTest(unittest.TestCase):
         self.assertIn('<li>command: <code>', rendered)
         self.assertNotIn('markdown="1"', rendered)
 
+    def test_declaration_link_is_checkout_independent_and_survives_suite_rename(self):
+        import subprocess
+        # Setting a checkout-local git remote must not alter rendered bytes when no repository is
+        # declared, nor leak `blob/main/...`.
+        without_git = self.text
+        subprocess.run(['git', '-C', str(self.root), 'init', '-q'], check=True)
+        subprocess.run(['git', '-C', str(self.root), 'remote', 'add', 'origin',
+                        'https://github.com/checkout-a/repo.git'], check=True)
+        with_remote_a = report_run.render(self.manifest, self.suite, self.rows, self.run)
+        self.assertEqual(with_remote_a, without_git)
+        self.assertNotIn('checkout-a', with_remote_a)
+        self.assertNotIn('([declaration](', with_remote_a)
+        self.assertNotIn(f'/blob/main/{SUITE_REL}', with_remote_a)
+
+        # When the campaign declares `repository`, the link uses the run's clean recorded
+        # `harness.commit` (never `main` and never `git remote`), so it is byte-identical across
+        # checkouts and does not 404 when the suite file is later renamed or removed from `main`.
+        desc_path = self.root / 'benchmarks/campaign.yaml'
+        desc = yaml.safe_load(desc_path.read_text())
+        desc['repository'] = 'https://github.com/tensor4all/fixture-benchmark'
+        desc_path.write_text(yaml.safe_dump(desc, sort_keys=False))
+        descriptor.set_root(self.root)
+        declared_a = report_run.render(self.manifest, self.suite, self.rows, self.run)
+        expected_url = (f'https://github.com/tensor4all/fixture-benchmark/blob/'
+                        f'{self.manifest["harness"]["commit"]}/{SUITE_REL}')
+        self.assertIn(f'([declaration]({expected_url}))', declared_a)
+        self.assertNotIn(f'/blob/main/{SUITE_REL}', declared_a)
+
+        # Different remote and renamed/absent suite file on disk: exact same link and bytes.
+        subprocess.run(['git', '-C', str(self.root), 'remote', 'set-url', 'origin',
+                        'git@github.com:someone-else/fork.git'], check=True)
+        (self.root / SUITE_REL).unlink()
+        self.assertFalse((self.root / SUITE_REL).exists())
+        declared_after_rename = report_run.render(self.manifest, self.suite, self.rows, self.run)
+        self.assertEqual(declared_after_rename, declared_a)
+
+        # Dirty or non-SHA harness commit or local-commits probe: drop the URL instead of inventing one.
+        for bad_harness in ({'commit': 'deadbeef', 'dirty': True},
+                            {'commit': 'unknown', 'dirty': False}):
+            manifest = copy.deepcopy(self.manifest)
+            manifest['harness'] = bad_harness
+            self.assertIsNone(report_run.blob_url(descriptor.current(), manifest, SUITE_REL))
+        local_manifest = copy.deepcopy(self.manifest)
+        local_manifest['local_commits_allowed'] = True
+        self.assertIsNone(report_run.blob_url(descriptor.current(), local_manifest, SUITE_REL))
+
+    def test_incomplete_note_is_once_per_group_and_skipped_note_sits_beside_its_table(self):
+        # Multi-family (`mul`, `solve`), multi-dtype (`f64`, `c64`): a failed cell on (small, 1T)
+        # must emit one Incomplete note for that (regime, threads) group rather than repeating it
+        # in every fold, and skipped-cell notes must sit inside the fold of the table they belong to.
+        manifest = copy.deepcopy(self.manifest)
+        manifest['run_spec']['dtypes'] = ['f64', 'c64']
+        manifest['failed_cells'] = [{
+            'cell': 'run0-small-1t', 'regime': 'small', 'threads': 1, 'repeat': 0,
+            'status': 1, 'kind': 'exit', 'archive': 'run0-small-1t.failed',
+        }]
+        rows = list(self.rows) + [dict(r, dtype='c64') for r in self.rows]
+        rows.append(dict(self.rows[0], family='mul', m='2', n='2', status='skipped'))
+        rows.append(dict(self.rows[0], family='absent', m='2', n='2', status='skipped'))
+        text = report_run.render(manifest, self.suite, rows, self.run)
+        self.assertEqual(text.count('Incomplete: process set(s) 0'), 1, text)
+        self.assertIn('**small, 1T — Incomplete: process set(s) 0', text)
+        # The `mul/2x2` skipped note is inside the `mul` fold, directly after its table, not inside
+        # `solve` and not detached after all folds.
+        mul_fold = text[text.index('<summary><code>mul</code>: f64</summary>'):]
+        mul_fold = mul_fold[:mul_fold.index('</details>')]
+        solve_fold = text[text.index('<summary><code>solve</code>: f64</summary>'):]
+        solve_fold = solve_fold[:solve_fold.index('</details>')]
+        self.assertIn('`mul/2x2`', mul_fold)
+        self.assertGreater(mul_fold.index('`mul/2x2`'), mul_fold.index('| `mul/'))
+        self.assertNotIn('`mul/2x2`', solve_fold)
+        after_folds = text[text.rindex('</details>', 0, text.index('## Measurement conditions')):]
+        self.assertNotIn('`mul/2x2`', after_folds)
+        # A skipped family with no table of its own is still reported under the folds with its regime.
+        self.assertIn('small: Not applicable to these shapes and reported as skipped: `absent/2x2`.',
+                      after_folds)
+
+        # Manifest-recorded `population['skipped']` follows the same placement rule.
+        pop_manifest = copy.deepcopy(manifest)
+        pop_manifest['run_spec']['populations'][0]['skipped'] = ['mul/2x2', 'absent/2x2']
+        pop_text = report_run.render(pop_manifest, self.suite, rows, self.run)
+        pop_mul_fold = pop_text[pop_text.index('<summary><code>mul</code>: f64</summary>'):]
+        pop_mul_fold = pop_mul_fold[:pop_mul_fold.index('</details>')]
+        pop_after = pop_text[pop_text.rindex('</details>', 0, pop_text.index('## Measurement conditions')):]
+        self.assertIn("Not applicable to this population's shapes and reported as skipped: `mul/2x2`.",
+                      pop_mul_fold)
+        self.assertNotIn('`mul/2x2`', pop_after)
+        self.assertIn("small: Not applicable to this population's shapes and reported as skipped: `absent/2x2`.",
+                      pop_after)
+
 
 if __name__ == '__main__':
     unittest.main()

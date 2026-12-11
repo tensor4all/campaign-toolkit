@@ -92,7 +92,7 @@ class ThroughputFiguresVariantsTest(unittest.TestCase):
     SERIES = [{'engine': 'faer-fork', 'label': 'fork', 'colour': '#111', 'run': [0]}]
     FAMILIES = {'gemm': {'coefficient': 2.0, 'label': '2n^3'}}
 
-    def _site(self, tmp, config):
+    def _site(self, tmp, config, thread_counts=(1,)):
         import yaml
         from campaign_toolkit import descriptor, figures
         root = pathlib.Path(tmp) / 'campaign'
@@ -106,11 +106,12 @@ class ThroughputFiguresVariantsTest(unittest.TestCase):
         # The c64 samples are three times the f64 ones, so a chart set that quietly plotted the
         # f64 cells under a c64 name is distinguishable from a correctly generated one.
         lines = ['status,dtype,order,m,n,threads,family,note,row,samples_ms\n']
-        for dtype, scale in (('f64', 1.0), ('c64', 3.0)):
-            for order in ('f', 'c'):
-                for n in (32, 64):
-                    lines.append(f'ok,{dtype},{order},{n},{n},1,gemm,,faer-fork,'
-                                 f'"[{scale * 1.0}, {scale * 1.2}]"\n')
+        for threads in thread_counts:
+            for dtype, scale in (('f64', 1.0), ('c64', 3.0)):
+                for order in ('f', 'c'):
+                    for n in (32, 64):
+                        lines.append(f'ok,{dtype},{order},{n},{n},{threads},gemm,,faer-fork,'
+                                     f'"[{scale * 1.0}, {scale * 1.2}]"\n')
         for repeat in ('run0', 'run1'):
             (run / f'{repeat}-gemm-1t.csv').write_text(''.join(lines))
         (run / 'run.yaml').write_text(yaml.safe_dump({
@@ -180,6 +181,37 @@ class ThroughputFiguresVariantsTest(unittest.TestCase):
             self.assertIn('(f64, F order)', found[0]['title'])
             self.assertTrue((root / 'result' / 'figures' / 'throughput' / 'p' /
                              'throughput-gemm-v9.svg').is_file())
+
+    def test_declared_budgets_restrict_panels_and_omitted_budgets_use_measured_threads(self):
+        # Production path (`figures.site_figures` -> `figures.throughput_figures` -> `write_report`):
+        # a run measuring 1T and 4T (not 8T) must respect a declared `budgets` restriction, never
+        # invent an unmeasured 8T panel, and draw every measured budget when `budgets` is absent.
+        base = {'version': 'v9', 'orders': ['f'], 'page': {'title': 'throughput', 'notes': []},
+                'series': self.SERIES, 'families': self.FAMILIES}
+        with tempfile.TemporaryDirectory() as tmp:
+            _, found = self._site(tmp, {**base, 'budgets': [1]}, thread_counts=(1, 4))
+            svg = found[0]['svg'].read_text()
+            md = found[0]['data'].read_text()
+            self.assertIn('>1T<', svg)
+            self.assertNotIn('>4T<', svg)
+            self.assertIn('## 1T', md)
+            self.assertNotIn('## 4T', md)
+        with tempfile.TemporaryDirectory() as tmp:
+            _, found = self._site(tmp, {**base, 'budgets': [1, 8]}, thread_counts=(1, 4))
+            svg = found[0]['svg'].read_text()
+            self.assertIn('>1T<', svg)
+            self.assertNotIn('>4T<', svg)
+            self.assertNotIn('>8T<', svg)
+        for unconfigured in (base, {**base, 'budgets': []}):
+            with tempfile.TemporaryDirectory() as tmp:
+                _, found = self._site(tmp, unconfigured, thread_counts=(1, 4))
+                svg = found[0]['svg'].read_text()
+                md = found[0]['data'].read_text()
+                self.assertIn('>1T<', svg)
+                self.assertIn('>4T<', svg)
+                self.assertNotIn('>8T<', svg)
+                self.assertIn('## 1T', md)
+                self.assertIn('## 4T', md)
 
 
 class BatchedCsvTest(unittest.TestCase):
@@ -360,6 +392,27 @@ class SeriesSelectionTest(unittest.TestCase):
             throughput.write_report(runs, self._config(series), pathlib.Path(tmp) / 'data2')
             self.assertEqual((out / 'throughput-gemm-v9.svg').read_text(),
                              (pathlib.Path(tmp) / 'data2' / 'throughput-gemm-v9.svg').read_text())
+            # A narrower declared `budgets` list restricts the measured panels.
+            restricted = pathlib.Path(tmp) / 'restricted'
+            throughput.write_report(runs, self._config(series, budgets=[1]), restricted)
+            self.assertIn('>1T<', (restricted / 'throughput-gemm-v9.svg').read_text())
+            self.assertNotIn('>4T<', (restricted / 'throughput-gemm-v9.svg').read_text())
+
+    def test_legacy_run_positions_out_of_range_raise_naming_the_series(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = self._four_runs(tmp)[:2]
+            metas = [throughput.run_meta(run) for run in runs]
+            too_high = {'engine': 'fork', 'label': 'fork-legacy', 'colour': '#111', 'run': [0, 5]}
+            negative = {'engine': 'fork', 'label': 'fork-neg', 'colour': '#111', 'run': [-1]}
+            with self.assertRaisesRegex(ValueError, r"fork-legacy.*\[5\].*2 run"):
+                throughput.series_runs(too_high, metas)
+            with self.assertRaisesRegex(ValueError, r"fork-neg.*\[-1\].*2 run"):
+                throughput.series_runs(negative, metas)
+            with self.assertRaisesRegex(ValueError, r"fork-legacy.*\[5\].*2 run"):
+                throughput.write_report(runs, self._config([too_high]), pathlib.Path(tmp) / 'bad')
+            # A declared None slot in `run_dirs` is still in range and does not raise.
+            ok_missing = {'engine': 'fork', 'label': 'fork-ok', 'colour': '#111', 'run': [0, 1]}
+            throughput.write_report([runs[0], None], self._config([ok_missing]), pathlib.Path(tmp) / 'ok')
 
 
     def test_the_old_positional_form_still_draws_the_same_table(self):

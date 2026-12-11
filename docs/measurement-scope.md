@@ -63,7 +63,8 @@ CSVs, the magnitude behind `!` and `p`), always with the measured library as the
   header, so a BLAS row and an upstream row cannot be confused when columns are read apart;
 - `·` - inside the band, within the rows' `±` or either compared row's between-start range;
 - `?` - a row's `W` is as large as the difference: not evidence either way, rerun the cell;
-- `(marginal: …)` - a verdict whose largest spread is at least 60% of its difference;
+- `(marginal: …)` - a verdict whose largest spread is at least `report_run.MARGINAL` (60%) of its
+  difference;
 - `-` - that row is not measured in this arm.
 
 The `notes` column carries the cell's warnings: `*` a declared row has no measurement, `!` a

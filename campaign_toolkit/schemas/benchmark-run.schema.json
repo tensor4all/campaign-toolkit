@@ -285,6 +285,12 @@
       ],
       "additionalProperties": false,
       "properties": {
+        "url": {
+          "type": "string",
+          "pattern": "^https?://",
+          "minLength": 1,
+          "description": "Canonical HTTPS URL of the campaign/harness repository, when recorded on the run."
+        },
         "commit": {
           "type": "string",
           "minLength": 1

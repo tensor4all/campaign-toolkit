@@ -701,19 +701,25 @@ def legend_lines(manifest, report, min_ratio):
             f"[measurement scope]({scope_url(manifest)})."]
 
 
-def blob_url(d, path):
-    """`https://github.com/<owner>/<repo>/blob/main/<path>` for a committed file, or None.
+def blob_url(d, manifest, path):
+    """`https://.../blob/<commit>/<path>` from recorded metadata, or None.
 
-    A campaign cloned from GitHub can link the declaration its shared prose lives in; one without a
-    remote (a local probe) prints the path without a URL instead of inventing one.
+    Built only from the campaign's declared repository URL (or the run's recorded `harness.url`)
+    and the run's clean recorded `harness.commit` — never from the local checkout's `git remote`
+    and never hardcoded to `main`. That way regenerating a page is byte-identical across checkouts,
+    a renamed suite removed from `main` still links the revision that held it, and runs without a
+    deterministic repository/revision print the path without a URL instead of inventing one.
     """
-    remote = ' '.join(_git_lines(d, 'remote', 'get-url', 'origin')).removesuffix('.git')
-    if not remote:
+    harness = manifest.get('harness') or {}
+    if harness.get('dirty') is not False or manifest.get('local_commits_allowed'):
         return None
-    for prefix in ('ssh://git@github.com/', 'git@github.com:'):
-        if remote.startswith(prefix):
-            remote = 'https://github.com/' + remote[len(prefix):]
-    return f'{remote}/blob/main/{path}' if remote.startswith('https://') else None
+    commit = str(harness.get('commit') or '')
+    if not re.fullmatch(r'[0-9a-fA-F]{7,40}', commit):
+        return None
+    repo = str(harness.get('url') or d.data.get('repository') or '').rstrip('/').removesuffix('.git')
+    if not repo.startswith(('https://', 'http://')):
+        return None
+    return f'{repo}/blob/{commit}/{path}'
 
 
 def run_identity_lines(row_names, d, deps, external, vendor):
@@ -850,7 +856,7 @@ def render(manifest, suite, rows, run_dir):
     # (`aliases.suites`) took that file away: the page states what its run was declared under.
     suite_rel = (manifest.get('suite_file') or
                  f'{d.suites_dir.relative_to(d.root).as_posix()}/{manifest["suite_id"]}.yaml')
-    suite_url = blob_url(d, suite_rel)
+    suite_url = blob_url(d, manifest, suite_rel)
     run_identity = run_identity_lines(row_names, d, deps, external, vendor)
     # How the numbers were produced, folded under the legend: the verification the run passed, the
     # repeat schedule behind each cell, and where its per-start ratios are. A reader who wants the
@@ -973,7 +979,8 @@ def render(manifest, suite, rows, run_dir):
     tables = []
     folds = {}
     notes = []
-    stubbed, noted = set(), set()
+    stubbed, incomplete_noted = set(), set()
+    placed_csv_skipped, pop_skipped_regimes = set(), set()
     verdicts_on = bool(report.get("verdicts", True))
     subject = (report.get('subject') or row_label(row_names[0], report))
     # The columns each thread budget contributes after the row values: one verdict per compared
@@ -1038,6 +1045,9 @@ def render(manifest, suite, rows, run_dir):
         axis_values_lists = [(manifest["run_spec"].get(axis) or sorted({row[axis] for row in rows}))
                              for axis in axes]
         counts = manifest["threads"]["counts"]
+        placed_pop_skipped = set()
+        if population.get("skipped"):
+            pop_skipped_regimes.add(regime)
         for dtype in manifest["run_spec"]["dtypes"]:
             for axis_values in itertools.product(*axis_values_lists):
                 head = 3 + len(axis_values)
@@ -1054,15 +1064,25 @@ def render(manifest, suite, rows, run_dir):
                             and k[3:head] == axis_values and k[head] == threads
                             and k[1].split("/")[0] == family})
                 for threads in counts:
+                    broke = [c for c in manifest.get("failed_cells") or []
+                             if c["regime"] == regime and c["threads"] == threads]
+                    if any(by_family[f][threads] for f in by_family):
+                        # A lost process set is stated once per (regime, threads) right above the
+                        # table folds it costs rather than repeated inside every fold.
+                        if broke and (regime, threads) not in incomplete_noted:
+                            incomplete_noted.add((regime, threads))
+                            tables += [f"**{regime}, {threads}T — Incomplete: process set(s) "
+                                       f"{', '.join(str(c['repeat']) for c in broke)} of this group FAILED "
+                                       f"(see the failed-cells table); these numbers come from the surviving "
+                                       f"process sets only"
+                                       + ("; its row rotation is incomplete, so the `vs` ratios no longer "
+                                          "remove a row-position effect" if v2 else "") + ".**", ""]
+                        continue
                     # Every process set of this group failed: no table would be drawn for any of
                     # its families, and an absent section reads as "not measured".
-                    if any(by_family[f][threads] for f in by_family):
-                        continue
                     if (regime, threads) in stubbed or (regime, threads) not in thin_groups(manifest):
                         continue
                     stubbed.add((regime, threads))
-                    broke = [c for c in manifest.get("failed_cells") or []
-                             if c["regime"] == regime and c["threads"] == threads]
                     tables += [f"## {regime}, {threads}T - FAILED", "",
                                f"No numbers are published for this group: {len(broke)} of its "
                                f"{manifest['run_spec']['aa']} process sets failed, and fewer than two "
@@ -1083,20 +1103,6 @@ def render(manifest, suite, rows, run_dir):
                     block += ["Threads: " + ", ".join(
                         f"`{t}T` (CPU {manifest['threads']['cpu_sets'].get(str(t), '?')}"
                         f"{allocation_tag(manifest, t, allocation_record)})" for t in counts), ""]
-                    for threads in counts:
-                        broke = [c for c in manifest.get("failed_cells") or []
-                                 if c["regime"] == regime and c["threads"] == threads]
-                        if not broke:
-                            continue
-                        # A lost process set is stated next to the numbers it costs, and the
-                        # column names the budget it belongs to.
-                        label = f"{threads}T: " if len(counts) > 1 else ""
-                        block += [f"**{label}Incomplete: process set(s) "
-                                  f"{', '.join(str(c['repeat']) for c in broke)} of this group FAILED "
-                                  f"(see the failed-cells table); these numbers come from the surviving "
-                                  f"process sets only"
-                                  + ("; its row rotation is incomplete, so the `vs` ratios no longer "
-                                     "remove a row-position effect" if v2 else "") + ".**", ""]
                     labels = []
                     for threads in counts:
                         suffix = f" {threads}T" if len(counts) > 1 else ""
@@ -1126,18 +1132,47 @@ def render(manifest, suite, rows, run_dir):
                             cells += cell_group(regime, case, dtype, axis_values, threads)
                         block.append(f"| `{case}` | " + " | ".join(cells) + " |")
                     block.append("")
-        # A run that recorded its skips records them once for the population, and that record is
-        # what the page quotes: it is what the harness reported, not a re-reading of its CSVs.
+                    # Emit skipped-cell notes directly beside the table they belong to.
+                    if population.get("skipped"):
+                        fam_skipped = [c for c in population["skipped"] if c.split("/", 1)[0] == family]
+                        if fam_skipped:
+                            placed_pop_skipped.update(fam_skipped)
+                            block += [f"Not applicable to this population's shapes and reported as skipped: "
+                                      f"{', '.join('`' + c + '`' for c in fam_skipped)}.", ""]
+                    else:
+                        per_thread = [(t, sorted(c for c in skipped.get((regime, t), ())
+                                                 if c.split("/", 1)[0] == family))
+                                      for t in counts]
+                        non_empty = [(t, items) for t, items in per_thread if items]
+                        if non_empty:
+                            for t, items in non_empty:
+                                for item in items:
+                                    placed_csv_skipped.add((regime, t, item))
+                            unique_sets = {tuple(items) for _, items in non_empty}
+                            if len(non_empty) == len(counts) and len(unique_sets) == 1:
+                                block += [f"Not applicable to these shapes and reported as skipped: "
+                                          f"{', '.join('`' + c + '`' for c in non_empty[0][1])}.", ""]
+                            else:
+                                for t, items in non_empty:
+                                    label = f"{t}T: " if len(counts) > 1 else ""
+                                    block += [f"{label}Not applicable to these shapes and reported as skipped: "
+                                              f"{', '.join('`' + c + '`' for c in items)}.", ""]
+        # A run that recorded its skips records them once for the population; any skipped family
+        # with no table of its own stays visible under the folds with its regime named.
         if population.get("skipped"):
-            notes += [f"Not applicable to this population's shapes and reported as skipped: "
-                      f"{', '.join('`' + c + '`' for c in population['skipped'])}.", ""]
-        for (r, t) in sorted(skipped, key=lambda rt: (rt[0], rt[1])):
-            if r != regime or (regime, t) in noted or population.get("skipped"):
-                continue
-            noted.add((regime, t))
-            label = f"{t}T: " if len(counts) > 1 else ""
-            notes += [f"{label}Not applicable to these shapes and reported as skipped: "
-                      f"{', '.join('`' + c + '`' for c in sorted(skipped[(regime, t)]))}.", ""]
+            leftover = [c for c in population["skipped"] if c not in placed_pop_skipped]
+            if leftover:
+                notes += [f"{regime}: Not applicable to this population's shapes and reported as skipped: "
+                          f"{', '.join('`' + c + '`' for c in leftover)}.", ""]
+    for (r, t) in sorted(skipped, key=lambda rt: (rt[0], rt[1])):
+        if r in pop_skipped_regimes:
+            continue
+        leftover = sorted(c for c in skipped[(r, t)] if (r, t, c) not in placed_csv_skipped)
+        if not leftover:
+            continue
+        label = f"{r}, {t}T: " if len(manifest["threads"]["counts"]) > 1 else f"{r}: "
+        notes += [f"{label}Not applicable to these shapes and reported as skipped: "
+                  f"{', '.join('`' + c + '`' for c in leftover)}.", ""]
     # The folds: f64 and forward order open, because they are what the run exists to report; the
     # other variants are one click away rather than three tables down.
     for (family, dtype, order), block in folds.items():

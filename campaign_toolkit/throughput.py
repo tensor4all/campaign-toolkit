@@ -7,8 +7,9 @@ arrive as a small config document, so the same code serves any suite that record
 A series names the run it draws on by `{engine, tier, vendor}` -- the run's own recorded metadata --
 so a profile whose run list is ordered differently, or one served by another suite's runs, still
 charts the intended lines; the older positional `run: [0, 3]` stays readable as a fallback. The
-thread panels are the thread counts the selected runs actually recorded for that family, never a
-list from the config, so no panel can name a budget nobody measured.
+thread panels are the thread counts the selected runs actually recorded for that family (a
+`budgets` list in the config, if declared, only restricts them), so no panel can name a budget
+nobody measured.
 
 One SVG per family (one panel per measured thread budget, side by side) plus a markdown file of the
 same name holding the plotted numbers, so a reader - or a model - can read the trend without a
@@ -109,14 +110,23 @@ def series_runs(spec, metas):
     Canonical: the selector the series names -- `tier` and/or `vendor` and/or `suite`, each one
     value or a list -- read against each run's own metadata. A run qualifies when every named field
     matches and, when the run records its engine rows, the series' own engine is one of them.
-    Legacy: `run: [0, 3]` positions, read only from a series that names no selector.
+    Legacy: `run: [0, 3]` positions, read only from a series that names no selector; any position
+    outside `0 <= position < len(metas)` raises `ValueError` naming the offending series.
     """
     wanted = {name: spec[name] for name in SELECTOR_FIELDS if spec.get(name) is not None}
     if not wanted:
         positions = spec.get('run')
         if positions is None:
             return []
-        return list(positions) if isinstance(positions, list) else [positions]
+        positions = list(positions) if isinstance(positions, list) else [positions]
+        bad = [p for p in positions
+               if not isinstance(p, int) or isinstance(p, bool) or not (0 <= p < len(metas))]
+        if bad:
+            name = spec.get('label') or spec.get('engine') or repr(spec)
+            raise ValueError(
+                f"throughput series {name!r}: run position(s) {bad} out of range for {len(metas)} run(s)"
+            )
+        return positions
     engine = descriptor.canonical_engine(spec['engine'])
     out = []
     for position, meta in enumerate(metas):
@@ -360,10 +370,13 @@ def write_report(run_dirs, config, out_dir, budgets=None, dtype='f64', order='c'
 
     Each series draws on the runs its `{tier, vendor, suite}` selector names (`series_runs`); a
     series that names none keeps the historical `run: [positions]` form. The thread panels are the
-    budgets the selected runs measured for that family; `budgets` is only an optional restriction.
+    budgets the selected runs measured for that family; `budgets` (or a declared `budgets` list in
+    `config`) is only an optional restriction.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if budgets is None and config.get('budgets'):
+        budgets = tuple(config['budgets'])
     # A run that was not recorded is `None`: its cells are empty and the page says so.
     cells_by_run = [load_run(run_dir, dtype=dtype, order=order) if run_dir is not None else {}
                     for run_dir in run_dirs]
@@ -375,8 +388,13 @@ def write_report(run_dirs, config, out_dir, budgets=None, dtype='f64', order='c'
     for spec in config['series']:
         merged = {}
         for position in series_runs(spec, metas):
-            if 0 <= position < len(cells_by_run):
-                merged.update(cells_by_run[position])
+            if not (0 <= position < len(cells_by_run)):
+                name = spec.get('label') or spec.get('engine') or repr(spec)
+                raise ValueError(
+                    f"throughput series {name!r}: run position {position} out of range for "
+                    f"{len(cells_by_run)} run(s)"
+                )
+            merged.update(cells_by_run[position])
         cells_by_series[spec['engine']] = merged
     written, dropped = [], []
     for family, family_spec in config['families'].items():
