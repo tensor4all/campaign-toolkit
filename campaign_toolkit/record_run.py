@@ -922,6 +922,10 @@ def resolve_verify_arm_plan(suite, overrides, root):
         sys.exit(f"ERROR: --verify-arm names {unknown}, which suite.verify.arms does not declare "
                  f"({declared_names})")
     if len(declared) <= 1:
+        if overrides:
+            sys.exit(f"ERROR: --verify-arm was passed ({sorted(overrides)}), but suite.verify.arms "
+                     f"declares only {len(declared)} arm ({declared_names}); cross-implementation "
+                     f"verification requires at least two declared arms")
         return None
 
     plan = []
@@ -1534,6 +1538,8 @@ def main(argv=None, root=None):
         **({"pre_release": True} if args.pre_release else {}),
         **({'toolkit': toolkit,
             'binary': {'path': str(binary), 'sha256': binary_sha256}} if v2 else {}),
+        # Under v2 this is the timing_evidence successful-verification census; under v1 it is
+        # recorded only for cross-arm runs (this arm's verify-*.csv diagnostics) and is not a v2 census.
         **({'verification_files': verification_files} if verification_files else {}),
         "host": host_info(args.profile, profiles),
         "build": {"toolchain": hostinfo.toolchain()},

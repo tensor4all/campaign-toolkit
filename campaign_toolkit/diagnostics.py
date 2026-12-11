@@ -149,8 +149,13 @@ def compare_csvs(path_a, path_b, key=KEY, tolerance=TOLERANCE):
     The comparison is by `key` columns, so the arms may list their cells in any order and the
     arm's own `row` column is deliberately not part of it. A file whose header lacks a `key`
     column, or that has two rows for one cell, is refused with ValueError: either would collapse
-    distinct cells into one and silently drop their disagreements.
+    distinct cells into one and silently drop their disagreements. Comparing a file against
+    itself is also refused with ValueError.
     """
+    pa, pb = pathlib.Path(path_a), pathlib.Path(path_b)
+    if pa.exists() and pb.exists() and pa.samefile(pb):
+        raise ValueError(f"{pa} and {pb} resolve to the same file; comparing a file against "
+                         f"itself is refused")
     return _compare_rows(_read_csv(path_a, key), _read_csv(path_b, key), tolerance)
 
 
@@ -303,6 +308,22 @@ def compare_arms(arm_paths, key=KEY, tolerance=TOLERANCE, full_tensor_below=0,
         raise ValueError("cross-implementation comparison requires at least two arms")
     arm_names = list(arm_paths)
     normalized = {name: _normalize_arm_paths(name, src) for name, src in arm_paths.items()}
+    seen_files = {}
+    for name, paths in normalized.items():
+        for path in paths:
+            resolved = path.resolve()
+            st = resolved.stat()
+            file_id = (st.st_dev, st.st_ino)
+            if file_id in seen_files:
+                other_name, other_path = seen_files[file_id]
+                if other_name != name:
+                    raise ValueError(
+                        f"arms {other_name!r} and {name!r} resolve to the same verify CSV "
+                        f"({other_path} and {resolved}); cross-implementation comparison "
+                        f"requires distinct sources"
+                    )
+            else:
+                seen_files[file_id] = (name, resolved)
     arm_rows = {}
     arm_dirs = {}
     for name, paths in normalized.items():
@@ -366,9 +387,13 @@ def compare_arms(arm_paths, key=KEY, tolerance=TOLERANCE, full_tensor_below=0,
 
         use_full = bool(full_tensor_below > 0 and elements is not None and elements < full_tensor_below)
         comparison = "full" if use_full else "scalars"
+        if full_tensor_below > 0 and elements is None:
+            if "full_tensor:unknown_size" not in cell_problems:
+                cell_problems.append("full_tensor:unknown_size")
 
         if use_full:
             row_a = ref_rows.get(cell)
+            seen_tensors = {}
             for other_name in arm_names[1:]:
                 row_b = arm_rows[other_name].get(cell)
                 if (row_a is None or row_b is None
@@ -380,6 +405,17 @@ def compare_arms(arm_paths, key=KEY, tolerance=TOLERANCE, full_tensor_below=0,
                     err = "unsafe_path" if "unsafe_path" in (err_a, err_b) else "missing"
                     cell_problems.append(tag(other_name, f"full_tensor:{err}"))
                     continue
+                for arm_label, tensor_path in ((ref_name, path_a), (other_name, path_b)):
+                    st = tensor_path.stat()
+                    tid = (st.st_dev, st.st_ino)
+                    if tid in seen_tensors and seen_tensors[tid][0] != arm_label:
+                        prev_arm, prev_path = seen_tensors[tid]
+                        raise ValueError(
+                            f"arms {prev_arm!r} and {arm_label!r} resolve to the same tensor dump "
+                            f"({prev_path} and {tensor_path}); cross-implementation comparison "
+                            f"requires distinct sources"
+                        )
+                    seen_tensors.setdefault(tid, (arm_label, tensor_path))
                 try:
                     vals_a = read_tensor(path_a)
                     vals_b = read_tensor(path_b)
