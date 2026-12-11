@@ -8,9 +8,12 @@ against torch - the rows live in different processes and that comparison does no
 
 This document is the contract for the substitute. It is what the Julia arms
 (`cpueinsum-benchmark#3`) and the torch arm (`tlinalg-benchmark#17`) will emit, and what
-`campaign-toolkit#29` is for. The toolkit has the reference implementation and the comparison
-(below); the recorder does not call them yet - it reads no other arm's `verify-*.csv` and records
-no `verification.diagnostics` - so until it does, no page may claim a cross-implementation check.
+`campaign-toolkit#29` implements. When a suite declaration names more than one arm under
+`verify.arms`, `record_run` collects each arm's `verify-*.csv` (and row-major full-tensor dumps
+for outputs below `verify.full_tensor_below`), compares cells with `diagnostics.compare_arms` /
+`compare_csvs`, records the outcome under `verification:` in `run.yaml`, aborts before timing on
+any disagreement, and `publish_report` refuses a failed verification. A single-arm run behaves
+exactly as before (no cross-arm claim, no `verification.diagnostics`).
 
 ## The five columns
 
@@ -61,8 +64,24 @@ denominator keeps a near-zero value from making the tolerance infinite.
 
 Four scalars are a diagnostic, not a proof: an error that preserves them all (a permutation that
 happens to preserve the weighted sum, a sign pattern) passes. So for outputs below a declared size
-the arms additionally dump the full tensor in **row-major order** and compare it entry by entry at
+(`verify.full_tensor_below`) the arms additionally dump the full tensor in **row-major order**
+(little-endian IEEE-754 `f64` `.f64`, or `.json`/`.txt`, named relative to the arm's verify
+directory in the `tensor_file` column of `verify-*.csv`) and compare it entry by entry at
 `rtol = 1e-8`, `atol = 1e-10`.
+
+A suite enables cross-implementation verification under `verify:`:
+
+```yaml
+verify:
+  full_tensor_below: 65536
+  arms:
+    - name: rust
+    - name: omeinsum
+      verify_dir: data/verify/omeinsum
+```
+
+The arm without `verify_dir` is the arm the current `record_run` records; `--verify-arm NAME=PATH`
+overrides or supplies any declared arm's `verify-*.csv` directory (or file) on the command line.
 
 `run.yaml` records what was done:
 
@@ -71,6 +90,19 @@ verification:
   diagnostics: [sum, sum_sq, max_abs, weighted]
   tolerance: 1.0e-9
   full_tensor_below: 65536
+  full_tensor_rtol: 1.0e-8
+  full_tensor_atol: 1.0e-10
+  arms: [rust, omeinsum]
+  key: [regime, family, dtype, order, m, n, k, batch, threads]
+  ok: true
+  status: clean
+  cells:
+    - cell: small/mul/f64/c/4x4/b1/1t
+      key: {regime: small, family: mul, dtype: f64, order: c, m: "4", n: "4", k: "", batch: "1", threads: "1"}
+      elements: 16
+      comparison: full
+      agreed: true
+      problems: []
 ```
 
 ## What a page may claim

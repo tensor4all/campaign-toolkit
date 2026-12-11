@@ -174,6 +174,11 @@ def check(root, out=None) -> list:
                             f"it was written for (`cpu_sets: {{{named[0]}: {sets}}}`), and the others "
                             f"take their own thread_rows")
         problems += check_profile_threads(path, suite, named, d)
+        verify_arms = (suite.get("verify") or {}).get("arms") or []
+        arm_names = [a["name"] for a in verify_arms]
+        dup_arms = sorted({name for name in arm_names if arm_names.count(name) > 1})
+        if dup_arms:
+            problems.append(f"{path}: verify.arms names {dup_arms} more than once")
         try:
             check_cpu_sets(suite)
         except SystemExit as exc:

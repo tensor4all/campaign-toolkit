@@ -88,6 +88,12 @@ class FixtureCampaignTest(unittest.TestCase):
         patcher = mock.patch.object(record_run, 'ancestor_processes', return_value=[])
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Keep the fixture host-topology-independent: on a single-L3 host with >=9 CPUs, CPU 0's
+        # real L3 domain includes CPU 8 (the synthetic observer affinity used below). Tests that
+        # exercise L3-domain rules explicitly override `l3_domain`.
+        l3 = mock.patch.object(record_run, 'l3_domain', return_value={0})
+        l3.start()
+        self.addCleanup(l3.stop)
         # The fixture's checkouts have no remote; the remote-availability guard has its own tests
         # with real bare origins (RemoteCommitGuardTest), and is held at "passes" here.
         guard = mock.patch.object(record_run, 'require_commits_on_remote')

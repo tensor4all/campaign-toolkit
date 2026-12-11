@@ -293,7 +293,7 @@
     "verify": {
       "type": "object",
       "additionalProperties": false,
-      "description": "The grid the untimed verify runs on; narrowed, never widened. Without this block the verify covers every population at every thread budget. With `threads`, one verify per population runs at that single budget and the run states which budgets were only timed.",
+      "description": "The grid and cross-implementation contract the untimed verify runs on. `n` and `threads` narrow the grid (never widen it). `arms` names independent implementation arms to compare via `verify-*.csv` diagnostics (#29); when absent or containing at most one arm, single-arm behaviour is unchanged.",
       "properties": {
         "n": {
           "type": "array"
@@ -302,6 +302,44 @@
           "type": "integer",
           "minimum": 1,
           "description": "The one thread budget the verify runs at; must be one of the measured budgets."
+        },
+        "arms": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Independent implementation arms to cross-verify via `verify-*.csv` diagnostics (#29). When more than one arm is listed, `record_run` collects each arm's `verify-*.csv` and compares cells with `diagnostics.compare_csvs`.",
+          "items": {
+            "type": "object",
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "verify_dir": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Directory holding this arm's `verify-*.csv` files (and optional full-tensor dumps), relative to the campaign root or absolute. Omit for the arm recorded by this run, or override with `--verify-arm`."
+              }
+            }
+          }
+        },
+        "full_tensor_below": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Output element-count threshold below which arms also dump the full tensor in row-major order and compare entry by entry at rtol=1e-8, atol=1e-10 (0 disables full-tensor comparison)."
+        },
+        "key": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Optional override of the cell key columns used to match cells across arms (defaults to `diagnostics.KEY`)."
         }
       }
     }

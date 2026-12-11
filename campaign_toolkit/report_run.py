@@ -483,6 +483,76 @@ def frequency_lines(manifest):
     return out
 
 
+def cross_verification_lines(manifest):
+    """Summary line for cross-implementation verification (#29), or `[]` for a single-arm run.
+
+    A page may state that an independent implementation agreed on the four diagnostics only when
+    another arm's values were actually compared (`verification.diagnostics` recorded); never
+    "verified against X" when only scalars were compared or when no other arm was checked.
+    """
+    record = manifest.get("verification") or {}
+    if "diagnostics" not in record:
+        return []
+    arms = record.get("arms") or []
+    ref_arm = arms[0] if arms else "?"
+    other_text = ", ".join(f"`{a}`" for a in arms[1:])
+    diags = ", ".join(f"`{name}`" for name in record.get("diagnostics") or [])
+    tol = record.get("tolerance", 1e-9)
+    threshold = record.get("full_tensor_below", 0)
+    rtol = record.get("full_tensor_rtol", 1e-8)
+    atol = record.get("full_tensor_atol", 1e-10)
+    cells = record.get("cells") or []
+    if not record.get("ok"):
+        failed = [f"`{c['cell']}` ({', '.join(c['problems'])})" for c in cells if not c.get("agreed")]
+        return [f"**WARNING: cross-implementation diagnostics against {other_text} FAILED** "
+                f"({'; '.join(failed) or 'disagreement recorded'}). **This run is not published.**"]
+    if threshold > 0 and any(c.get("comparison") == "full" for c in cells):
+        return [f"Cross-implementation diagnostics: independent implementation {other_text} agreed "
+                f"with `{ref_arm}` on the four diagnostics ({diags}, relative tolerance {tol:g}); "
+                f"outputs below {threshold} elements also passed entry-wise full-tensor comparison "
+                f"(rtol {rtol:g}, atol {atol:g}). The `verify` column in each table states per cell "
+                f"whether full-tensor or four-scalar comparison applied."]
+    return [f"Cross-implementation diagnostics: independent implementation {other_text} agreed "
+            f"with `{ref_arm}` on the four diagnostics ({diags}, relative tolerance {tol:g}); no "
+            f"full-tensor comparison applied (the four scalars are a diagnostic, not a full "
+            f"entry-wise proof). The `verify` column in each table states per cell which "
+            f"comparison applied."]
+
+
+def cross_verification_index(manifest, axes, v2):
+    """Map `(regime, case, dtype, *axes, threads)` -> `verification.cells` entry, or `{}`."""
+    record = manifest.get("verification") or {}
+    if "diagnostics" not in record:
+        return {}
+    index = {}
+    for entry in record.get("cells") or []:
+        ck = entry.get("key") or {}
+        if not (ck.get("regime") and ck.get("family") and ck.get("m") and ck.get("n")
+                and ck.get("batch") and ck.get("threads")):
+            continue
+        try:
+            shape = case_dims(int(ck["m"]), int(ck["n"]), ck.get("k", ""))
+            threads = int(ck["threads"])
+        except ValueError:
+            continue
+        case = f"{ck['family']}/{shape}/b{ck['batch']}"
+        if v2 and ck.get("note"):
+            case = f"{case} [{ck['note']}]"
+        key = (ck["regime"], case, ck.get("dtype", ""), *(ck.get(a, "") for a in axes), threads)
+        index[key] = entry
+    return index
+
+
+def cell_verification_text(entry):
+    """Per-cell wording for the table's `verify` column (#29)."""
+    if entry is None:
+        return "timed only"
+    comp = "full tensor" if entry.get("comparison") == "full" else "4 scalars"
+    if entry.get("agreed"):
+        return comp
+    return f"FAIL ({comp}): {', '.join(entry.get('problems') or ['failed'])}"
+
+
 def failed_cells_lines(manifest):
     """The page's record of cells that were measured and broke (#163), or nothing.
 
@@ -600,6 +670,9 @@ def render(manifest, suite, rows, run_dir):
     # from the merged `report`, so `aliases.report` can restore a pre-rename verify note too
     verify_note = (report.get("verify_note") or descriptor.DEFAULT_VERIFY_NOTE).replace(
         "{binary}", d.measured["binary"])
+    cross_verify_lines = cross_verification_lines(manifest)
+    has_cross_verify = bool(cross_verify_lines)
+    cross_verify_cells = cross_verification_index(manifest, axes, v2) if has_cross_verify else {}
     if narrowed_n or timed_only_threads:
         # The campaign's note describes the pass; on a narrowed run its "every row ... on the same
         # grid" opening would contradict the line above it, so it is scoped to the verified shapes.
@@ -710,11 +783,14 @@ def render(manifest, suite, rows, run_dir):
         *allocation_lines(manifest, run_dir, allocation_record),
         *frequency_lines(manifest),
         "",
-        *(narrowed_note + [""] * bool(narrowed_note) + verify_note.splitlines() if not v2 else [
+        *(narrowed_note + [""] * bool(narrowed_note)
+          + cross_verify_lines + [""] * bool(cross_verify_lines)
+          + verify_note.splitlines() if not v2 else [
             ('Every verified cell matches a successful verification census, including operation '
              'variants.' if narrowed_n or timed_only_threads else
              'Every timed cell matches a successful verification census, including operation variants.'),
             *narrowed_note,
+            *cross_verify_lines,
             'Each cell is median of process medians ± sample SD of those medians; W is the median',
             'within-process sample SD. All values are milliseconds. These are descriptive spreads,',
             'not confidence intervals. The between-process spread includes the rotating-order schedule.',
@@ -816,12 +892,22 @@ def render(manifest, suite, rows, run_dir):
                     # ratio between two schedules of the same code is not a comparison between
                     # implementations, and a column of coloured ratios invites it to be read as one.
                     verdicts_on = bool(report.get("verdicts", True))
-                    out.append("| case | " + " | ".join(f"{row_label(e, report)} (ms)" for e in row_names) + " |"
-                               + ("" if not v2 or not verdicts_on
-                                  else "".join(f" vs `{row_label(e, report)}` |" for e in row_names[1:]))
-                               + (" notes |" if v2 else " |"))
-                    columns = (len(row_names) + (2 if not v2
-                                                 else (2 + len(row_names) - 1 if verdicts_on else 1)))
+                    if has_cross_verify:
+                        out.append("| case | " + " | ".join(f"{row_label(e, report)} (ms)" for e in row_names) + " |"
+                                   + ("" if not v2 or not verdicts_on
+                                      else "".join(f" vs `{row_label(e, report)}` |" for e in row_names[1:]))
+                                   + " verify |"
+                                   + (" notes |" if v2 else ""))
+                        columns = (1 + len(row_names)
+                                   + (len(row_names) - 1 if v2 and verdicts_on else 0)
+                                   + (2 if v2 else 1))
+                    else:
+                        out.append("| case | " + " | ".join(f"{row_label(e, report)} (ms)" for e in row_names) + " |"
+                                   + ("" if not v2 or not verdicts_on
+                                      else "".join(f" vs `{row_label(e, report)}` |" for e in row_names[1:]))
+                                   + (" notes |" if v2 else " |"))
+                        columns = (len(row_names) + (2 if not v2
+                                                     else (2 + len(row_names) - 1 if verdicts_on else 1)))
                     out.append("|" + "---|" * columns)
                     subject = (report.get('subject')
                                or row_label(row_names[0], report))
@@ -844,6 +930,12 @@ def render(manifest, suite, rows, run_dir):
                                 for engine in row_names[1:]:
                                     cells.append(verdict_text(
                                         verdicts.get(engine), fork_us, row_label(engine, report), subject))
+                            if has_cross_verify:
+                                v_entry = cross_verify_cells.get(key)
+                                if v_entry is None and " [" in case:
+                                    v_entry = cross_verify_cells.get(
+                                        (regime, case.split(" [", 1)[0], dtype, *axis_values, threads))
+                                cells.append(cell_verification_text(v_entry))
                             notes = []
                             if not balanced:
                                 notes.append('`*` one row has no measurement here')
@@ -854,6 +946,8 @@ def render(manifest, suite, rows, run_dir):
                             if fork_us is not None and fork_us < DISPATCH_US:
                                 notes.append('dispatch-dominated (row under 20 us)')
                             cells.append('; '.join(notes) if notes else '')
+                        elif has_cross_verify:
+                            cells.append(cell_verification_text(cross_verify_cells.get(key)))
                         out.append(f"| `{case}` | " + " | ".join(cells) + " |")
                     out.append("")
                     if not population.get("skipped") and threads in [t for (r, t) in skipped

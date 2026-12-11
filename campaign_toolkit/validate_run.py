@@ -13,7 +13,7 @@ import pathlib
 import subprocess
 import sys
 
-from . import descriptor, jsonschema_lite
+from . import descriptor, diagnostics, jsonschema_lite
 from .campaign import (canonical_engines, engines_for_vendor, find_suite, load, populations,
                        same_populations, threads_for, vendor_engines, vendor_of_engines)
 
@@ -312,6 +312,70 @@ def frequency_errors(manifest, run_dir=None):
     return errors
 
 
+def verification_errors(manifest):
+    """Cross-implementation `verification` has to agree with the contract and with itself (#29).
+
+    Absent or grid-only `verification` (single-arm runs) returns `[]`. When cross-arm diagnostics
+    are recorded, every contract constant (the four diagnostic names, 1e-9 tolerance, rtol 1e-8 /
+    atol 1e-10) and every per-cell outcome (`agreed` vs `problems`, `comparison` vs
+    `full_tensor_below`, `ok` and `status`) must be self-consistent. Whether `ok` is false is the
+    recorder's and `publish_report`'s business, not a malformed manifest.
+    """
+    record = manifest.get("verification")
+    if not record:
+        return []
+    cross_fields = ("diagnostics", "tolerance", "full_tensor_below", "full_tensor_rtol",
+                    "full_tensor_atol", "arms", "key", "ok", "cells")
+    if not any(field in record for field in cross_fields):
+        return []
+    errors = []
+    for req in ("diagnostics", "tolerance", "full_tensor_below", "arms", "cells", "ok", "status"):
+        if req not in record:
+            errors.append(f"verification.{req} is required when cross-implementation diagnostics are recorded")
+    if errors:
+        return errors
+    if list(record["diagnostics"]) != list(diagnostics.DIAGNOSTICS):
+        errors.append(f"verification.diagnostics {record['diagnostics']!r} must be "
+                      f"{list(diagnostics.DIAGNOSTICS)!r}")
+    if record["tolerance"] != diagnostics.TOLERANCE:
+        errors.append(f"verification.tolerance {record['tolerance']!r} must be {diagnostics.TOLERANCE!r}")
+    if "full_tensor_rtol" in record and record["full_tensor_rtol"] != diagnostics.FULL_RTOL:
+        errors.append(f"verification.full_tensor_rtol {record['full_tensor_rtol']!r} must be "
+                      f"{diagnostics.FULL_RTOL!r}")
+    if "full_tensor_atol" in record and record["full_tensor_atol"] != diagnostics.FULL_ATOL:
+        errors.append(f"verification.full_tensor_atol {record['full_tensor_atol']!r} must be "
+                      f"{diagnostics.FULL_ATOL!r}")
+    if len(set(record["arms"])) < 2:
+        errors.append("verification.arms must name at least two distinct arms")
+    threshold = record["full_tensor_below"]
+    cells = record["cells"]
+    if not cells:
+        errors.append("verification.cells is empty: a cross-implementation check must record its compared cells")
+    for entry in cells:
+        label = entry["cell"]
+        if entry["agreed"] and entry["problems"]:
+            errors.append(f"verification.cells[{label}] says agreed but lists problems {entry['problems']}")
+        if not entry["agreed"] and not entry["problems"]:
+            errors.append(f"verification.cells[{label}] says disagreed and lists no problem")
+        elements = entry.get("elements")
+        if threshold == 0 and entry["comparison"] != "scalars":
+            errors.append(f"verification.cells[{label}] says comparison {entry['comparison']!r} "
+                          f"with full_tensor_below 0")
+        elif threshold > 0 and elements is not None:
+            want = "full" if elements < threshold else "scalars"
+            if entry["comparison"] != want:
+                errors.append(f"verification.cells[{label}] has {elements} element(s) against "
+                              f"full_tensor_below {threshold} so comparison must be {want!r}, "
+                              f"not {entry['comparison']!r}")
+    expected_ok = bool(cells) and all(entry["agreed"] for entry in cells)
+    if record["ok"] != expected_ok:
+        errors.append("verification.ok disagrees with the per-cell outcomes")
+    expected_status = "clean" if record["ok"] else "failed"
+    if record["status"] != expected_status:
+        errors.append(f"verification.status is {record['status']!r}, expected {expected_status!r}")
+    return errors
+
+
 def validate(path, check_git=True, allow_pre_release=False):
     errors = []
     manifest = load(path)
@@ -337,6 +401,7 @@ def validate(path, check_git=True, allow_pre_release=False):
 
     errors += allocation_errors(manifest)
     errors += frequency_errors(manifest, pathlib.Path(path).parent)
+    errors += verification_errors(manifest)
 
     suite_file, suite = find_suite(manifest["suite_id"])
     if suite is None:

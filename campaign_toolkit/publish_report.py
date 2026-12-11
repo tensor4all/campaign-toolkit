@@ -66,6 +66,13 @@ def publish(run_dir):
                  f"profile's min_freq_khz (threads.frequency.ok is false); the cells were measured "
                  f"under a clock dip or with no readable clock. Nothing published:\n  " + "\n  ".join(
                      f"{key}T: {p}" for key, row in frequency["rows"].items() for p in row["problems"]))
+    verification = manifest.get("verification") or {}
+    if verification.get("ok") is False or verification.get("status") == "failed":
+        failed = [f"{cell.get('cell', '?')}: {', '.join(cell.get('problems') or ['failed'])}"
+                  for cell in verification.get("cells") or [] if not cell.get("agreed")]
+        detail = ("\n  " + "\n  ".join(failed)) if failed else ""
+        sys.exit(f"ERROR: {run_dir}/run.yaml failed cross-implementation verification "
+                 f"(verification.ok is false). Nothing published{':' + detail if detail else ''}")
     # The recorder validates before it publishes, but a hand-run publication has to meet the same
     # bar: publishing is what makes a number citable, so it is not a step that may skip the gate.
     check = descriptor.run_module("validate_run", [str(run_dir / "run.yaml")],

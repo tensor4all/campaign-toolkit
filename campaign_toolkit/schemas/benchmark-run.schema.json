@@ -1049,7 +1049,8 @@
     },
     "verification": {
       "type": "object",
-      "description": "The grid the verify checked, when it is narrower than the timing grid.",
+      "additionalProperties": false,
+      "description": "Verification record: grid narrowing (#28) and/or cross-implementation diagnostic comparison across arms (#29).",
       "properties": {
         "grid": {
           "type": "object"
@@ -1067,8 +1068,115 @@
           "type": "array",
           "description": "Declared shapes that were timed in some population without being verified there."
         },
+        "diagnostics": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "The cross-implementation scalar diagnostics compared across arms (`sum`, `sum_sq`, `max_abs`, `weighted`). Present only when more than one arm was compared."
+        },
+        "tolerance": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Relative agreement tolerance on the four scalar diagnostics (contract: 1.0e-9)."
+        },
+        "full_tensor_below": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Output element-count threshold below which entry-wise full-tensor comparison ran (0 when disabled)."
+        },
+        "full_tensor_rtol": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Relative tolerance for entry-wise full-tensor comparison (contract: 1.0e-8)."
+        },
+        "full_tensor_atol": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Absolute tolerance for entry-wise full-tensor comparison (contract: 1.0e-10)."
+        },
+        "arms": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Names of the arms whose `verify-*.csv` diagnostics were compared; the first is the recorded arm."
+        },
+        "key": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Key columns used to match cells across arms."
+        },
+        "ok": {
+          "type": "boolean",
+          "description": "True when every compared cell agreed; false when any cell disagreed or failed."
+        },
+        "cells": {
+          "type": "array",
+          "description": "Per-cell cross-implementation comparison outcome (comparison type, agreement, and any disagreeing value or problem).",
+          "items": {
+            "type": "object",
+            "required": [
+              "cell",
+              "key",
+              "comparison",
+              "agreed",
+              "problems"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "cell": {
+                "type": "string",
+                "minLength": 1
+              },
+              "key": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              },
+              "elements": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "comparison": {
+                "enum": [
+                  "full",
+                  "scalars"
+                ]
+              },
+              "agreed": {
+                "type": "boolean"
+              },
+              "problems": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        },
         "status": {
-          "enum": ["clean"]
+          "enum": [
+            "clean",
+            "failed"
+          ]
         }
       }
     }
