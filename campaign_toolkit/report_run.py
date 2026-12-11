@@ -245,8 +245,13 @@ def comparison_verdict(best, within, key, row_names, min_ratio=1.0):
       rows' sum; the per-row range is what withholds an asymmetric cell where one row is quiet and
       the other moves between starts. campaign-toolkit#87 (colmat-benchmark zen5 qr_factor/n64/b1
       1T) printed `!` and "fork 3.44x faster" while the MKL per-start medians spanned 0.2325 ms
-      against a 0.2115 ms difference. This rule is tested after the `W` rule, so a cell that fails
-      both still prints `?` and its rerun hint; a range-only failure is `·`.
+      against a 0.2115 ms difference. Unlike `W` — which flags a single process whose own calls
+      disagreed (bimodal or contended, so its median is suspect and the cell needs a rerun, `?`) —
+      the between-start range is ordinary variation across internally consistent starts, the same
+      between-start spread `±` and the relative band measure; failing it means only that the
+      difference does not clear the recorded run-to-run noise (`·`). This rule is tested after the
+      `W` rule, so a cell that fails both still prints `?` and its rerun hint; a range-only
+      failure is `·`.
     - a verdict that clears every rule but whose largest spread (the `±` sum, either `W` or either
       between-start range) is at least `MARGINAL` of the difference carries that share, and the
       page calls it marginal.
@@ -465,17 +470,21 @@ def frequency_lines(manifest):
            f"{record['source']}"]
     for key, row in sorted(record["rows"].items(), key=lambda kv: int(kv[0])):
         freq = row.get("freq_khz")
-        freq_text = (f"min {freq['min']} kHz, mean {freq['mean']} kHz" if freq
-                     else "frequency not readable (null)")
-        temp_text = (f"max {row['temp_max_c']:g} °C" if row.get("temp_max_c") is not None
-                     else "temperature not readable (null)")
+        if row.get("cells") == 0:
+            reading = "no successful cell"
+        else:
+            freq_text = (f"min {freq['min']} kHz, mean {freq['mean']} kHz" if freq
+                         else "frequency not readable (null)")
+            temp_text = (f"max {row['temp_max_c']:g} °C" if row.get("temp_max_c") is not None
+                         else "temperature not readable (null)")
+            reading = f"{freq_text}; {temp_text}"
         where = ("**unobserved** (no observer CPU declared; sampled from the recorder's own CPUs)"
                  if row.get("unobserved") else f"observer `{row.get('observer_cpus') or '-'}`")
         guard = (f"; min_freq_khz {row['min_freq_khz']}"
                  if row.get("min_freq_khz") is not None else "; no frequency floor declared")
         flag = ("  **WARNING: " + "; ".join(row["problems"]) + "**"
                 if row.get("problems") else "")
-        out.append(f"  - {key}T: {freq_text}; {temp_text}; {where}{guard} "
+        out.append(f"  - {key}T: {reading}; {where}{guard} "
                    f"({row['cells']} cell(s), {row['sample_count']} sample(s)){flag}")
     if not record["ok"]:
         out.append("  - **This run measured a row below its profile's `min_freq_khz`; it is not "

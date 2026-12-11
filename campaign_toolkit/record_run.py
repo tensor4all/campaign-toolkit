@@ -120,15 +120,19 @@ def frequency_observer(profile, threads, measured_spec):
 
     A profile that declares `thread_rows` names the observer per budget; its empty string is the
     honest "no observer" case (evo2 16T, ohtaka 128T), not a reason to omit the row. A profile
-    without `thread_rows` gets the CPUs outside the measured row's L3 domains, the same split
-    the recorder uses. The source string is recorded so the reader knows which one applied.
+    without `thread_rows` (or without an entry for this budget) gets the CPUs outside the
+    measured row's L3 domains, the same split the recorder uses. The source string is recorded
+    so the reader knows which one applied.
     """
-    for row in profile.get("thread_rows") or []:
+    rows = profile.get("thread_rows") or []
+    for row in rows:
         if str(row.get("threads")) == str(threads):
             return {"cpus": parse_cpu_list(row.get("observer")) if row.get("observer") else set(),
                     "source": "the profile's thread_rows"}
+    reason = (f"the profile's thread_rows has no {threads}T row"
+              if rows else "the profile declares no thread_rows")
     return {"cpus": observer_cpus({"row": measured_spec}),
-            "source": "the host topology (the profile declares no thread_rows)"}
+            "source": f"the host topology ({reason})"}
 
 
 def observer_affinity(cpu_sets):
@@ -1487,7 +1491,8 @@ def main(argv=None, root=None):
             row.pop("_pin_error", None)
             stats = frequency.summarise(samples)
             row.update(stats)
-            row["status"], row["problems"] = frequency.guard(row["min_freq_khz"], stats)
+            row["status"], row["problems"] = frequency.guard(row["min_freq_khz"], stats,
+                                                             cells=row["cells"])
             rows[key] = row
         frequency_record = {"interval_s": sampling_interval,
                             "source": frequency.SOURCE,

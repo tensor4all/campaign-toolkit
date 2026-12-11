@@ -97,6 +97,20 @@ class FrequencyTest(unittest.TestCase):
         sampler.take()
         self.assertEqual(frequency.summarise(sampler.samples)["freq_khz"]["min"], 2_500_000)
 
+    def test_frequency_observer_fallback_names_whether_thread_rows_is_absent_or_missing_the_budget(self):
+        with mock.patch.object(record_run, "observer_cpus", return_value={4, 5, 6, 7}):
+            no_rows = record_run.frequency_observer({"name": "p"}, 4, "0-3")
+            missing_budget = record_run.frequency_observer(
+                {"name": "p", "thread_rows": [{"threads": 1, "measured": "0", "observer": "1-7"}]},
+                4, "0-3",
+            )
+        self.assertEqual(no_rows["cpus"], {4, 5, 6, 7})
+        self.assertEqual(no_rows["source"],
+                         "the host topology (the profile declares no thread_rows)")
+        self.assertEqual(missing_budget["cpus"], {4, 5, 6, 7})
+        self.assertEqual(missing_budget["source"],
+                         "the host topology (the profile's thread_rows has no 4T row)")
+
     def test_the_guard_status_reuses_the_manifest_problem_shape(self):
         low = {"freq_khz": {"min": 2_400_000, "mean": 2_450_000.0}, "temp_max_c": 80.0,
                "sample_count": 2}
@@ -111,6 +125,10 @@ class FrequencyTest(unittest.TestCase):
         self.assertEqual(frequency.guard(None, low), ("ok", []))
         self.assertEqual(frequency.guard(None, {"freq_khz": None, "temp_max_c": None,
                                                 "sample_count": 0}), ("ok", []))
+        # A row whose cells all failed has cells == 0: not a frequency-floor violation.
+        empty_stats = {"freq_khz": None, "temp_max_c": None, "sample_count": 0}
+        self.assertEqual(frequency.guard(2_500_000, empty_stats, cells=0), ("ok", []))
+        self.assertEqual(frequency.guard(2_500_000, empty_stats, cells=1)[0], "unmeasured")
 
     def test_the_run_schema_rejects_a_zero_sampling_interval(self):
         packaged = TOOLKIT / "campaign_toolkit/schemas/benchmark-run.schema.json"
@@ -195,6 +213,19 @@ class FrequencyTest(unittest.TestCase):
             freq_khz={"min": 2_400_000, "mean": 2_450_000.0}))
         self.assertTrue(any("is ok but fell to 2400000" in e for e in errors), errors)
 
+    def test_frequency_errors_accepts_zero_cells_with_min_freq_khz_and_rejects_unmeasured_ok(self):
+        zero_cells = self._frequency_manifest(
+            min_freq_khz=2_500_000, cells=0, samples=[], sample_count=0,
+            freq_khz=None, temp_max_c=None, status="ok", problems=[],
+        )
+        self.assertEqual(validate_run.frequency_errors(zero_cells), [])
+        missing_freq = self._frequency_manifest(
+            min_freq_khz=2_500_000, cells=1, sample_count=1,
+            freq_khz=None, temp_max_c=None, status="ok", problems=[],
+        )
+        errors = validate_run.frequency_errors(missing_freq)
+        self.assertTrue(any("is not unmeasured" in e for e in errors), errors)
+
     def test_campaign_declared_columns_are_appended_to_an_existing_csv(self):
         path = self.root / "cell.csv"
         path.write_text("row,total_ms,note\nmul,1.5,\n")
@@ -218,6 +249,22 @@ class FrequencyTest(unittest.TestCase):
             row = next(csv.DictReader(handle))
         self.assertEqual(row["freq_min_khz"], "123")
         self.assertEqual(row["temp_c"], "")
+
+    def test_annotate_csv_skips_a_ragged_or_empty_csv_instead_of_raising(self):
+        stats = {"freq_khz": {"min": 2_998_000, "mean": 2_999_500.5},
+                 "temp_max_c": 47.5, "sample_count": 1}
+        columns = {"freq_khz_min": "freq_min_khz", "temp_max_c": "temp_c"}
+        ragged = self.root / "ragged.csv"
+        original = "row,total_ms\nmul,1.5,extra\n"
+        ragged.write_text(original)
+        self.assertFalse(frequency.annotate_csv(ragged, stats, columns))
+        self.assertEqual(ragged.read_text(), original)
+        self.assertFalse(ragged.with_name(ragged.name + ".tmp").exists())
+        empty = self.root / "empty.csv"
+        empty.write_text("")
+        self.assertFalse(frequency.annotate_csv(empty, stats, columns))
+        self.assertEqual(empty.read_text(), "")
+        self.assertFalse(empty.with_name(empty.name + ".tmp").exists())
 
     def test_an_empty_sysfs_tree_writes_a_header_only_sidecar(self):
         sidecar = self.root / "nothing.freq.csv"
