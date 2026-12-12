@@ -8,6 +8,7 @@ how a published page is named and what its report header says -- comes from
 """
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import subprocess
@@ -74,6 +75,16 @@ def shared_profile(name: str) -> dict:
     if not isinstance(data, dict):
         raise DescriptorError(f"ERROR: {path} does not hold a mapping")
     return data
+
+
+def _profile_schema_properties() -> set[str]:
+    """Field names declared in `profile.schema.json`."""
+    schema_path = schemas_dir() / "profile.schema.json"
+    try:
+        schema = json.loads(schema_path.read_text())
+    except OSError:
+        raise DescriptorError(f"ERROR: toolkit schema {schema_path} is missing")
+    return set((schema.get("properties") or {}).keys())
 
 
 def schemas_dir() -> pathlib.Path:
@@ -145,10 +156,55 @@ class Descriptor:
 
         An entry of `profiles.yaml` is either a mapping -- a machine only this
         campaign uses -- or a name, resolved against the toolkit's shared library.
+
+        An optional top-level `overrides` mapping (`<profile-name>: {<field>: <value>}`)
+        supplies repository-side fields for a declared profile. Merge rule: the
+        repository's value wins per top-level field; fields not overridden come from
+        the shipped (or inline) profile. Every profile named in `overrides` must be
+        listed in `profiles`, and every override key must be a declared profile field
+        (never `name`).
         """
         declared = yaml.safe_load(self.profiles_file.read_text())
-        return [shared_profile(entry) if isinstance(entry, str) else entry
-                for entry in declared["profiles"]]
+        resolved = [shared_profile(entry) if isinstance(entry, str) else entry
+                    for entry in declared["profiles"]]
+        raw_overrides = declared.get("overrides")
+        if raw_overrides is None:
+            return resolved
+        if not isinstance(raw_overrides, dict):
+            raise DescriptorError(f"ERROR: {self.profiles_file}: 'overrides' must be a mapping")
+        if not raw_overrides:
+            return resolved
+        declared_names = {p["name"] for p in resolved if isinstance(p, dict) and isinstance(p.get("name"), str)}
+        for name, fields in raw_overrides.items():
+            if not isinstance(name, str) or name not in declared_names:
+                raise DescriptorError(
+                    f"ERROR: {self.profiles_file}: overrides names unknown profile {name!r}"
+                )
+            if not isinstance(fields, dict):
+                raise DescriptorError(
+                    f"ERROR: {self.profiles_file}: overrides[{name!r}] must be a mapping"
+                )
+        schema_props = _profile_schema_properties()
+        merged = []
+        for profile in resolved:
+            name = profile.get("name") if isinstance(profile, dict) else None
+            if name not in raw_overrides:
+                merged.append(profile)
+                continue
+            fields = raw_overrides[name]
+            if "name" in fields:
+                raise DescriptorError(
+                    f"ERROR: {self.profiles_file}: overrides[{name!r}] cannot override 'name'"
+                )
+            allowed = (schema_props | set(profile.keys())) - {"name"}
+            unknown = sorted((k for k in fields if k not in allowed), key=str)
+            if unknown:
+                raise DescriptorError(
+                    f"ERROR: {self.profiles_file}: overrides[{name!r}] has unknown key(s): "
+                    f"{', '.join(repr(k) for k in unknown)}"
+                )
+            merged.append({**profile, **fields})
+        return merged
 
     def profile_names(self) -> list:
         return [p["name"] for p in self.profiles()]

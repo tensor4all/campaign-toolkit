@@ -248,15 +248,23 @@ it measures in `benchmarks/profiles.yaml`:
 schema_version: 1
 profiles:
   - zen5-cpu                 # resolved from the toolkit
+  - evo2-zen5-16c            # resolved from the toolkit, with repository-side overrides below
   - name: some-one-off       # or declared inline, for a machine only this campaign uses
     cpu: ...
     logical_cpus: 8
     l3: "0-7: 8 MiB shared"
+overrides:                   # optional; repository wins per top-level field
+  evo2-zen5-16c:
+    min_freq_khz: 2850000
 ```
 
 Editing a shared profile therefore reaches every campaign that measures it; the
 run manifest still records what the host actually reported, so a recorded run is
-unaffected by a later profile edit.
+unaffected by a later profile edit. When a campaign needs campaign-local fields
+(such as `min_freq_khz`) on a profile resolved by name, the optional top-level
+`overrides` mapping merges them on top of the shipped profile (repository wins
+per top-level field; fields not overridden come from the shipped file; unknown
+profile names and unknown override keys are refused).
 
 A profile may also declare `smt` (how SMT siblings are numbered) and `thread_rows` (per
 thread count, the measured CPUs and the observer's CPUs). `zen5-cpu`, `zen2-cpu` (EPYC
