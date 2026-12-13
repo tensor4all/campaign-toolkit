@@ -1,34 +1,42 @@
 #!/usr/bin/env bash
-# Slurm job-side /bench-ram staging and user-service quiet/restore harness (evo2 16T).
+# Slurm job-side RAM staging and user-service quiet/restore harness.
 #
 # Usage:
 #   scripts/bench_ram.sh [OPTIONS] -- COMMAND [ARGS...]
 #
 # Options:
-#   --job-id ID           Job ID for /bench-ram/<job-id> (default: $SLURM_JOB_ID)
-#   --ram-root DIR        tmpfs root (default: ${CAMPAIGN_BENCH_RAM_ROOT:-/bench-ram})
-#   --max-bytes BYTES     Max staged bytes (default: 8589934592 = 8 GiB)
-#   --dest DIR            Copy $BENCH_RAM_OUT here after the cell completes
-#   --quiet-json PATH     Write quiet.json here (default: <dest>/quiet.json if --dest)
-#   --quiet-services      Stop/restore user units kache.service & docker.service
+#   --profile SPEC        Hardware profile name or YAML path declaring quiet_cell.ram_root
+#   --job-id ID           Job ID for <ram-root>/<job-id> (default: $SLURM_JOB_ID)
+#   --ram-root DIR        tmpfs root (overrides profile and $CAMPAIGN_BENCH_RAM_ROOT)
+#   --max-bytes BYTES     Max staged bytes (overrides profile/env; default 8 GiB)
+#   --dest DIR            Copy $BENCH_RAM_OUT here ONLY on accepted exit (0 + budget + restore ok)
+#   --quiet-json PATH     Write quiet.json here (default: <dest>/quiet.json when accepted)
+#   --quiet-services      Stop/restore configured user units (default: kache.service, docker.service)
 #   --threads LIST        Thread list (e.g. 1,4,8,16); implies --quiet-services if 16 present
 #   --unit UNIT           Override user unit list (repeatable; containerd/tailscaled forbidden)
 #   --systemctl PATH      Override systemctl binary (offline tests)
 #   --python PATH         Override python3 interpreter (offline tests)
 #
 # Invariants:
-#   - Never modifies owner or mode of /bench-ram, and never writes outside /bench-ram/<job-id>.
-#   - Fails closed if /bench-ram is missing/unwritable or exceeds 8 GiB (never falls back to disk).
+#   - No host RAM path is hard-coded here; <ram-root> must come from --ram-root,
+#     CAMPAIGN_BENCH_RAM_ROOT, or --profile (failing closed if unconfigured).
+#   - Never modifies owner or mode of <ram-root>, and never writes outside <ram-root>/<job-id>.
+#   - Fails closed if <ram-root> is missing/unwritable or exceeds the byte cap (never falls back to disk).
 #   - Only ever calls `systemctl --user`; never touches system containerd or tailscaled.
-#   - Restores stopped user units and removes /bench-ram/<job-id> via trap on EXIT/INT/TERM.
+#   - Restores stopped user units, verifies `systemctl --user is-active <unit>`, and removes
+#     <ram-root>/<job-id> on every exit path (normal, failed, killed, exit 74, INT/TERM).
+#   - Failed, killed, exit-74, or unverified-restore runs never copy staged outputs to --dest.
+#   - Post-job state can be verified with:
+#       python3 -m campaign_toolkit.quiet_cell verify --profile <name> --job-id <id>
 set -euo pipefail
 
 TOOLKIT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PYTHON_BIN=${BENCH_RAM_PYTHON:-python3}
 SYSTEMCTL_BIN=${BENCH_RAM_SYSTEMCTL:-systemctl}
+PROFILE_SPEC=${CAMPAIGN_QUIET_PROFILE:-}
 JOB_ID=${CAMPAIGN_BENCH_RAM_JOB_ID:-${SLURM_JOB_ID:-}}
-RAM_ROOT=${CAMPAIGN_BENCH_RAM_ROOT:-/bench-ram}
-MAX_BYTES=${CAMPAIGN_BENCH_RAM_MAX_BYTES:-8589934592}
+RAM_ROOT=${CAMPAIGN_BENCH_RAM_ROOT:-}
+MAX_BYTES=${CAMPAIGN_BENCH_RAM_MAX_BYTES:-}
 DEST_DIR=""
 QUIET_JSON=""
 QUIET_SERVICES=0
@@ -37,6 +45,7 @@ declare -a UNITS=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --profile) PROFILE_SPEC=${2:?--profile requires a value}; shift 2 ;;
         --job-id) JOB_ID=${2:?--job-id requires a value}; shift 2 ;;
         --ram-root) RAM_ROOT=${2:?--ram-root requires a value}; shift 2 ;;
         --max-bytes) MAX_BYTES=${2:?--max-bytes requires a value}; shift 2 ;;
@@ -49,7 +58,7 @@ while [[ $# -gt 0 ]]; do
         --python) PYTHON_BIN=${2:?--python requires a value}; shift 2 ;;
         --) shift; break ;;
         -h|--help)
-            sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -75,12 +84,24 @@ if [[ "$JOB_ID" == "." || "$JOB_ID" == ".." || ! "$JOB_ID" =~ ^[A-Za-z0-9][A-Za-
     exit 2
 fi
 
-if [[ ${#UNITS[@]} -eq 0 ]]; then
-    UNITS=(kache.service docker.service)
-fi
+# Resolve RAM root, byte ceiling, and user units from flags / env / profile (fails closed if unconfigured).
+resolve_args=()
+[[ -n "$PROFILE_SPEC" ]] && resolve_args+=(--profile "$PROFILE_SPEC")
+[[ -n "$RAM_ROOT" ]] && resolve_args+=(--ram-root "$RAM_ROOT")
+[[ -n "$MAX_BYTES" ]] && resolve_args+=(--max-bytes "$MAX_BYTES")
+for u in "${UNITS[@]}"; do
+    resolve_args+=(--unit "$u")
+done
 
-# Validate unit names (forbids system containerd / tailscaled in one place).
-"$PYTHON_BIN" -c 'import sys; from campaign_toolkit.quiet_cell import validate_units; validate_units(sys.argv[1:])' "${UNITS[@]}"
+CONFIG_JSON=$("$PYTHON_BIN" -m campaign_toolkit.quiet_cell resolve-config "${resolve_args[@]}")
+RAM_ROOT=$("$PYTHON_BIN" -c 'import json, sys; print(json.loads(sys.argv[1])["ram_root"])' "$CONFIG_JSON")
+MAX_BYTES=$("$PYTHON_BIN" -c 'import json, sys; print(json.loads(sys.argv[1])["max_bytes"])' "$CONFIG_JSON")
+UNITS=()
+while IFS= read -r unit_line; do
+    [[ -n "$unit_line" ]] && UNITS+=("$unit_line")
+done < <("$PYTHON_BIN" -c 'import json, sys
+for u in json.loads(sys.argv[1])["units"]:
+    print(u)' "$CONFIG_JSON")
 
 if [[ "$QUIET_SERVICES" -eq 0 && -n "$THREADS_SPEC" ]]; then
     if "$PYTHON_BIN" -c 'import sys; from campaign_toolkit.quiet_cell import includes_16t; sys.exit(0 if includes_16t(sys.argv[1]) else 1)' "$THREADS_SPEC"; then
@@ -88,7 +109,7 @@ if [[ "$QUIET_SERVICES" -eq 0 && -n "$THREADS_SPEC" ]]; then
     fi
 fi
 
-# Single fail-closed gate for /bench-ram existence, writability, and 8 GiB budget.
+# Single fail-closed gate for RAM root existence, writability, and byte budget.
 "$PYTHON_BIN" -m campaign_toolkit.quiet_cell check-budget \
     --ram-root "$RAM_ROOT" \
     --max-bytes "$MAX_BYTES"
@@ -97,15 +118,37 @@ STAGE_ROOT="$RAM_ROOT/$JOB_ID"
 STAGE_OUT="$STAGE_ROOT/out"
 STAGE_TMP="$STAGE_ROOT/tmp"
 STAGE_CREATED=0
+STAGE_CLEANED=0
 SERVICES_STOP_ATTEMPTED=0
 SERVICES_STOPPED=0
 SERVICES_RESTORED=0
+RESTORED_OK=1
 CHILD_PID=""
 
 declare -a STOP_STATUSES=()
 declare -a STOP_ERRORS=()
 declare -a RESTORE_STATUSES=()
 declare -a RESTORE_ERRORS=()
+declare -a POST_STATES=()
+declare -a RESTORE_VERIFIED=()
+
+_init_service_arrays() {
+    local i
+    STOP_STATUSES=()
+    STOP_ERRORS=()
+    RESTORE_STATUSES=()
+    RESTORE_ERRORS=()
+    POST_STATES=()
+    RESTORE_VERIFIED=()
+    for (( i = 0; i < ${#UNITS[@]}; i++ )); do
+        STOP_STATUSES+=("skipped")
+        STOP_ERRORS+=("")
+        RESTORE_STATUSES+=("not_attempted")
+        RESTORE_ERRORS+=("")
+        POST_STATES+=("")
+        RESTORE_VERIFIED+=("false")
+    done
+}
 
 _ensure_user_systemd_env() {
     if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
@@ -134,27 +177,42 @@ _run_systemctl_user() {
     SYSTEMCTL_LAST_OUT=$out
 }
 
+_query_systemctl_active() {
+    local unit=$1
+    local out rc=0 state=""
+    _ensure_user_systemd_env
+    if out=$("$SYSTEMCTL_BIN" --user is-active "$unit" 2>&1); then
+        rc=0
+    else
+        rc=$?
+    fi
+    state=$(printf '%s\n' "$out" | awk 'NF { print tolower($1); exit }')
+    if [[ "$rc" -eq 0 ]]; then
+        [[ -z "$state" ]] && state="active"
+    else
+        [[ -z "$state" ]] && state="unknown"
+    fi
+    SYSTEMCTL_ACTIVE_RC=$rc
+    SYSTEMCTL_ACTIVE_STATE=$state
+    SYSTEMCTL_ACTIVE_OUT=$out
+}
+
 _stop_user_services() {
     local i unit
     SERVICES_STOP_ATTEMPTED=1
-    STOP_STATUSES=()
-    STOP_ERRORS=()
-    RESTORE_STATUSES=()
-    RESTORE_ERRORS=()
+    _init_service_arrays
     for (( i = 0; i < ${#UNITS[@]}; i++ )); do
         unit=${UNITS[$i]}
         _run_systemctl_user stop "$unit"
         if [[ "$SYSTEMCTL_LAST_RC" -eq 0 ]]; then
-            STOP_STATUSES+=("stopped")
-            STOP_ERRORS+=("")
+            STOP_STATUSES[$i]="stopped"
+            STOP_ERRORS[$i]=""
         else
             local err=${SYSTEMCTL_LAST_OUT:-"exit $SYSTEMCTL_LAST_RC"}
-            STOP_STATUSES+=("failed")
-            STOP_ERRORS+=("$err")
+            STOP_STATUSES[$i]="failed"
+            STOP_ERRORS[$i]="$err"
             echo "WARNING: bench_ram.sh: systemctl --user stop $unit failed: $err" >&2
         fi
-        RESTORE_STATUSES+=("not_attempted")
-        RESTORE_ERRORS+=("")
     done
     SERVICES_STOPPED=1
 }
@@ -164,18 +222,35 @@ _restore_user_services() {
         return 0
     fi
     SERVICES_RESTORED=1
-    local i unit
+    if [[ ${#STOP_STATUSES[@]} -ne ${#UNITS[@]} ]]; then
+        _init_service_arrays
+    fi
+    local i unit start_rc start_out
     for (( i = 0; i < ${#UNITS[@]}; i++ )); do
         unit=${UNITS[$i]}
         _run_systemctl_user start "$unit"
-        if [[ "$SYSTEMCTL_LAST_RC" -eq 0 ]]; then
+        start_rc=$SYSTEMCTL_LAST_RC
+        start_out=$SYSTEMCTL_LAST_OUT
+        _query_systemctl_active "$unit"
+        POST_STATES[$i]="$SYSTEMCTL_ACTIVE_STATE"
+        if [[ "$start_rc" -eq 0 && "$SYSTEMCTL_ACTIVE_RC" -eq 0 && "$SYSTEMCTL_ACTIVE_STATE" == "active" ]]; then
             RESTORE_STATUSES[$i]="restored"
             RESTORE_ERRORS[$i]=""
+            RESTORE_VERIFIED[$i]="true"
         else
-            local err=${SYSTEMCTL_LAST_OUT:-"exit $SYSTEMCTL_LAST_RC"}
             RESTORE_STATUSES[$i]="failed"
-            RESTORE_ERRORS[$i]="$err"
-            echo "WARNING: bench_ram.sh: systemctl --user start $unit failed: $err" >&2
+            RESTORE_VERIFIED[$i]="false"
+            RESTORED_OK=0
+            if [[ "$start_rc" -ne 0 ]]; then
+                local err=${start_out:-"exit $start_rc"}
+                RESTORE_ERRORS[$i]="$err"
+                echo "WARNING: bench_ram.sh: systemctl --user start $unit failed: $err (state=${SYSTEMCTL_ACTIVE_STATE})" >&2
+            else
+                local detail=${SYSTEMCTL_ACTIVE_OUT:-"exit $SYSTEMCTL_ACTIVE_RC"}
+                local err="post-restore check failed: systemctl --user is-active $unit returned $SYSTEMCTL_ACTIVE_STATE ($detail)"
+                RESTORE_ERRORS[$i]="$err"
+                echo "WARNING: bench_ram.sh: $err" >&2
+            fi
         fi
     done
 }
@@ -190,7 +265,9 @@ _build_services_json() {
         "${STOP_STATUSES[@]}" \
         "${STOP_ERRORS[@]}" \
         "${RESTORE_STATUSES[@]}" \
-        "${RESTORE_ERRORS[@]}" <<'PY'
+        "${RESTORE_ERRORS[@]}" \
+        "${POST_STATES[@]}" \
+        "${RESTORE_VERIFIED[@]}" <<'PY'
 import json, sys
 n = int(sys.argv[1])
 args = sys.argv[2:]
@@ -199,6 +276,8 @@ s_stat = args[n:2*n]
 s_err = args[2*n:3*n]
 r_stat = args[3*n:4*n]
 r_err = args[4*n:5*n]
+p_state = args[5*n:6*n]
+r_ver = args[6*n:7*n]
 records = []
 for i in range(n):
     records.append({
@@ -208,9 +287,19 @@ for i in range(n):
         "stop_error": s_err[i] or None,
         "restore_status": r_stat[i],
         "restore_error": r_err[i] or None,
+        "post_state": p_state[i] or None,
+        "restore_verified": r_ver[i] == "true",
     })
 print(json.dumps(records))
 PY
+}
+
+_stage_peak_bytes() {
+    if [[ -e "$STAGE_ROOT" ]]; then
+        "$PYTHON_BIN" -c 'import sys; from campaign_toolkit.quiet_cell import dir_size_bytes; print(dir_size_bytes(sys.argv[1]))' "$STAGE_ROOT" 2>/dev/null || printf '0\n'
+    else
+        printf '0\n'
+    fi
 }
 
 _cleanup_stage() {
@@ -219,6 +308,39 @@ _cleanup_stage() {
             --ram-root "$RAM_ROOT" \
             --stage-dir "$STAGE_ROOT" || true
     fi
+    if [[ ! -e "$STAGE_ROOT" ]]; then
+        STAGE_CLEANED=1
+    else
+        STAGE_CLEANED=0
+    fi
+}
+
+_write_quiet_manifest() {
+    local target=$1 peak=$2 accepted=$3 exit_code=$4 outcome=$5 copied_to=$6
+    local services_json
+    services_json=$(_build_services_json)
+    local wm_args=(
+        --out "$target"
+        --job-id "$JOB_ID"
+        --ram-root "$RAM_ROOT"
+        --stage-dir "$STAGE_ROOT"
+        --max-bytes "$MAX_BYTES"
+        --peak-bytes "$peak"
+        --services-json "$services_json"
+        --cell-exit-code "$exit_code"
+        --cell-outcome "$outcome"
+        --print-line
+    )
+    [[ "$STAGE_CLEANED" -eq 1 ]] && wm_args+=(--cleaned)
+    [[ -n "$copied_to" ]] && wm_args+=(--copied-to "$copied_to")
+    [[ "$QUIET_SERVICES" -eq 1 ]] && wm_args+=(--services-requested)
+    if [[ "$accepted" -eq 1 ]]; then
+        wm_args+=(--accepted)
+    else
+        wm_args+=(--rejected)
+    fi
+    [[ "$RESTORED_OK" -eq 0 ]] && wm_args+=(--restore-failed)
+    "$PYTHON_BIN" -m campaign_toolkit.quiet_cell write-manifest "${wm_args[@]}" >&2
 }
 
 _on_exit() {
@@ -235,7 +357,12 @@ _on_signal() {
         wait "$CHILD_PID" 2>/dev/null || true
     fi
     _restore_user_services
+    local peak
+    peak=$(_stage_peak_bytes)
     _cleanup_stage
+    if [[ -n "$QUIET_JSON" ]]; then
+        _write_quiet_manifest "$QUIET_JSON" "$peak" 0 "$code" "killed" "" || true
+    fi
     exit "$code"
 }
 
@@ -275,8 +402,17 @@ CHILD_PID=$!
 wait "$CHILD_PID" || cmd_rc=$?
 CHILD_PID=""
 
-# Restore user services immediately after measurement so quiet.json records the real restore result.
+# Restore and verify user services immediately after measurement so quiet.json records real state.
 _restore_user_services
+
+cell_outcome="accepted"
+if [[ "$cmd_rc" -gt 128 ]]; then
+    cell_outcome="killed"
+elif [[ "$cmd_rc" -eq 74 || "$cmd_rc" -eq 75 ]]; then
+    cell_outcome="refused"
+elif [[ "$cmd_rc" -ne 0 ]]; then
+    cell_outcome="failed"
+fi
 
 budget_rc=0
 budget_json=""
@@ -286,63 +422,79 @@ budget_json=$("$PYTHON_BIN" -m campaign_toolkit.quiet_cell check-budget \
     --max-bytes "$MAX_BYTES" \
     --json) || budget_rc=$?
 
-if [[ "$budget_rc" -ne 0 ]]; then
-    exit "$budget_rc"
+if [[ "$budget_rc" -eq 0 ]]; then
+    peak_bytes=$("$PYTHON_BIN" -c 'import json, sys; print(json.loads(sys.argv[1])["stage_bytes"])' "$budget_json")
+else
+    peak_bytes=$(_stage_peak_bytes)
 fi
 
-peak_bytes=$("$PYTHON_BIN" -c 'import json, sys; print(json.loads(sys.argv[1])["stage_bytes"])' "$budget_json")
-services_json=$(_build_services_json)
+# Fail closed: only copy staged outputs when the cell exited 0, stayed within the RAM budget,
+# and every quieted user service was restored and verified active.
+ACCEPTED=0
+if [[ "$cmd_rc" -eq 0 && "$budget_rc" -eq 0 && "$RESTORED_OK" -eq 1 ]]; then
+    ACCEPTED=1
+else
+    if [[ "$cell_outcome" == "accepted" ]]; then
+        cell_outcome="failed"
+    fi
+fi
 
-if [[ -n "$DEST_DIR" ]]; then
+COPIED_TO=""
+if [[ "$ACCEPTED" -eq 1 && -n "$DEST_DIR" ]]; then
     "$PYTHON_BIN" -m campaign_toolkit.quiet_cell copy-back \
         --ram-root "$RAM_ROOT" \
         --stage-dir "$STAGE_OUT" \
         --dest "$DEST_DIR" \
         --max-bytes "$MAX_BYTES" >/dev/null
+    COPIED_TO="$DEST_DIR"
 fi
 
+# Read any registered inner run dirs before cleaning up $STAGE_ROOT.
+REGISTERED_RUN_DIRS=()
+if [[ "$QUIET_SERVICES" -eq 1 && -s "$RUN_DIRS_FILE" ]]; then
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && REGISTERED_RUN_DIRS+=("$line")
+    done < "$RUN_DIRS_FILE"
+fi
+
+# Clean up RAM stage and verify removal BEFORE writing quiet.json so `cleaned` reflects reality.
+_cleanup_stage
+
 manifest_target="$QUIET_JSON"
-if [[ -z "$manifest_target" && -n "$DEST_DIR" ]]; then
+if [[ -z "$manifest_target" && "$ACCEPTED" -eq 1 && -n "$DEST_DIR" ]]; then
     manifest_target="$DEST_DIR/quiet.json"
 fi
 
 if [[ -n "$manifest_target" ]]; then
-    wm_args=(
-        --out "$manifest_target"
-        --job-id "$JOB_ID"
-        --ram-root "$RAM_ROOT"
-        --stage-dir "$STAGE_ROOT"
-        --max-bytes "$MAX_BYTES"
-        --peak-bytes "$peak_bytes"
-        --cleaned
-        --services-json "$services_json"
-        --print-line
-    )
-    [[ -n "$DEST_DIR" ]] && wm_args+=(--copied-to "$DEST_DIR")
-    [[ "$QUIET_SERVICES" -eq 1 ]] && wm_args+=(--services-requested)
-    "$PYTHON_BIN" -m campaign_toolkit.quiet_cell write-manifest "${wm_args[@]}" >&2
+    _write_quiet_manifest "$manifest_target" "$peak_bytes" "$ACCEPTED" "$cmd_rc" "$cell_outcome" "$COPIED_TO"
 fi
 
+services_json=$(_build_services_json)
+
 # If an inner record_run.py registered run directories, update their quiet.json/run.yaml/report.md with final restore state.
-if [[ "$QUIET_SERVICES" -eq 1 && -s "$RUN_DIRS_FILE" ]]; then
-    while IFS=$'\t' read -r croot rdir; do
+if [[ "$QUIET_SERVICES" -eq 1 && ${#REGISTERED_RUN_DIRS[@]} -gt 0 ]]; then
+    for entry in "${REGISTERED_RUN_DIRS[@]}"; do
+        IFS=$'\t' read -r croot rdir <<< "$entry"
         if [[ -z "${rdir:-}" ]]; then
             rdir="$croot"
             croot=""
         fi
         [[ -n "$rdir" && -d "$rdir" ]] || continue
-        "$PYTHON_BIN" - "$rdir" "$services_json" "$croot" <<'PY'
+        "$PYTHON_BIN" - "$rdir" "$services_json" "$croot" "$STAGE_CLEANED" "$RESTORED_OK" <<'PY'
 import json, os, pathlib, subprocess, sys
 import yaml
 run_dir = pathlib.Path(sys.argv[1])
 services = json.loads(sys.argv[2])
 croot = sys.argv[3]
+cleaned = sys.argv[4] == "1"
+restored_ok = sys.argv[5] == "1"
 qpath = run_dir / "quiet.json"
 if qpath.is_file():
     rec = json.loads(qpath.read_text())
     rec["services"] = services
     rec["services_requested"] = True
-    rec.setdefault("ram_stage", {})["cleaned"] = True
+    rec["restored_ok"] = restored_ok
+    rec.setdefault("ram_stage", {})["cleaned"] = cleaned
     qpath.write_text(json.dumps(rec, indent=2) + "\n")
 mpath = run_dir / "run.yaml"
 if mpath.is_file():
@@ -350,7 +502,8 @@ if mpath.is_file():
     if isinstance(manifest, dict) and isinstance(manifest.get("quiet_cell"), dict):
         manifest["quiet_cell"]["services"] = services
         manifest["quiet_cell"]["services_requested"] = True
-        manifest["quiet_cell"].setdefault("ram_stage", {})["cleaned"] = True
+        manifest["quiet_cell"]["restored_ok"] = restored_ok
+        manifest["quiet_cell"].setdefault("ram_stage", {})["cleaned"] = cleaned
         mpath.write_text(yaml.safe_dump(manifest, sort_keys=False))
         if croot and (run_dir / "report.md").is_file():
             subprocess.run(
@@ -359,7 +512,22 @@ if mpath.is_file():
                 check=False,
             )
 PY
-    done < "$RUN_DIRS_FILE"
+    done
 fi
 
-exit "$cmd_rc"
+if [[ "$cmd_rc" -ne 0 ]]; then
+    exit "$cmd_rc"
+fi
+if [[ "$budget_rc" -ne 0 ]]; then
+    exit "$budget_rc"
+fi
+if [[ "$RESTORED_OK" -eq 0 ]]; then
+    echo "ERROR: bench_ram.sh: user service restoration could not be verified" >&2
+    exit 3
+fi
+if [[ "$STAGE_CLEANED" -eq 0 ]]; then
+    echo "ERROR: bench_ram.sh: RAM stage $STAGE_ROOT could not be removed" >&2
+    exit 3
+fi
+
+exit 0

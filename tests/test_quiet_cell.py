@@ -1,11 +1,12 @@
-"""Offline unit tests for the Slurm job-side quiet-cell harness (evo2 16T).
+"""Offline unit tests for the Slurm job-side quiet-cell harness.
 
-Every test uses fake directories and a fake `systemctl` executable — nothing here
-touches `/bench-ram`, real systemd units, or host settings.
+Every test uses fake directories and fake `systemctl` / `sbatch` / `ssh` executables —
+nothing here touches real host paths, real systemd units, or host settings.
 """
 import json
 import os
 import pathlib
+import shlex
 import signal
 import stat
 import subprocess
@@ -22,8 +23,10 @@ TOOLKIT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOLKIT))
 
 from campaign_toolkit import (  # noqa: E402
+    declarations,
     descriptor,
     jsonschema_lite,
+    publish_report,
     quiet_cell,
     record_run,
     report_run,
@@ -33,22 +36,54 @@ from campaign_toolkit import (  # noqa: E402
 BENCH_RAM_SH = TOOLKIT / "scripts/bench_ram.sh"
 
 
-def make_fake_systemctl(directory: pathlib.Path, *, fail_calls=()):
-    """Create an executable fake `systemctl` that logs every invocation and optionally fails."""
+def make_fake_systemctl(
+    directory: pathlib.Path,
+    *,
+    fail_calls=(),
+    initial_states: dict[str, str] | None = None,
+    post_start_states: dict[str, str] | None = None,
+):
+    """Create a stateful executable fake `systemctl` supporting stop/start/is-active."""
     log_path = directory / "systemctl.log"
+    state_path = directory / "systemctl.state.json"
+    init_map = {"kache.service": "active", "docker.service": "active"}
+    if initial_states:
+        init_map.update(initial_states)
+    state_path.write_text(json.dumps(init_map))
+    post_map = json.dumps(post_start_states or {})
     script = directory / "fake-systemctl"
     fail_list = json.dumps(list(fail_calls))
     script.write_text(
         "#!/usr/bin/env python3\n"
         "import json, pathlib, sys\n"
         f"log = pathlib.Path({str(log_path)!r})\n"
+        f"state_file = pathlib.Path({str(state_path)!r})\n"
         f"fails = set(tuple(x) for x in json.loads({fail_list!r}))\n"
+        f"post_states = json.loads({post_map!r})\n"
         "args = sys.argv[1:]\n"
         "with log.open('a') as handle:\n"
         "    handle.write(json.dumps(args) + '\\n')\n"
+        "state = json.loads(state_file.read_text()) if state_file.exists() else {}\n"
         "if tuple(args) in fails:\n"
+        "    if len(args) >= 3 and args[1] == 'is-active':\n"
+        "        sys.stdout.write('failed\\n')\n"
+        "        sys.exit(3)\n"
         "    sys.stderr.write(f'fake failure for {\" \".join(args)}\\n')\n"
         "    sys.exit(1)\n"
+        "if len(args) == 3 and args[0] == '--user':\n"
+        "    action, unit = args[1], args[2]\n"
+        "    if action == 'stop':\n"
+        "        state[unit] = 'inactive'\n"
+        "        state_file.write_text(json.dumps(state))\n"
+        "        sys.exit(0)\n"
+        "    if action == 'start':\n"
+        "        state[unit] = post_states.get(unit, 'active')\n"
+        "        state_file.write_text(json.dumps(state))\n"
+        "        sys.exit(0)\n"
+        "    if action == 'is-active':\n"
+        "        cur = state.get(unit, 'inactive')\n"
+        "        sys.stdout.write(cur + '\\n')\n"
+        "        sys.exit(0 if cur == 'active' else 3)\n"
         "sys.exit(0)\n"
     )
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -61,6 +96,16 @@ def read_systemctl_log(log_path: pathlib.Path) -> list[list[str]]:
     return [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
 
 
+EXPECTED_STOP_RESTORE_VERIFY = [
+    ["--user", "stop", "kache.service"],
+    ["--user", "stop", "docker.service"],
+    ["--user", "start", "kache.service"],
+    ["--user", "is-active", "kache.service"],
+    ["--user", "start", "docker.service"],
+    ["--user", "is-active", "docker.service"],
+]
+
+
 class QuietCellUnitTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -68,6 +113,52 @@ class QuietCellUnitTest(unittest.TestCase):
         self.root = pathlib.Path(self.tmp.name)
         self.ram_root = self.root / "bench-ram"
         self.ram_root.mkdir()
+
+    def test_no_hardcoded_bench_ram_outside_profile(self):
+        # Without --ram-root, CAMPAIGN_BENCH_RAM_ROOT, or profile.quiet_cell.ram_root, fail closed.
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.resolve_ram_root(env={})
+
+        # Shared evo2-zen5-16c profile is the single place declaring /bench-ram.
+        evo2 = descriptor.shared_profile("evo2-zen5-16c")
+        self.assertEqual(declarations.check_profile(evo2), [])
+        self.assertEqual(evo2["quiet_cell"]["ram_root"], "/bench-ram")
+        self.assertEqual(evo2["quiet_cell"]["max_bytes"], 8 * 1024**3)
+        self.assertEqual(evo2["quiet_cell"]["user_units"], ["kache.service", "docker.service"])
+        self.assertEqual(
+            quiet_cell.resolve_ram_root(profile="evo2-zen5-16c", env={}),
+            pathlib.Path("/bench-ram"),
+        )
+        # Explicit flag or env overrides profile.
+        self.assertEqual(
+            quiet_cell.resolve_ram_root(
+                profile="evo2-zen5-16c",
+                env={"CAMPAIGN_BENCH_RAM_ROOT": str(self.ram_root)},
+            ),
+            self.ram_root,
+        )
+        self.assertEqual(
+            quiet_cell.resolve_ram_root(
+                self.ram_root,
+                profile="evo2-zen5-16c",
+                env={"CAMPAIGN_BENCH_RAM_ROOT": "/ignored"},
+            ),
+            self.ram_root,
+        )
+
+        # Forbidden system units declared in a profile are rejected by declarations.check_profile.
+        bad_prof = dict(evo2, quiet_cell={"ram_root": "/tmp/x", "user_units": ["tailscaled.service"]})
+        self.assertTrue(declarations.check_profile(bad_prof))
+
+        # Static check: no Python or shell source file in toolkit/scripts hard-codes "/bench-ram".
+        for directory in (TOOLKIT / "campaign_toolkit", TOOLKIT / "scripts"):
+            for path in sorted(directory.glob("*")):
+                if path.suffix in (".py", ".sh") and path.is_file():
+                    self.assertNotIn(
+                        "/bench-ram",
+                        path.read_text(),
+                        f"hard-coded /bench-ram found in {path.relative_to(TOOLKIT)}",
+                    )
 
     def test_job_id_and_stage_root_resolution(self):
         self.assertEqual(quiet_cell.DEFAULT_MAX_BYTES, 8 * 1024**3)
@@ -140,7 +231,7 @@ class QuietCellUnitTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 quiet_cell.ServiceController([unit])
 
-    def test_service_controller_stops_user_units_and_always_attempts_restore(self):
+    def test_service_controller_stops_restores_and_verifies_user_units(self):
         ctl_bin, log_path = make_fake_systemctl(
             self.root,
             fail_calls=[["--user", "stop", "kache.service"]],
@@ -155,22 +246,59 @@ class QuietCellUnitTest(unittest.TestCase):
         self.assertEqual(stopped[1]["stop_status"], "stopped")
         self.assertIsNone(stopped[1]["stop_error"])
 
-        # Even though kache.service failed to stop, restore attempts BOTH units and is idempotent.
+        # Even though kache.service failed to stop, restore attempts BOTH units, verifies is-active,
+        # and is idempotent.
         restored = ctrl.restore_all()
         restored_again = ctrl.restore_all()
         self.assertEqual(restored, restored_again)
+        self.assertTrue(ctrl.restored_ok())
         self.assertEqual([r["restore_status"] for r in restored], ["restored", "restored"])
+        self.assertEqual([r["post_state"] for r in restored], ["active", "active"])
+        self.assertEqual([r["restore_verified"] for r in restored], [True, True])
+        self.assertEqual(read_systemctl_log(log_path), EXPECTED_STOP_RESTORE_VERIFY)
 
-        calls = read_systemctl_log(log_path)
-        self.assertEqual(
-            calls,
-            [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
-            ],
+    def test_service_controller_fails_closed_when_post_start_is_active_fails(self):
+        ctl_bin, _log_path = make_fake_systemctl(
+            self.root,
+            post_start_states={"docker.service": "failed"},
         )
+        ctrl = quiet_cell.ServiceController(systemctl=str(ctl_bin), env={})
+        ctrl.stop_all()
+        restored = ctrl.restore_all()
+        self.assertFalse(ctrl.restored_ok())
+        self.assertEqual(restored[0]["restore_status"], "restored")
+        self.assertTrue(restored[0]["restore_verified"])
+        self.assertEqual(restored[1]["restore_status"], "failed")
+        self.assertFalse(restored[1]["restore_verified"])
+        self.assertEqual(restored[1]["post_state"], "failed")
+        self.assertIn("post-restore check failed", restored[1]["restore_error"])
+
+    def test_interrupted_stop_still_restores_and_verifies_all_units(self):
+        calls = []
+
+        def interrupting_runner(cmd, **kwargs):
+            calls.append(cmd[1:])
+            if cmd[1:] == ["--user", "stop", "docker.service"]:
+                raise SystemExit(143)
+            if cmd[1] == "--user" and cmd[2] == "is-active":
+                return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with self.assertRaises(SystemExit) as ctx:
+            with quiet_cell.QuietCellSession(
+                job_id="midstop1",
+                ram_root=self.ram_root,
+                max_bytes=4096,
+                enable_ram=True,
+                manage_services=True,
+                runner=interrupting_runner,
+                env={},
+                install_signal_handlers=False,
+            ):
+                self.fail("must not enter body on interrupted stop")
+        self.assertEqual(ctx.exception.code, 143)
+        self.assertFalse((self.ram_root / "midstop1").exists())
+        self.assertEqual(calls, EXPECTED_STOP_RESTORE_VERIFY)
 
     def test_session_restores_services_and_cleans_ram_on_exception(self):
         ctl_bin, log_path = make_fake_systemctl(self.root)
@@ -191,15 +319,7 @@ class QuietCellUnitTest(unittest.TestCase):
                 raise RuntimeError("boom inside cell")
 
         self.assertFalse(stage_path.exists())
-        self.assertEqual(
-            read_systemctl_log(log_path),
-            [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
-            ],
-        )
+        self.assertEqual(read_systemctl_log(log_path), EXPECTED_STOP_RESTORE_VERIFY)
 
     def test_session_enter_budget_failure_does_not_touch_services_or_preexisting_dir(self):
         ctl_bin, log_path = make_fake_systemctl(self.root)
@@ -240,23 +360,22 @@ class QuietCellUnitTest(unittest.TestCase):
             session._on_signal(signal.SIGTERM, None)
             session._closing = False
         self.assertFalse((self.ram_root / "sig77").exists())
-        self.assertEqual(
-            read_systemctl_log(log_path),
-            [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
-            ],
-        )
+        self.assertEqual(read_systemctl_log(log_path), EXPECTED_STOP_RESTORE_VERIFY)
 
-    def test_includes_16t_helper(self):
+    def test_includes_16t_helper_and_exit_classification(self):
         self.assertTrue(quiet_cell.includes_16t("1,4,8,16"))
         self.assertTrue(quiet_cell.includes_16t("16"))
         self.assertTrue(quiet_cell.includes_16t([1, 4, 8, 16]))
         self.assertFalse(quiet_cell.includes_16t("1,4,8"))
         self.assertFalse(quiet_cell.includes_16t([1, 4, 8]))
         self.assertFalse(quiet_cell.includes_16t(None))
+
+        self.assertEqual(quiet_cell.classify_cell_exit(0), (0, "accepted"))
+        self.assertEqual(quiet_cell.classify_cell_exit(1), (1, "failed"))
+        self.assertEqual(quiet_cell.classify_cell_exit(74), (74, "refused"))
+        self.assertEqual(quiet_cell.classify_cell_exit(75), (75, "refused"))
+        self.assertEqual(quiet_cell.classify_cell_exit(-9), (137, "killed"))
+        self.assertEqual(quiet_cell.classify_cell_exit(143), (143, "killed"))
 
     def test_format_report_line_covers_success_failure_and_non_16t(self):
         rec = {
@@ -271,6 +390,7 @@ class QuietCellUnitTest(unittest.TestCase):
                 "cleaned": True,
             },
             "services_requested": True,
+            "restored_ok": True,
             "services": [
                 {
                     "unit": "kache.service",
@@ -279,6 +399,8 @@ class QuietCellUnitTest(unittest.TestCase):
                     "stop_error": None,
                     "restore_status": "restored",
                     "restore_error": None,
+                    "post_state": "active",
+                    "restore_verified": True,
                 },
                 {
                     "unit": "docker.service",
@@ -287,6 +409,8 @@ class QuietCellUnitTest(unittest.TestCase):
                     "stop_error": "bus unavailable",
                     "restore_status": "restored",
                     "restore_error": None,
+                    "post_state": "active",
+                    "restore_verified": True,
                 },
             ],
         }
@@ -295,12 +419,141 @@ class QuietCellUnitTest(unittest.TestCase):
         self.assertEqual(len(line.splitlines()), 1)
         self.assertIn("/bench-ram/55", line)
         self.assertIn("2 MiB / 8 GiB, cleaned", line)
-        self.assertIn("`kache.service` (stopped -> restored)", line)
-        self.assertIn("`docker.service` (stop failed: bus unavailable -> restored)", line)
+        self.assertIn("`kache.service` (stopped -> restored, verified active)", line)
+        self.assertIn(
+            "`docker.service` (stop failed: bus unavailable -> restored, verified active)",
+            line,
+        )
 
         rec_no_16t = dict(rec, services_requested=False, services=[])
         line_no_16t = quiet_cell.format_report_line(rec_no_16t)
         self.assertIn("user services not stopped (no 16T row)", line_no_16t)
+
+    def test_verify_cli_checks_live_units_stage_absence_and_quiet_json(self):
+        ctl_bin, _log = make_fake_systemctl(self.root)
+        prof_file = self.root / "fake-profile.yaml"
+        prof_file.write_text(yaml.safe_dump({
+            "name": "fake-host",
+            "cpu": "Fake CPU",
+            "logical_cpus": 16,
+            "quiet_cell": {
+                "ram_root": str(self.ram_root),
+                "max_bytes": 4096,
+                "user_units": ["kache.service", "docker.service"],
+            },
+        }))
+        qjson = self.root / "quiet.json"
+        qjson.write_text(json.dumps({
+            "job_id": "v100",
+            "ram_stage": {
+                "enabled": True,
+                "ram_root": str(self.ram_root),
+                "stage_dir": str(self.ram_root / "v100"),
+                "max_bytes": 4096,
+                "peak_bytes": 100,
+                "copied_to": "data/results/r",
+                "cleaned": True,
+            },
+            "services_requested": True,
+            "restored_ok": True,
+            "services": [
+                {
+                    "unit": "kache.service",
+                    "scope": "user",
+                    "stop_status": "stopped",
+                    "stop_error": None,
+                    "restore_status": "restored",
+                    "restore_error": None,
+                    "post_state": "active",
+                    "restore_verified": True,
+                },
+                {
+                    "unit": "docker.service",
+                    "scope": "user",
+                    "stop_status": "stopped",
+                    "stop_error": None,
+                    "restore_status": "restored",
+                    "restore_error": None,
+                    "post_state": "active",
+                    "restore_verified": True,
+                },
+            ],
+        }))
+
+        # 1. Clean state -> exit 0.
+        ok = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--profile", str(prof_file),
+                "--job-id", "v100",
+                "--quiet-json", str(qjson),
+                "--systemctl", str(ctl_bin),
+                "--json",
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        data = json.loads(ok.stdout)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["stage_absent"])
+
+        # 2. Leftover RAM stage dir -> exit 1.
+        leftover = self.ram_root / "v100"
+        leftover.mkdir()
+        bad_stage = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--profile", str(prof_file),
+                "--job-id", "v100",
+                "--systemctl", str(ctl_bin),
+                "--json",
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(bad_stage.returncode, 1)
+        self.assertFalse(json.loads(bad_stage.stdout)["stage_absent"])
+        leftover.rmdir()
+
+        # 3. Inactive docker.service -> exit 1.
+        down_dir = self.root / "down-ctl"
+        down_dir.mkdir()
+        down_ctl, _ = make_fake_systemctl(
+            down_dir,
+            initial_states={"kache.service": "active", "docker.service": "inactive"},
+        )
+        bad_unit = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--profile", str(prof_file),
+                "--job-id", "v100",
+                "--systemctl", str(down_ctl),
+                "--json",
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(bad_unit.returncode, 1)
+        self.assertTrue(any("docker.service" in p for p in json.loads(bad_unit.stdout)["problems"]))
+
+        # 4. quiet.json with restored_ok=False -> exit 1.
+        bad_qjson = self.root / "bad-quiet.json"
+        rec = json.loads(qjson.read_text())
+        rec["restored_ok"] = False
+        bad_qjson.write_text(json.dumps(rec))
+        bad_rec = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--profile", str(prof_file),
+                "--quiet-json", str(bad_qjson),
+                "--systemctl", str(ctl_bin),
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(bad_rec.returncode, 1)
+        self.assertIn("restored_ok is false", bad_rec.stderr)
 
 
 class BenchRamShellTest(unittest.TestCase):
@@ -313,26 +566,70 @@ class BenchRamShellTest(unittest.TestCase):
         self.dest = self.root / "data/results/cell1"
         self.ctl_bin, self.ctl_log = make_fake_systemctl(self.root)
 
-    def _run_wrapper(self, extra_args, cmd, *, env=None):
+    def _run_wrapper(self, extra_args, cmd, *, env=None, include_ram_root=True):
         run_env = dict(os.environ)
-        run_env.pop("SLURM_JOB_ID", None)
-        run_env.pop("CAMPAIGN_BENCH_RAM_JOB_ID", None)
+        for key in ("SLURM_JOB_ID", "CAMPAIGN_BENCH_RAM_JOB_ID", "CAMPAIGN_BENCH_RAM_ROOT", "CAMPAIGN_QUIET_PROFILE"):
+            run_env.pop(key, None)
         if env:
             run_env.update(env)
+        base = [str(BENCH_RAM_SH)]
+        if include_ram_root:
+            base += ["--ram-root", str(self.ram_root)]
+        base += [
+            "--systemctl", str(self.ctl_bin),
+            "--python", sys.executable,
+            *extra_args,
+            "--",
+            *cmd,
+        ]
         return subprocess.run(
-            [
-                str(BENCH_RAM_SH),
-                "--ram-root", str(self.ram_root),
-                "--systemctl", str(self.ctl_bin),
-                "--python", sys.executable,
-                *extra_args,
-                "--",
-                *cmd,
-            ],
+            base,
             capture_output=True,
             text=True,
             env=run_env,
         )
+
+    def test_unconfigured_ram_root_fails_closed_and_profile_configures_root(self):
+        # Without --ram-root, env, or --profile, bench_ram.sh must fail closed (no hard-coded /bench-ram).
+        unconfigured = self._run_wrapper(
+            ["--job-id", "noroot1"],
+            [sys.executable, "-c", "pass"],
+            include_ram_root=False,
+        )
+        self.assertEqual(unconfigured.returncode, 2)
+        self.assertIn("RAM stage root is not configured", unconfigured.stderr)
+
+        # Profile YAML supplies quiet_cell.ram_root, max_bytes, and user_units.
+        prof_ram = self.root / "profile-ram"
+        prof_ram.mkdir()
+        prof_yaml = self.root / "evo2-fake.yaml"
+        prof_yaml.write_text(yaml.safe_dump({
+            "name": "evo2-fake",
+            "cpu": "Fake CPU",
+            "logical_cpus": 16,
+            "quiet_cell": {
+                "ram_root": str(prof_ram),
+                "max_bytes": 4096,
+                "user_units": ["kache.service", "docker.service"],
+            },
+        }))
+        ok = self._run_wrapper(
+            ["--profile", str(prof_yaml), "--job-id", "prof7", "--threads", "16", "--dest", str(self.dest)],
+            [
+                sys.executable, "-c",
+                "import os, pathlib; "
+                f"assert os.environ['CAMPAIGN_BENCH_RAM_ROOT'] == {str(prof_ram)!r}; "
+                "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'p.csv').write_text('x\\n')",
+            ],
+            include_ram_root=False,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertFalse((prof_ram / "prof7").exists())
+        self.assertTrue((self.dest / "p.csv").is_file())
+        sidecar = json.loads((self.dest / "quiet.json").read_text())
+        self.assertEqual(sidecar["ram_stage"]["ram_root"], str(prof_ram))
+        self.assertTrue(sidecar["accepted"])
+        self.assertTrue(sidecar["restored_ok"])
 
     def test_success_stages_in_ram_copies_after_cell_and_cleans_up(self):
         # The inner command verifies dest does not exist yet and writes into $BENCH_RAM_OUT.
@@ -356,44 +653,229 @@ class BenchRamShellTest(unittest.TestCase):
 
         sidecar = json.loads((self.dest / "quiet.json").read_text())
         self.assertEqual(sidecar["job_id"], "777")
+        self.assertTrue(sidecar["accepted"])
+        self.assertEqual(sidecar["cell_exit_code"], 0)
+        self.assertEqual(sidecar["cell_outcome"], "accepted")
+        self.assertTrue(sidecar["restored_ok"])
         self.assertTrue(sidecar["ram_stage"]["enabled"])
         self.assertTrue(sidecar["ram_stage"]["cleaned"])
         self.assertTrue(sidecar["services_requested"])
         self.assertEqual(
-            [(s["unit"], s["stop_status"], s["restore_status"]) for s in sidecar["services"]],
-            [("kache.service", "stopped", "restored"), ("docker.service", "stopped", "restored")],
-        )
-        self.assertEqual(
-            read_systemctl_log(self.ctl_log),
+            [(s["unit"], s["stop_status"], s["restore_status"], s["post_state"], s["restore_verified"])
+             for s in sidecar["services"]],
             [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
+                ("kache.service", "stopped", "restored", "active", True),
+                ("docker.service", "stopped", "restored", "active", True),
             ],
         )
+        self.assertEqual(read_systemctl_log(self.ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
 
-    def test_command_failure_still_restores_services_and_cleans_stage(self):
+    def test_command_failure_restores_cleans_and_never_copies_to_dest(self):
+        # Cell writes partial CSV into $BENCH_RAM_OUT and exits 17: must NOT copy to --dest.
         r = self._run_wrapper(
-            ["--job-id", "fail42", "--quiet-services", "--quiet-json", str(self.root / "quiet.json")],
-            [sys.executable, "-c", "import sys; sys.exit(17)"],
+            [
+                "--job-id", "fail42",
+                "--quiet-services",
+                "--dest", str(self.dest),
+                "--quiet-json", str(self.root / "quiet.json"),
+            ],
+            [
+                sys.executable, "-c",
+                "import os, pathlib, sys; "
+                "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'partial.csv').write_text('bad\\n'); "
+                "sys.exit(17)",
+            ],
         )
         self.assertEqual(r.returncode, 17, r.stderr)
         self.assertFalse((self.ram_root / "fail42").exists())
-        self.assertEqual(
-            read_systemctl_log(self.ctl_log),
+        self.assertFalse(self.dest.exists(), "failed cell must never populate --dest")
+        self.assertEqual(read_systemctl_log(self.ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
+        sidecar = json.loads((self.root / "quiet.json").read_text())
+        self.assertFalse(sidecar["accepted"])
+        self.assertEqual(sidecar["cell_exit_code"], 17)
+        self.assertEqual(sidecar["cell_outcome"], "failed")
+        self.assertIsNone(sidecar["ram_stage"]["copied_to"])
+        self.assertTrue(sidecar["ram_stage"]["cleaned"])
+        self.assertTrue(sidecar["restored_ok"])
+        self.assertEqual([s["restore_status"] for s in sidecar["services"]], ["restored", "restored"])
+        self.assertEqual(validate_run.quiet_cell_errors({"quiet_cell": sidecar}), [])
+
+    def test_killed_cell_sigkill_fails_closed_restores_and_leaves_no_dest(self):
+        qjson = self.root / "killed-quiet.json"
+        r = self._run_wrapper(
             [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
+                "--job-id", "kill9",
+                "--quiet-services",
+                "--dest", str(self.dest),
+                "--quiet-json", str(qjson),
+            ],
+            [
+                sys.executable, "-c",
+                "import os, pathlib, signal; "
+                "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'partial.csv').write_text('x\\n'); "
+                "os.kill(os.getpid(), signal.SIGKILL)",
             ],
         )
-        sidecar = json.loads((self.root / "quiet.json").read_text())
-        self.assertEqual([s["restore_status"] for s in sidecar["services"]], ["restored", "restored"])
+        self.assertEqual(r.returncode, 137, r.stderr)
+        self.assertFalse((self.ram_root / "kill9").exists())
+        self.assertFalse(self.dest.exists(), "SIGKILL cell must never populate --dest")
+        self.assertEqual(read_systemctl_log(self.ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
+        sidecar = json.loads(qjson.read_text())
+        self.assertFalse(sidecar["accepted"])
+        self.assertEqual(sidecar["cell_exit_code"], 137)
+        self.assertEqual(sidecar["cell_outcome"], "killed")
+        self.assertIsNone(sidecar["ram_stage"]["copied_to"])
+        self.assertTrue(sidecar["ram_stage"]["cleaned"])
+        self.assertTrue(sidecar["restored_ok"])
 
-    def test_sigterm_timeout_trap_restores_services_and_cleans_stage(self):
+        # Same invariant in Python CLI `campaign-quiet-cell run`.
+        py_dest = self.root / "py-dest-kill"
+        py_qjson = self.root / "py-killed.json"
+        py_r = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "run",
+                "--job-id", "pykill9",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(self.ctl_bin),
+                "--quiet-services",
+                "--dest", str(py_dest),
+                "--quiet-json", str(py_qjson),
+                "--",
+                sys.executable, "-c",
+                "import os, pathlib, signal; "
+                "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'partial.csv').write_text('x\\n'); "
+                "os.kill(os.getpid(), signal.SIGKILL)",
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(py_r.returncode, 137, py_r.stderr)
+        self.assertFalse((self.ram_root / "pykill9").exists())
+        self.assertFalse(py_dest.exists())
+        py_sidecar = json.loads(py_qjson.read_text())
+        self.assertFalse(py_sidecar["accepted"])
+        self.assertEqual(py_sidecar["cell_exit_code"], 137)
+        self.assertEqual(py_sidecar["cell_outcome"], "killed")
+
+    def test_exit_74_fails_closed_in_shell_and_python_cli(self):
+        qjson = self.root / "exit74.json"
+        r = self._run_wrapper(
+            [
+                "--job-id", "ref74",
+                "--quiet-services",
+                "--dest", str(self.dest),
+                "--quiet-json", str(qjson),
+            ],
+            [
+                sys.executable, "-c",
+                "import os, pathlib, sys; "
+                "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'run0.csv').write_text('x\\n'); "
+                "sys.exit(74)",
+            ],
+        )
+        self.assertEqual(r.returncode, 74, r.stderr)
+        self.assertFalse((self.ram_root / "ref74").exists())
+        self.assertFalse(self.dest.exists(), "exit 74 must never copy staged output to --dest")
+        self.assertEqual(read_systemctl_log(self.ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
+        sidecar = json.loads(qjson.read_text())
+        self.assertFalse(sidecar["accepted"])
+        self.assertEqual(sidecar["cell_exit_code"], 74)
+        self.assertEqual(sidecar["cell_outcome"], "refused")
+        self.assertIsNone(sidecar["ram_stage"]["copied_to"])
+        self.assertTrue(sidecar["ram_stage"]["cleaned"])
+        self.assertTrue(sidecar["restored_ok"])
+
+        # Same invariant in Python CLI `campaign-quiet-cell run`.
+        py_dest = self.root / "py-dest-74"
+        py_qjson = self.root / "py-74.json"
+        py_r = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "run",
+                "--job-id", "pyref74",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(self.ctl_bin),
+                "--quiet-services",
+                "--dest", str(py_dest),
+                "--quiet-json", str(py_qjson),
+                "--",
+                sys.executable, "-c",
+                "import os, pathlib, sys; "
+                "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'run0.csv').write_text('x\\n'); "
+                "sys.exit(74)",
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(py_r.returncode, 74, py_r.stderr)
+        self.assertFalse((self.ram_root / "pyref74").exists())
+        self.assertFalse(py_dest.exists())
+        py_sidecar = json.loads(py_qjson.read_text())
+        self.assertFalse(py_sidecar["accepted"])
+        self.assertEqual(py_sidecar["cell_exit_code"], 74)
+        self.assertEqual(py_sidecar["cell_outcome"], "refused")
+
+    def test_restore_failure_and_unverified_post_state_fail_closed(self):
+        # Case 1: start exits 0, but is-active reports failed (daemon crashed after start).
+        crash_dir = self.root / "crash-ctl"
+        crash_dir.mkdir()
+        crash_ctl, _ = make_fake_systemctl(
+            crash_dir,
+            post_start_states={"docker.service": "failed"},
+        )
+        qjson = self.root / "unverified.json"
+        r = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--job-id", "unver1",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(crash_ctl),
+                "--python", sys.executable,
+                "--quiet-services",
+                "--dest", str(self.dest),
+                "--quiet-json", str(qjson),
+                "--",
+                sys.executable, "-c",
+                "import os, pathlib; (pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'a.csv').write_text('1\\n')",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertFalse((self.ram_root / "unver1").exists())
+        self.assertFalse(self.dest.exists(), "unverified restore must fail closed and not copy to --dest")
+        sidecar = json.loads(qjson.read_text())
+        self.assertFalse(sidecar["accepted"])
+        self.assertFalse(sidecar["restored_ok"])
+        self.assertEqual(sidecar["services"][1]["restore_status"], "failed")
+        self.assertEqual(sidecar["services"][1]["post_state"], "failed")
+        self.assertFalse(sidecar["services"][1]["restore_verified"])
+
+        # Case 2: Python CLI `run` fails closed on the same unverified post-state.
+        py_qjson = self.root / "py-unverified.json"
+        py_r = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "run",
+                "--job-id", "pyunver1",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(crash_ctl),
+                "--quiet-services",
+                "--dest", str(self.dest),
+                "--quiet-json", str(py_qjson),
+                "--",
+                sys.executable, "-c",
+                "import os, pathlib; (pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'a.csv').write_text('1\\n')",
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(py_r.returncode, 3, py_r.stderr)
+        self.assertFalse(self.dest.exists())
+        py_sidecar = json.loads(py_qjson.read_text())
+        self.assertFalse(py_sidecar["accepted"])
+        self.assertFalse(py_sidecar["restored_ok"])
+
+    def test_sigterm_timeout_trap_restores_services_cleans_stage_and_writes_discard_record(self):
         ready_file = self.root / "ready"
+        qjson = self.root / "term88.json"
         proc = subprocess.Popen(
             [
                 str(BENCH_RAM_SH),
@@ -402,9 +884,13 @@ class BenchRamShellTest(unittest.TestCase):
                 "--systemctl", str(self.ctl_bin),
                 "--python", sys.executable,
                 "--quiet-services",
+                "--dest", str(self.dest),
+                "--quiet-json", str(qjson),
                 "--",
                 sys.executable, "-c",
-                f"import pathlib, time; pathlib.Path({str(ready_file)!r}).write_text('go'); time.sleep(30)",
+                "import os, pathlib, time; "
+                "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'partial.csv').write_text('x\\n'); "
+                f"pathlib.Path({str(ready_file)!r}).write_text('go'); time.sleep(30)",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -419,15 +905,14 @@ class BenchRamShellTest(unittest.TestCase):
         _out, err = proc.communicate(timeout=10.0)
         self.assertEqual(proc.returncode, 143, err)
         self.assertFalse((self.ram_root / "term88").exists())
-        self.assertEqual(
-            read_systemctl_log(self.ctl_log),
-            [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
-            ],
-        )
+        self.assertFalse(self.dest.exists(), "SIGTERM teardown must never copy staged output to --dest")
+        self.assertEqual(read_systemctl_log(self.ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
+        sidecar = json.loads(qjson.read_text())
+        self.assertFalse(sidecar["accepted"])
+        self.assertEqual(sidecar["cell_exit_code"], 143)
+        self.assertEqual(sidecar["cell_outcome"], "killed")
+        self.assertTrue(sidecar["ram_stage"]["cleaned"])
+        self.assertTrue(sidecar["restored_ok"])
 
     def test_duplicate_sigterm_during_restore_still_restores_all_units(self):
         slow_dir = self.root / "slow-ctl"
@@ -447,6 +932,8 @@ class BenchRamShellTest(unittest.TestCase):
             "if args == ['--user', 'start', 'kache.service']:\n"
             "    flag.write_text('started')\n"
             "    time.sleep(0.3)\n"
+            "if len(args) == 3 and args[1] == 'is-active':\n"
+            "    sys.stdout.write('active\\n')\n"
             "sys.exit(0)\n"
         )
         ctl_bin.chmod(0o755)
@@ -479,15 +966,7 @@ class BenchRamShellTest(unittest.TestCase):
         _out, err = proc.communicate(timeout=10.0)
         self.assertEqual(proc.returncode, 143, err)
         self.assertFalse((self.ram_root / "termdup89").exists())
-        self.assertEqual(
-            read_systemctl_log(ctl_log),
-            [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
-            ],
-        )
+        self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
 
     def test_over_budget_fails_closed_without_copying_and_cleans_stage(self):
         r = self._run_wrapper(
@@ -506,15 +985,7 @@ class BenchRamShellTest(unittest.TestCase):
         self.assertIn("tmpfs limit", r.stderr)
         self.assertFalse((self.ram_root / "big99").exists())
         self.assertFalse(self.dest.exists())
-        self.assertEqual(
-            read_systemctl_log(self.ctl_log),
-            [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
-            ],
-        )
+        self.assertEqual(read_systemctl_log(self.ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
 
     def test_non_16t_job_does_not_stop_services(self):
         r = self._run_wrapper(
@@ -529,6 +1000,8 @@ class BenchRamShellTest(unittest.TestCase):
         sidecar = json.loads((self.dest / "quiet.json").read_text())
         self.assertFalse(sidecar["services_requested"])
         self.assertEqual(sidecar["services"], [])
+        self.assertTrue(sidecar["restored_ok"])
+        self.assertTrue(sidecar["accepted"])
 
     def test_forbidden_system_unit_is_rejected_by_wrapper(self):
         r = self._run_wrapper(
@@ -563,21 +1036,16 @@ class BenchRamShellTest(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.ram_root / "stopfail1").exists())
-        self.assertEqual(
-            read_systemctl_log(ctl_log),
-            [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
-            ],
-        )
+        self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
         sidecar = json.loads((self.dest / "quiet.json").read_text())
         self.assertEqual(sidecar["services"][0]["stop_status"], "failed")
         self.assertIn("fake failure", sidecar["services"][0]["stop_error"])
         self.assertEqual(sidecar["services"][0]["restore_status"], "restored")
+        self.assertTrue(sidecar["services"][0]["restore_verified"])
         self.assertEqual(sidecar["services"][1]["stop_status"], "stopped")
         self.assertEqual(sidecar["services"][1]["restore_status"], "restored")
+        self.assertTrue(sidecar["services"][1]["restore_verified"])
+        self.assertTrue(sidecar["restored_ok"])
 
     def test_python_cli_run_and_format_line(self):
         r = subprocess.run(
@@ -609,9 +1077,9 @@ class BenchRamShellTest(unittest.TestCase):
         )
         self.assertEqual(fmt.returncode, 0, fmt.stderr)
         self.assertTrue(fmt.stdout.strip().startswith("- quiet cell: RAM stage `"))
-        self.assertIn("`kache.service` (stopped -> restored)", fmt.stdout)
+        self.assertIn("`kache.service` (stopped -> restored, verified active)", fmt.stdout)
 
-        # Missing /bench-ram root fails closed (exit 2), never silently falls back to disk.
+        # Missing RAM root fails closed (exit 2), never silently falls back to disk.
         bad = subprocess.run(
             [
                 sys.executable, "-m", "campaign_toolkit.quiet_cell", "run",
@@ -627,6 +1095,140 @@ class BenchRamShellTest(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn("refusing to fall back to disk", bad.stderr)
 
+    def test_fake_ssh_sbatch_submission_accept_and_exit_74_discard(self):
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        sbatch_log = self.root / "sbatch.log"
+        # Fake sbatch assigns a fixed SLURM_JOB_ID and executes the `--wrap=...` payload locally.
+        fake_sbatch = fake_bin / "sbatch"
+        fake_sbatch.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, subprocess, sys\n"
+            f"log = pathlib.Path({str(sbatch_log)!r})\n"
+            "args = sys.argv[1:]\n"
+            "with log.open('a') as h:\n"
+            "    h.write(json.dumps(args) + '\\n')\n"
+            "wrap = None\n"
+            "for i, a in enumerate(args):\n"
+            "    if a.startswith('--wrap='):\n"
+            "        wrap = a.split('=', 1)[1]\n"
+            "    elif a == '--wrap' and i + 1 < len(args):\n"
+            "        wrap = args[i + 1]\n"
+            "assert wrap is not None, f'missing --wrap in {args}'\n"
+            "env = dict(os.environ, SLURM_JOB_ID='55123')\n"
+            "proc = subprocess.run(['bash', '-c', wrap], env=env)\n"
+            "print('55123')\n"
+            "sys.exit(proc.returncode)\n"
+        )
+        fake_sbatch.chmod(0o755)
+
+        # Fake ssh runs the remote command string locally with fake-bin on PATH (no network).
+        fake_ssh = fake_bin / "ssh"
+        fake_ssh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, subprocess, sys\n"
+            "host, cmd = sys.argv[1], sys.argv[2]\n"
+            "assert host == 'fake-evo2', f'unexpected host {host}'\n"
+            "proc = subprocess.run(['bash', '-c', cmd], env=os.environ)\n"
+            "sys.exit(proc.returncode)\n"
+        )
+        fake_ssh.chmod(0o755)
+
+        prof_yaml = self.root / "fake-evo2-profile.yaml"
+        prof_yaml.write_text(yaml.safe_dump({
+            "name": "fake-evo2-16c",
+            "cpu": "Fake Zen5 16C",
+            "logical_cpus": 16,
+            "quiet_cell": {
+                "ram_root": str(self.ram_root),
+                "max_bytes": 1024 * 1024,
+                "user_units": ["kache.service", "docker.service"],
+            },
+        }))
+
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        for k in ("SLURM_JOB_ID", "CAMPAIGN_BENCH_RAM_ROOT", "CAMPAIGN_BENCH_RAM_JOB_ID", "CAMPAIGN_QUIET_PROFILE"):
+            env.pop(k, None)
+
+        # 1. Accepted cell over fake ssh -> fake sbatch -> bench_ram.sh --profile ...
+        ok_dest = self.root / "sbatch-ok-dest"
+        ok_wrap = " ".join([
+            shlex.quote(str(BENCH_RAM_SH)),
+            "--profile", shlex.quote(str(prof_yaml)),
+            "--threads", "16",
+            "--systemctl", shlex.quote(str(self.ctl_bin)),
+            "--python", shlex.quote(sys.executable),
+            "--dest", shlex.quote(str(ok_dest)),
+            "--",
+            shlex.quote(sys.executable), "-c",
+            shlex.quote(
+                "import os, pathlib; "
+                "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'cell-16t.csv').write_text('m,ms\\n32,1.5\\n')"
+            ),
+        ])
+        r_ok = subprocess.run(
+            [str(fake_ssh), "fake-evo2", f"sbatch --parsable --wrap={shlex.quote(ok_wrap)}"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual((ok_dest / "cell-16t.csv").read_text(), "m,ms\n32,1.5\n")
+        self.assertFalse((self.ram_root / "55123").exists())
+        ver = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--profile", str(prof_yaml),
+                "--job-id", "55123",
+                "--quiet-json", str(ok_dest / "quiet.json"),
+                "--systemctl", str(self.ctl_bin),
+            ],
+            capture_output=True, text=True,
+            env={**env, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+
+        # 2. Exit 74 over fake ssh -> fake sbatch -> bench_ram.sh must fail closed with zero files in dest.
+        ref_dest = self.root / "sbatch-74-dest"
+        ref_qjson = self.root / "sbatch-74-quiet.json"
+        ref_wrap = " ".join([
+            shlex.quote(str(BENCH_RAM_SH)),
+            "--profile", shlex.quote(str(prof_yaml)),
+            "--threads", "16",
+            "--systemctl", shlex.quote(str(self.ctl_bin)),
+            "--python", shlex.quote(sys.executable),
+            "--dest", shlex.quote(str(ref_dest)),
+            "--quiet-json", shlex.quote(str(ref_qjson)),
+            "--",
+            shlex.quote(sys.executable), "-c",
+            shlex.quote(
+                "import os, pathlib, sys; "
+                "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'cell-16t.csv').write_text('m,ms\\n32,9.9\\n'); "
+                "sys.exit(74)"
+            ),
+        ])
+        r_74 = subprocess.run(
+            [str(fake_ssh), "fake-evo2", f"sbatch --parsable --wrap={shlex.quote(ref_wrap)}"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(r_74.returncode, 74, r_74.stderr)
+        self.assertFalse(ref_dest.exists())
+        self.assertFalse((self.ram_root / "55123").exists())
+        ref_rec = json.loads(ref_qjson.read_text())
+        self.assertFalse(ref_rec["accepted"])
+        self.assertEqual(ref_rec["cell_outcome"], "refused")
+        self.assertTrue(ref_rec["restored_ok"])
+        ver2 = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--profile", str(prof_yaml),
+                "--job-id", "55123",
+                "--systemctl", str(self.ctl_bin),
+            ],
+            capture_output=True, text=True,
+            env={**env, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(ver2.returncode, 0, ver2.stderr)
+
 
 class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
     def setUp(self):
@@ -635,15 +1237,21 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         self.root = pathlib.Path(self.tmp.name)
 
     def test_schema_and_validator_enforce_quiet_cell_invariants(self):
-        packaged = TOOLKIT / "campaign_toolkit/schemas/benchmark-run.schema.json"
-        top_level = TOOLKIT / "schemas/benchmark-run.schema.json"
-        self.assertEqual(packaged.read_bytes(), top_level.read_bytes())
-        schema = json.loads(packaged.read_text())
+        for name in ("benchmark-run.schema.json", "profile.schema.json"):
+            packaged = TOOLKIT / "campaign_toolkit/schemas" / name
+            top_level = TOOLKIT / "schemas" / name
+            self.assertEqual(packaged.read_bytes(), top_level.read_bytes())
+
+        schema = json.loads((TOOLKIT / "campaign_toolkit/schemas/benchmark-run.schema.json").read_text())
         self.assertIn("quiet_cell", schema["properties"])
 
         base_manifest = {
             "quiet_cell": {
                 "job_id": "101",
+                "accepted": True,
+                "cell_exit_code": 0,
+                "cell_outcome": "accepted",
+                "restored_ok": True,
                 "ram_stage": {
                     "enabled": True,
                     "ram_root": "/bench-ram",
@@ -662,6 +1270,8 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
                         "stop_error": None,
                         "restore_status": "restored",
                         "restore_error": None,
+                        "post_state": "active",
+                        "restore_verified": True,
                     }
                 ],
             }
@@ -683,11 +1293,32 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         bad_err["quiet_cell"]["services"][0]["stop_error"] = None
         self.assertTrue(validate_run.quiet_cell_errors(bad_err))
 
+        bad_verify = json.loads(json.dumps(base_manifest))
+        bad_verify["quiet_cell"]["services"][0]["post_state"] = "inactive"
+        bad_verify["quiet_cell"]["services"][0]["restore_verified"] = True
+        self.assertTrue(validate_run.quiet_cell_errors(bad_verify))
+
+        bad_restored_ok = json.loads(json.dumps(base_manifest))
+        bad_restored_ok["quiet_cell"]["restored_ok"] = False
+        self.assertTrue(validate_run.quiet_cell_errors(bad_restored_ok))
+
+        bad_exit_accepted = json.loads(json.dumps(base_manifest))
+        bad_exit_accepted["quiet_cell"]["cell_exit_code"] = 74
+        bad_exit_accepted["quiet_cell"]["accepted"] = True
+        self.assertTrue(validate_run.quiet_cell_errors(bad_exit_accepted))
+
+        bad_exit_copied = json.loads(json.dumps(base_manifest))
+        bad_exit_copied["quiet_cell"]["cell_exit_code"] = 1
+        bad_exit_copied["quiet_cell"]["accepted"] = False
+        bad_exit_copied["quiet_cell"]["ram_stage"]["copied_to"] = "data/results/p/s/r"
+        self.assertTrue(validate_run.quiet_cell_errors(bad_exit_copied))
+
     def test_report_run_renders_quiet_cell_line_from_manifest_or_sidecar(self):
         run_dir = self.root / "run"
         run_dir.mkdir()
         record = {
             "job_id": "202",
+            "restored_ok": False,
             "ram_stage": {
                 "enabled": True,
                 "ram_root": "/bench-ram",
@@ -706,6 +1337,8 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
                     "stop_error": None,
                     "restore_status": "restored",
                     "restore_error": None,
+                    "post_state": "active",
+                    "restore_verified": True,
                 },
                 {
                     "unit": "docker.service",
@@ -714,20 +1347,31 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
                     "stop_error": None,
                     "restore_status": "failed",
                     "restore_error": "unit masked",
+                    "post_state": "inactive",
+                    "restore_verified": False,
                 },
             ],
         }
         self.assertEqual(report_run.quiet_cell_lines({}, run_dir), [])
         lines_manifest = report_run.quiet_cell_lines({"quiet_cell": record}, run_dir)
         self.assertEqual(len(lines_manifest), 1)
-        self.assertIn("`kache.service` (stopped -> restored)", lines_manifest[0])
-        self.assertIn("`docker.service` (stopped -> restore failed: unit masked)", lines_manifest[0])
+        self.assertIn("`kache.service` (stopped -> restored, verified active)", lines_manifest[0])
+        self.assertIn(
+            "`docker.service` (stopped -> restore failed: unit masked, state: inactive)",
+            lines_manifest[0],
+        )
 
         quiet_cell.write_sidecar(run_dir, record)
         lines_sidecar = report_run.quiet_cell_lines({}, run_dir)
         self.assertEqual(lines_sidecar, lines_manifest)
 
-    def _build_fake_16t_campaign(self, data_root_check_dir: pathlib.Path):
+    def _build_fake_16t_campaign(
+        self,
+        data_root_check_dir: pathlib.Path,
+        *,
+        profile_quiet_cell: dict | None = None,
+        pinned_exit_code: int | None = None,
+    ):
         """Build a minimal campaign checkout with a 16T unobserved profile and fake harness."""
         camp = self.root / "campaign"
         lib = self.root / "measured-lib"
@@ -751,19 +1395,23 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         (camp / "benchmarks/scripts").mkdir(parents=True)
         (camp / "scripts").mkdir(parents=True)
 
+        profile_entry = {
+            "name": "evo2-fake-16c",
+            "role": "measurement",
+            "placement": "declared",
+            "cpu": "Fake Zen5 16C",
+            "logical_cpus": 16,
+            "l3": "0-7: 32 MiB; 8-15: 32 MiB",
+            "thread_rows": [
+                {"threads": 16, "measured": "0-15", "observer": ""},
+            ],
+        }
+        if profile_quiet_cell is not None:
+            profile_entry["quiet_cell"] = profile_quiet_cell
+
         (camp / "benchmarks/profiles.yaml").write_text(yaml.safe_dump({
             "schema_version": 1,
-            "profiles": [{
-                "name": "evo2-fake-16c",
-                "role": "measurement",
-                "placement": "declared",
-                "cpu": "Fake Zen5 16C",
-                "logical_cpus": 16,
-                "l3": "0-7: 32 MiB; 8-15: 32 MiB",
-                "thread_rows": [
-                    {"threads": 16, "measured": "0-15", "observer": ""},
-                ],
-            }],
+            "profiles": [profile_entry],
         }, sort_keys=False))
 
         (camp / "benchmarks/suites/tiny.yaml").write_text(yaml.safe_dump({
@@ -877,13 +1525,26 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         build_sh.chmod(0o755)
 
         pinned = camp / "benchmarks/scripts/pinned.sh"
-        pinned.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -euo pipefail\n"
-            "shift\n"
-            "[[ ${1:-} == -- ]] && shift\n"
-            "exec \"$@\"\n"
-        )
+        if pinned_exit_code is not None:
+            pinned.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "shift\n"
+                "[[ ${1:-} == -- ]] && shift\n"
+                "for a in \"$@\"; do\n"
+                "  if [[ \"$a\" == \"verify\" ]]; then exec \"$@\"; fi\n"
+                "done\n"
+                f"echo 'pinned.sh: refused cell (exit {pinned_exit_code})' >&2\n"
+                f"exit {pinned_exit_code}\n"
+            )
+        else:
+            pinned.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "shift\n"
+                "[[ ${1:-} == -- ]] && shift\n"
+                "exec \"$@\"\n"
+            )
         pinned.chmod(0o755)
         (camp / "benchmarks/scripts/idle_cpus.py").write_text("# fake\n")
 
@@ -895,18 +1556,26 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         ram_root = self.root / "bench-ram"
         ram_root.mkdir()
         ctl_bin, ctl_log = make_fake_systemctl(self.root)
-        camp, lib = self._build_fake_16t_campaign(self.root / "campaign/data/results")
+        # Declare quiet_cell.ram_root directly in the profile (NO CAMPAIGN_BENCH_RAM_ROOT env!).
+        camp, lib = self._build_fake_16t_campaign(
+            self.root / "campaign/data/results",
+            profile_quiet_cell={
+                "ram_root": str(ram_root),
+                "max_bytes": 10 * 1024 * 1024,
+                "user_units": ["kache.service", "docker.service"],
+            },
+        )
 
         env_patch = {
             "SLURM_JOB_ID": "9001",
             "CAMPAIGN_QUIET_CELL": "1",
-            "CAMPAIGN_BENCH_RAM_ROOT": str(ram_root),
             "CAMPAIGN_QUIET_SYSTEMCTL": str(ctl_bin),
         }
         with mock.patch.dict(os.environ, env_patch, clear=False), \
              mock.patch.object(record_run, "online_cpus", return_value=set(range(16))), \
              mock.patch.object(record_run, "l3_domain", side_effect=lambda c: set(range(8)) if c < 8 else set(range(8, 16))), \
              mock.patch.object(record_run, "require_boost_disabled", return_value=None):
+            os.environ.pop("CAMPAIGN_BENCH_RAM_ROOT", None)
             rc = record_run.main(
                 ["evo2-fake-16c", "tiny", "--checkout", str(lib), "--allow-local-commits", "--no-publish", "--label", "qtest"],
                 root=camp,
@@ -933,37 +1602,104 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         self.assertTrue(manifest["threads"]["frequency"]["rows"]["16"]["unobserved"])
         self.assertEqual(manifest["threads"]["frequency"]["rows"]["16"]["samples"], ["run0-small-16t.freq.csv"])
 
-        # Requirement 1 & 2: quiet_cell recorded in manifest and sidecar, services stopped and restored.
+        # Requirement 1 & 2: quiet_cell recorded in manifest and sidecar, services stopped, restored & verified.
         qc = manifest["quiet_cell"]
         self.assertEqual(qc["job_id"], "9001")
+        self.assertTrue(qc["accepted"])
+        self.assertTrue(qc["restored_ok"])
         self.assertTrue(qc["ram_stage"]["enabled"])
+        self.assertEqual(qc["ram_stage"]["ram_root"], str(ram_root))
         self.assertTrue(qc["ram_stage"]["cleaned"])
         self.assertGreater(qc["ram_stage"]["peak_bytes"], 0)
         self.assertEqual(
-            [(s["unit"], s["stop_status"], s["restore_status"]) for s in qc["services"]],
-            [("kache.service", "stopped", "restored"), ("docker.service", "stopped", "restored")],
-        )
-        self.assertEqual(json.loads((run_dir / "quiet.json").read_text()), qc)
-        self.assertEqual(
-            read_systemctl_log(ctl_log),
+            [(s["unit"], s["stop_status"], s["restore_status"], s["post_state"], s["restore_verified"])
+             for s in qc["services"]],
             [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
+                ("kache.service", "stopped", "restored", "active", True),
+                ("docker.service", "stopped", "restored", "active", True),
             ],
         )
+        self.assertEqual(json.loads((run_dir / "quiet.json").read_text()), qc)
+        self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
 
         # Report page carries the 1-line quiet-cell summary and points raw data at data/results/...
         report_text = (run_dir / "report.md").read_text()
         self.assertIn("- quiet cell: RAM stage `", report_text)
-        self.assertIn("`kache.service` (stopped -> restored)", report_text)
-        self.assertIn("`docker.service` (stopped -> restored)", report_text)
+        self.assertIn("`kache.service` (stopped -> restored, verified active)", report_text)
+        self.assertIn("`docker.service` (stopped -> restored, verified active)", report_text)
         self.assertIn(f"- raw data: `data/results/evo2-fake-16c/tiny/{run_dir.name}/`", report_text)
 
         # Manifest validates cleanly.
         descriptor.set_root(camp)
         self.assertEqual(validate_run.validate(run_dir / "run.yaml", check_git=False), [])
+
+    def test_record_run_exit_74_fails_closed_restores_and_cleans_ram(self):
+        ram_root = self.root / "bench-ram"
+        ram_root.mkdir()
+        ctl_bin, ctl_log = make_fake_systemctl(self.root)
+        camp, lib = self._build_fake_16t_campaign(
+            self.root / "campaign/data/results",
+            pinned_exit_code=74,
+        )
+
+        env_patch = {
+            "SLURM_JOB_ID": "9074",
+            "CAMPAIGN_QUIET_CELL": "1",
+            "CAMPAIGN_BENCH_RAM_ROOT": str(ram_root),
+            "CAMPAIGN_QUIET_SYSTEMCTL": str(ctl_bin),
+        }
+        with mock.patch.dict(os.environ, env_patch, clear=False), \
+             mock.patch.object(record_run, "online_cpus", return_value=set(range(16))), \
+             mock.patch.object(record_run, "l3_domain", side_effect=lambda c: set(range(8)) if c < 8 else set(range(8, 16))), \
+             mock.patch.object(record_run, "require_boost_disabled", return_value=None):
+            with self.assertRaises(SystemExit) as ctx:
+                record_run.main(
+                    ["evo2-fake-16c", "tiny", "--checkout", str(lib), "--allow-local-commits", "--no-publish", "--aa", "2"],
+                    root=camp,
+                )
+        self.assertIn("exit 74", str(ctx.exception))
+        self.assertFalse((ram_root / "9074").exists())
+        self.assertFalse((camp / "data/results").exists())
+        self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
+
+    def test_record_run_unverified_restore_exits_nonzero_and_publish_refuses(self):
+        ram_root = self.root / "bench-ram"
+        ram_root.mkdir()
+        ctl_bin, _ctl_log = make_fake_systemctl(
+            self.root,
+            post_start_states={"docker.service": "failed"},
+        )
+        camp, lib = self._build_fake_16t_campaign(self.root / "campaign/data/results")
+
+        env_patch = {
+            "SLURM_JOB_ID": "9099",
+            "CAMPAIGN_QUIET_CELL": "1",
+            "CAMPAIGN_BENCH_RAM_ROOT": str(ram_root),
+            "CAMPAIGN_QUIET_SYSTEMCTL": str(ctl_bin),
+        }
+        with mock.patch.dict(os.environ, env_patch, clear=False), \
+             mock.patch.object(record_run, "online_cpus", return_value=set(range(16))), \
+             mock.patch.object(record_run, "l3_domain", side_effect=lambda c: set(range(8)) if c < 8 else set(range(8, 16))), \
+             mock.patch.object(record_run, "require_boost_disabled", return_value=None):
+            rc = record_run.main(
+                ["evo2-fake-16c", "tiny", "--checkout", str(lib), "--allow-local-commits", "--no-publish"],
+                root=camp,
+            )
+        self.assertEqual(rc, 1)
+        self.assertFalse((ram_root / "9099").exists())
+        runs = list((camp / "data/results/evo2-fake-16c/tiny").iterdir())
+        self.assertEqual(len(runs), 1)
+        run_dir = runs[0]
+        manifest = yaml.safe_load((run_dir / "run.yaml").read_text())
+        self.assertFalse(manifest["quiet_cell"]["restored_ok"])
+        self.assertFalse(manifest["quiet_cell"]["accepted"])
+        # Remove local_commits_allowed so publish_report reaches the quiet_cell gate specifically.
+        manifest.pop("local_commits_allowed", None)
+        (run_dir / "run.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
+        descriptor.set_root(camp)
+        with self.assertRaises(SystemExit) as ctx:
+            publish_report.publish(run_dir)
+        self.assertIn("quiet_cell", str(ctx.exception))
 
     def test_record_run_over_8gib_budget_fails_closed_restores_and_cleans_ram(self):
         ram_root = self.root / "bench-ram"
@@ -990,15 +1726,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         self.assertIn("tmpfs limit", str(ctx.exception))
         self.assertFalse((ram_root / "9002").exists())
         self.assertFalse((camp / "data/results").exists())
-        self.assertEqual(
-            read_systemctl_log(ctl_log),
-            [
-                ["--user", "stop", "kache.service"],
-                ["--user", "stop", "docker.service"],
-                ["--user", "start", "kache.service"],
-                ["--user", "start", "docker.service"],
-            ],
-        )
+        self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
 
 
 if __name__ == "__main__":

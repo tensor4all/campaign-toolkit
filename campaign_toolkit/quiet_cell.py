@@ -1,25 +1,35 @@
 #!/usr/bin/env python3
-"""Slurm job-side noise-reduction harness for dedicated measurement hosts (evo2 16T).
+"""Slurm job-side noise-reduction harness for dedicated measurement hosts.
 
 Three invariants live here in one place so every campaign shares the same behaviour:
 
 1. Cell outputs stay in RAM during measurement: outputs (CSVs, logs, raw traces,
-   frequency sidecars, manifests) are staged under `/bench-ram/<job_id>/` (with
-   `TMPDIR` inside the same job directory so helper temp files never hit disk),
-   copied back to `data/results/...` only after the cell finishes, and the
-   `/bench-ram/<job_id>` directory is always removed on exit. The `/bench-ram`
-   mount itself is never chmod'd/chown'd, nothing is written outside
-   `/bench-ram/<job_id>`, and exceeding the 8 GiB tmpfs budget (or a missing /
-   unwritable `/bench-ram`) fails closed in `check_ram_budget` — never silently
-   falling back to disk.
+   frequency sidecars, manifests) are staged under `<ram_root>/<job_id>/` (where
+   `<ram_root>` comes from `--ram-root`, `CAMPAIGN_BENCH_RAM_ROOT`, or the host
+   profile's `quiet_cell.ram_root` — never hard-coded in toolkit code), with
+   `TMPDIR` inside the same job directory so helper temp files never hit disk.
+   Outputs are copied back to `data/results/...` only after the cell exits 0,
+   passes the RAM budget check, and user-unit restoration is verified; the
+   `<ram_root>/<job_id>` directory is always removed on exit and its absence is
+   checked. The `<ram_root>` mount itself is never chmod'd/chown'd, nothing is
+   written outside `<ram_root>/<job_id>`, and an unconfigured/missing/unwritable
+   `<ram_root>` or exceeding the byte budget fails closed in `check_ram_budget`
+   — never silently falling back to disk.
 2. On jobs that include a 16T row (or when explicitly requested), user systemd
-   units `kache.service` and `docker.service` are stopped via `systemctl --user
-   stop` before measurement and unconditionally restored via `systemctl --user
-   start` afterwards — including on cell failure, exception, or `SIGTERM`/`SIGINT`
-   (Slurm timeout). System units `containerd` and `tailscaled` are explicitly
-   forbidden and never touched. Every stop/restore outcome (and any failure
-   reason) is recorded in `run.yaml` (`quiet_cell`) and `quiet.json`, and printed
-   as one line on the report page.
+   units (`kache.service` and `docker.service` by default, or the profile's
+   `quiet_cell.user_units`) are stopped via `systemctl --user stop` before
+   measurement and unconditionally restored via `systemctl --user start`
+   afterwards on every exit path — normal exit, failed cell, killed cell
+   (`SIGKILL`/`SIGTERM`/`SIGINT`), exit 74/75 refusal, exception, or Slurm
+   timeout. System units `containerd` and `tailscaled` are explicitly forbidden
+   and never touched. After `start`, each unit is verified with
+   `systemctl --user is-active <unit>`, and a failed cell, killed cell, exit 74,
+   any nonzero exit without an accept/discard record, or unverified restoration
+   fails closed (never copying staged outputs as a silent "measured" result).
+   Restored state can also be checked at any time via
+   `python3 -m campaign_toolkit.quiet_cell verify --profile <name> --job-id <id>`
+   (or directly via `systemctl --user is-active kache.service docker.service`
+   and `test ! -e <ram_root>/<job_id>`).
 3. Unobserved 16T metadata and per-cell frequency recording are left untouched:
    this module never suppresses `threads.observer.caveat` or `threads.frequency`.
 """
@@ -38,8 +48,9 @@ import sys
 
 import yaml
 
-DEFAULT_RAM_ROOT = pathlib.Path("/bench-ram")
-DEFAULT_MAX_BYTES = 8 * 1024**3  # 8 GiB tmpfs budget on evo2
+from . import descriptor
+
+DEFAULT_MAX_BYTES = 8 * 1024**3  # 8 GiB tmpfs budget ceiling
 DEFAULT_QUIET_UNITS = ("kache.service", "docker.service")
 FORBIDDEN_SYSTEM_UNITS = frozenset({
     "containerd",
@@ -47,6 +58,7 @@ FORBIDDEN_SYSTEM_UNITS = frozenset({
     "tailscaled",
     "tailscaled.service",
 })
+REFUSAL_EXIT_CODES = frozenset({74, 75})
 QUIET_SIDECAR_NAME = "quiet.json"
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -56,14 +68,51 @@ class QuietCellError(RuntimeError):
 
 
 class RamBudgetError(QuietCellError):
-    """Raised when `/bench-ram` is unavailable or the 8 GiB budget is exceeded."""
+    """Raised when the configured RAM root is missing/unconfigured or the budget is exceeded."""
+
+
+def load_profile(
+    profile: str | pathlib.Path | dict | None = None,
+    *,
+    env: dict[str, str] | None = None,
+) -> dict | None:
+    """Resolve a hardware profile mapping from a dict, YAML path, or shared profile name."""
+    if isinstance(profile, dict):
+        return profile
+    source_env = os.environ if env is None else env
+    spec = profile if profile is not None else (source_env.get("CAMPAIGN_QUIET_PROFILE") or None)
+    if spec is None:
+        return None
+    text = str(spec).strip()
+    if not text:
+        return None
+    candidate = pathlib.Path(text)
+    if os.sep in text or text.endswith((".yaml", ".yml")) or candidate.is_file():
+        if not candidate.is_file():
+            raise QuietCellError(f"profile file not found: {candidate}")
+        data = yaml.safe_load(candidate.read_text())
+        if not isinstance(data, dict):
+            raise QuietCellError(f"profile file {candidate} does not hold a mapping")
+        return data
+    try:
+        return descriptor.shared_profile(text)
+    except descriptor.DescriptorError as exc:
+        raise QuietCellError(str(exc)) from exc
+
+
+def profile_quiet_config(profile: dict | None) -> dict:
+    """Return the optional `quiet_cell` mapping from a loaded hardware profile."""
+    if not isinstance(profile, dict):
+        return {}
+    cfg = profile.get("quiet_cell")
+    return dict(cfg) if isinstance(cfg, dict) else {}
 
 
 def resolve_job_id(job_id: str | None = None, env: dict[str, str] | None = None) -> str:
     """Resolve and validate the job identifier from `--job-id` or `SLURM_JOB_ID`.
 
     Refuses missing, empty, or path-traversal job IDs so staging can never escape
-    `/bench-ram/<job_id>`.
+    `<ram_root>/<job_id>`.
     """
     source_env = os.environ if env is None else env
     raw = job_id if job_id is not None else (
@@ -72,7 +121,7 @@ def resolve_job_id(job_id: str | None = None, env: dict[str, str] | None = None)
     value = (raw or "").strip()
     if not value:
         raise QuietCellError(
-            "job id is required for /bench-ram staging: set SLURM_JOB_ID or pass --job-id"
+            "job id is required for RAM staging: set SLURM_JOB_ID or pass --job-id"
         )
     if value in (".", "..") or "/" in value or "\\" in value or not JOB_ID_RE.fullmatch(value):
         raise QuietCellError(
@@ -83,24 +132,43 @@ def resolve_job_id(job_id: str | None = None, env: dict[str, str] | None = None)
 
 def resolve_ram_root(
     ram_root: str | pathlib.Path | None = None,
+    *,
+    profile: str | pathlib.Path | dict | None = None,
     env: dict[str, str] | None = None,
 ) -> pathlib.Path:
-    """Resolve the tmpfs root directory (default `/bench-ram`)."""
+    """Resolve the tmpfs root directory from `--ram-root`, `CAMPAIGN_BENCH_RAM_ROOT`, or profile.
+
+    Never falls back to a hard-coded host path: if neither the caller, environment,
+    nor hardware profile declares `quiet_cell.ram_root`, this fails closed.
+    """
     source_env = os.environ if env is None else env
-    raw = ram_root if ram_root is not None else source_env.get("CAMPAIGN_BENCH_RAM_ROOT")
-    return pathlib.Path(raw) if raw else DEFAULT_RAM_ROOT
+    raw = str(ram_root).strip() if ram_root is not None else ""
+    if not raw:
+        raw = (source_env.get("CAMPAIGN_BENCH_RAM_ROOT") or "").strip()
+    if not raw:
+        prof = load_profile(profile, env=source_env)
+        cfg = profile_quiet_config(prof)
+        raw = str(cfg.get("ram_root") or "").strip()
+    if not raw:
+        raise RamBudgetError(
+            "RAM stage root is not configured: pass --ram-root, set CAMPAIGN_BENCH_RAM_ROOT, "
+            "or select a profile declaring quiet_cell.ram_root; refusing to fall back to disk"
+        )
+    return pathlib.Path(raw)
 
 
 def resolve_max_bytes(
     max_bytes: int | None = None,
+    *,
+    profile: str | pathlib.Path | dict | None = None,
     env: dict[str, str] | None = None,
 ) -> int:
-    """Resolve the RAM stage byte ceiling (default 8 GiB)."""
+    """Resolve the RAM stage byte ceiling (explicit -> env -> profile -> 8 GiB)."""
     if max_bytes is not None:
         limit = int(max_bytes)
     else:
         source_env = os.environ if env is None else env
-        raw = source_env.get("CAMPAIGN_BENCH_RAM_MAX_BYTES")
+        raw = (source_env.get("CAMPAIGN_BENCH_RAM_MAX_BYTES") or "").strip()
         if raw:
             try:
                 limit = int(raw)
@@ -109,20 +177,39 @@ def resolve_max_bytes(
                     f"invalid CAMPAIGN_BENCH_RAM_MAX_BYTES={raw!r}: expected positive integer"
                 ) from exc
         else:
-            limit = DEFAULT_MAX_BYTES
+            prof = load_profile(profile, env=source_env)
+            cfg = profile_quiet_config(prof)
+            limit = int(cfg["max_bytes"]) if cfg.get("max_bytes") is not None else DEFAULT_MAX_BYTES
     if limit <= 0:
         raise RamBudgetError(f"RAM budget max_bytes must be positive, got {limit}")
     return limit
+
+
+def resolve_units(
+    units=None,
+    *,
+    profile: str | pathlib.Path | dict | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve and validate user systemd units (explicit -> profile -> default)."""
+    if units:
+        return validate_units(units)
+    prof = load_profile(profile, env=env)
+    cfg = profile_quiet_config(prof)
+    if cfg.get("user_units"):
+        return validate_units(cfg["user_units"])
+    return validate_units(DEFAULT_QUIET_UNITS)
 
 
 def resolve_stage_root(
     job_id: str | None = None,
     *,
     ram_root: str | pathlib.Path | None = None,
+    profile: str | pathlib.Path | dict | None = None,
     env: dict[str, str] | None = None,
 ) -> pathlib.Path:
     """Resolve `<ram_root>/<job_id>` and verify it is a direct child of `<ram_root>`."""
-    root = resolve_ram_root(ram_root, env=env)
+    root = resolve_ram_root(ram_root, profile=profile, env=env)
     resolved_id = resolve_job_id(job_id, env=env)
     stage_root = root / resolved_id
     if stage_root.parent != root or stage_root.name != resolved_id:
@@ -130,6 +217,23 @@ def resolve_stage_root(
             f"resolved stage root {stage_root} is not a direct child of {root}"
         )
     return stage_root
+
+
+def normalize_exit_code(returncode: int) -> int:
+    """Convert Python subprocess negative signal codes (`-N`) to shell `128 + N`."""
+    return (128 - returncode) if returncode < 0 else int(returncode)
+
+
+def classify_cell_exit(returncode: int) -> tuple[int, str]:
+    """Classify a cell process return code into `(shell_exit_code, outcome)`."""
+    code = normalize_exit_code(returncode)
+    if code == 0:
+        return 0, "accepted"
+    if code > 128:
+        return code, "killed"
+    if code in REFUSAL_EXIT_CODES:
+        return code, "refused"
+    return code, "failed"
 
 
 def dir_size_bytes(path: str | pathlib.Path) -> int:
@@ -173,9 +277,9 @@ def check_ram_budget(
     required_free_bytes: int = 0,
     statvfs=os.statvfs,
 ) -> dict:
-    """Single fail-closed gate for `/bench-ram` availability and the 8 GiB ceiling.
+    """Single fail-closed gate for RAM root availability and the byte ceiling.
 
-    Never falls back to disk: a missing/unwritable `/bench-ram`, an exhausted tmpfs,
+    Never falls back to disk: a missing/unwritable RAM root, an exhausted tmpfs,
     or staged outputs exceeding `max_bytes` raises `RamBudgetError`.
     """
     if max_bytes <= 0:
@@ -240,7 +344,7 @@ def copy_stage_to_dest(
     max_bytes: int = DEFAULT_MAX_BYTES,
     statvfs=os.statvfs,
 ) -> dict:
-    """Verify the 8 GiB RAM budget, then copy staged cell outputs into `dest_dir`."""
+    """Verify the RAM budget, then copy staged cell outputs into `dest_dir`."""
     src = pathlib.Path(stage_dir)
     dst = pathlib.Path(dest_dir)
     root = pathlib.Path(ram_root) if ram_root is not None else src.parent
@@ -262,7 +366,7 @@ def cleanup_stage_dir(
     *,
     ram_root: str | pathlib.Path,
 ) -> bool:
-    """Remove `<ram_root>/<job_id>` only — refuses to remove `ram_root` or outside paths."""
+    """Remove `<ram_root>/<job_id>` only and verify its absence."""
     root = pathlib.Path(ram_root).resolve()
     target = pathlib.Path(stage_dir).resolve()
     if target == root or target.parent != root:
@@ -272,6 +376,8 @@ def cleanup_stage_dir(
     if not target.exists():
         return False
     shutil.rmtree(target)
+    if target.exists():
+        raise QuietCellError(f"failed to verify removal of RAM stage {target}")
     return True
 
 
@@ -320,12 +426,49 @@ def systemd_user_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def query_user_unit_active(
+    unit: str,
+    *,
+    systemctl: str = "systemctl",
+    runner=subprocess.run,
+    env: dict[str, str] | None = None,
+) -> tuple[bool, str, str | None]:
+    """Check whether a user systemd unit is active via `systemctl --user is-active <unit>`."""
+    cmd = [systemctl, "--user", "is-active", unit]
+    run_env = env if env is not None else systemd_user_env()
+    try:
+        proc = runner(cmd, capture_output=True, text=True, check=False, env=run_env)
+    except OSError as exc:
+        return False, "unknown", str(exc)
+    stdout_lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    stderr_text = (proc.stderr or "").strip()
+    if proc.returncode == 0:
+        state = stdout_lines[0].lower() if stdout_lines else "active"
+        if state == "active":
+            return True, "active", None
+        return False, state, f"unexpected is-active state {state!r}"
+    state = stdout_lines[0].lower() if stdout_lines else "unknown"
+    detail = stderr_text or (stdout_lines[0] if stdout_lines else f"exit {proc.returncode}")
+    return False, state, detail
+
+
+def services_restored_ok(services: list[dict], *, services_requested: bool) -> bool:
+    """Return True when every requested user unit was restored and verified active."""
+    if not services:
+        return not services_requested
+    return all(
+        entry.get("restore_status") == "restored" and entry.get("restore_verified") is not False
+        for entry in services
+    )
+
+
 class ServiceController:
-    """Stop and unconditionally restore user systemd units (`kache.service`, `docker.service`).
+    """Stop, unconditionally restore, and verify user systemd units (`kache.service`, `docker.service`).
 
     Always invokes `systemctl --user` (never system scope) and forbids `containerd`
-    and `tailscaled`. If `stop` fails for any unit, the reason is recorded and
-    `restore_all()` still attempts `systemctl --user start` for every unit.
+    and `tailscaled`. Pre-initializes all configured unit entries before stopping so
+    even an interrupted `stop_all()` still restores every unit. After `start`, runs
+    `systemctl --user is-active <unit>` to verify the restored state.
     """
 
     def __init__(
@@ -343,6 +486,22 @@ class ServiceController:
         self._records: list[dict] = []
         self._stopped = False
         self._restored = False
+
+    def _init_records(self) -> None:
+        if not self._records:
+            self._records = [
+                {
+                    "unit": unit,
+                    "scope": "user",
+                    "stop_status": "skipped",
+                    "stop_error": None,
+                    "restore_status": "not_attempted",
+                    "restore_error": None,
+                    "post_state": None,
+                    "restore_verified": False,
+                }
+                for unit in self.units
+            ]
 
     def _run_user_ctl(self, action: str, unit: str) -> tuple[bool, str | None]:
         cmd = [self.systemctl, "--user", action, unit]
@@ -363,58 +522,173 @@ class ServiceController:
         if self._stopped:
             return self.records()
         self._records = []
-        for unit in self.units:
-            ok, err = self._run_user_ctl("stop", unit)
-            self._records.append({
-                "unit": unit,
-                "scope": "user",
-                "stop_status": "stopped" if ok else "failed",
-                "stop_error": None if ok else err,
-                "restore_status": "not_attempted",
-                "restore_error": None,
-            })
+        self._init_records()
+        for entry in self._records:
+            ok, err = self._run_user_ctl("stop", entry["unit"])
+            entry["stop_status"] = "stopped" if ok else "failed"
+            entry["stop_error"] = None if ok else err
         self._stopped = True
         return self.records()
 
     def restore_all(self) -> list[dict]:
-        """Attempt `systemctl --user start` for every unit (idempotent, even after stop failure)."""
+        """Attempt `systemctl --user start` and verify `is-active` for every unit (idempotent)."""
         if self._restored:
             return self.records()
-        if not self._records:
-            self._records = [
-                {
-                    "unit": unit,
-                    "scope": "user",
-                    "stop_status": "skipped",
-                    "stop_error": None,
-                    "restore_status": "not_attempted",
-                    "restore_error": None,
-                }
-                for unit in self.units
-            ]
+        self._init_records()
         for entry in self._records:
-            ok, err = self._run_user_ctl("start", entry["unit"])
-            entry["restore_status"] = "restored" if ok else "failed"
-            entry["restore_error"] = None if ok else err
+            unit = entry["unit"]
+            start_ok, start_err = self._run_user_ctl("start", unit)
+            active_ok, post_state, active_err = query_user_unit_active(
+                unit,
+                systemctl=self.systemctl,
+                runner=self.runner,
+                env=self.env,
+            )
+            entry["post_state"] = post_state
+            if start_ok and active_ok:
+                entry["restore_status"] = "restored"
+                entry["restore_error"] = None
+                entry["restore_verified"] = True
+            else:
+                entry["restore_status"] = "failed"
+                entry["restore_verified"] = False
+                if not start_ok:
+                    entry["restore_error"] = start_err
+                else:
+                    entry["restore_error"] = (
+                        f"post-restore check failed: systemctl --user is-active {unit} "
+                        f"returned {post_state} ({active_err})"
+                    )
         self._restored = True
         return self.records()
+
+    def restored_ok(self) -> bool:
+        """True when every configured unit has been restored and verified active."""
+        if not self.units:
+            return True
+        if not self._restored:
+            return False
+        return services_restored_ok(self._records, services_requested=True)
 
     def records(self) -> list[dict]:
         return [dict(entry) for entry in self._records]
 
 
+def verify_restored_state(
+    *,
+    ram_root: str | pathlib.Path | None = None,
+    job_id: str | None = None,
+    stage_dir: str | pathlib.Path | None = None,
+    units=None,
+    profile: str | pathlib.Path | dict | None = None,
+    quiet_json: str | pathlib.Path | None = None,
+    systemctl: str = "systemctl",
+    runner=subprocess.run,
+    env: dict[str, str] | None = None,
+) -> dict:
+    """Verify live host restoration (user units active, RAM stage absent) and optional `quiet.json`."""
+    problems: list[str] = []
+    record: dict | None = None
+    record_path: str | None = None
+    if quiet_json is not None:
+        qpath = pathlib.Path(quiet_json)
+        record_path = str(qpath)
+        if qpath.is_dir():
+            record = read_sidecar(qpath)
+            if record is None and (qpath / "run.yaml").is_file():
+                record = (yaml.safe_load((qpath / "run.yaml").read_text()) or {}).get("quiet_cell")
+        elif qpath.is_file():
+            if qpath.suffix == ".json":
+                record = json.loads(qpath.read_text())
+            else:
+                data = yaml.safe_load(qpath.read_text()) or {}
+                record = data.get("quiet_cell") if "quiet_cell" in data else data
+        if record is None:
+            problems.append(f"quiet_cell record not found at {qpath}")
+        else:
+            ram = record.get("ram_stage") or {}
+            if ram.get("enabled") and not ram.get("cleaned"):
+                problems.append("recorded ram_stage.cleaned is false")
+            if record.get("restored_ok") is False:
+                problems.append("recorded quiet_cell.restored_ok is false")
+            for entry in record.get("services") or []:
+                unit_name = str(entry.get("unit") or "")
+                if unit_name.lower() in FORBIDDEN_SYSTEM_UNITS:
+                    problems.append(f"recorded forbidden system unit {unit_name!r}")
+                if entry.get("restore_status") != "restored":
+                    problems.append(
+                        f"recorded unit {unit_name} restore_status={entry.get('restore_status')!r}"
+                    )
+                if entry.get("restore_verified") is False:
+                    problems.append(
+                        f"recorded unit {unit_name} restore_verified is false "
+                        f"(post_state={entry.get('post_state')!r})"
+                    )
+
+    stage_path: pathlib.Path | None = None
+    if stage_dir is not None:
+        stage_path = pathlib.Path(stage_dir)
+    elif record is not None and (record.get("ram_stage") or {}).get("stage_dir"):
+        stage_path = pathlib.Path(record["ram_stage"]["stage_dir"])
+    elif job_id is not None or (env or os.environ).get("SLURM_JOB_ID"):
+        try:
+            stage_path = resolve_stage_root(job_id, ram_root=ram_root, profile=profile, env=env)
+        except QuietCellError:
+            if ram_root is not None or profile is not None:
+                raise
+
+    stage_absent: bool | None = None
+    if stage_path is not None:
+        stage_absent = not stage_path.exists()
+        if not stage_absent:
+            problems.append(f"RAM stage directory still exists: {stage_path}")
+
+    unit_list: tuple[str, ...]
+    if units:
+        unit_list = validate_units(units)
+    elif record is not None and record.get("services"):
+        unit_list = validate_units([s["unit"] for s in record["services"]])
+    else:
+        unit_list = resolve_units(None, profile=profile, env=env)
+
+    unit_checks: list[dict] = []
+    for unit in unit_list:
+        active_ok, state, detail = query_user_unit_active(
+            unit, systemctl=systemctl, runner=runner, env=env
+        )
+        unit_checks.append({
+            "unit": unit,
+            "scope": "user",
+            "active": active_ok,
+            "state": state,
+            "error": None if active_ok else detail,
+        })
+        if not active_ok:
+            problems.append(f"user unit {unit} is not active (state={state}: {detail})")
+
+    return {
+        "ok": len(problems) == 0,
+        "stage_dir": str(stage_path) if stage_path is not None else None,
+        "stage_absent": stage_absent,
+        "record_path": record_path,
+        "units": unit_checks,
+        "problems": problems,
+    }
+
+
 class QuietCellSession:
-    """Context manager coordinating `/bench-ram/<job_id>`, service quiet/restore, and traps."""
+    """Context manager coordinating `<ram_root>/<job_id>`, service quiet/restore, and traps."""
 
     def __init__(
         self,
         *,
         job_id: str | None = None,
         ram_root: str | pathlib.Path | None = None,
+        profile: str | pathlib.Path | dict | None = None,
         max_bytes: int | None = None,
         enable_ram: bool = True,
         manage_services: bool = False,
-        units=DEFAULT_QUIET_UNITS,
+        units=None,
         systemctl: str = "systemctl",
         runner=subprocess.run,
         env: dict[str, str] | None = None,
@@ -424,6 +698,7 @@ class QuietCellSession:
         install_signal_handlers: bool = True,
     ):
         self.env = env
+        self.profile = load_profile(profile, env=env)
         self.enable_ram = bool(enable_ram)
         self.manage_services = bool(manage_services)
         self.own_stage_root = bool(own_stage_root)
@@ -433,7 +708,7 @@ class QuietCellSession:
 
         self.job_id: str | None = None
         self.ram_root: pathlib.Path | None = None
-        self.max_bytes: int = resolve_max_bytes(max_bytes, env=env)
+        self.max_bytes: int = resolve_max_bytes(max_bytes, profile=self.profile, env=env)
         self.stage_root: pathlib.Path | None = None
         self.stage_work_dir: pathlib.Path | None = None
         self.stage_tmp_dir: pathlib.Path | None = None
@@ -443,13 +718,16 @@ class QuietCellSession:
 
         if self.enable_ram:
             self.job_id = resolve_job_id(job_id, env=env)
-            self.ram_root = resolve_ram_root(ram_root, env=env)
-            self.stage_root = resolve_stage_root(self.job_id, ram_root=self.ram_root, env=env)
+            self.ram_root = resolve_ram_root(ram_root, profile=self.profile, env=env)
+            self.stage_root = resolve_stage_root(
+                self.job_id, ram_root=self.ram_root, profile=self.profile, env=env
+            )
         elif job_id or (env or os.environ).get("SLURM_JOB_ID"):
             self.job_id = resolve_job_id(job_id, env=env)
 
+        resolved_units = resolve_units(units, profile=self.profile, env=env)
         self.controller = (
-            ServiceController(units, systemctl=systemctl, runner=runner, env=env)
+            ServiceController(resolved_units, systemctl=systemctl, runner=runner, env=env)
             if self.manage_services
             else None
         )
@@ -512,7 +790,7 @@ class QuietCellSession:
         return self
 
     def check_budget(self, *, required_free_bytes: int = 0) -> dict | None:
-        """Check current RAM usage against the 8 GiB budget and update `peak_bytes`."""
+        """Check current RAM usage against the byte budget and update `peak_bytes`."""
         if not self.enable_ram:
             return None
         assert self.ram_root is not None and self.stage_root is not None
@@ -527,10 +805,16 @@ class QuietCellSession:
         return info
 
     def restore_services(self) -> list[dict]:
-        """Restore stopped user services now (idempotent; also called on exit)."""
+        """Restore and verify stopped user services now (idempotent; also called on exit)."""
         if self.controller is None:
             return []
         return self.controller.restore_all()
+
+    def restored_ok(self) -> bool:
+        """True when services were not managed, or all managed units were restored & verified."""
+        if self.controller is None:
+            return True
+        return self.controller.restored_ok()
 
     def copy_to(self, dest_dir: str | pathlib.Path, *, label: str | None = None) -> dict | None:
         """Check budget and copy staged work directory into `dest_dir`."""
@@ -550,19 +834,19 @@ class QuietCellSession:
         return result
 
     def cleanup_ram(self) -> bool:
-        """Remove the job's RAM stage directory (or sub-stage if owned by an outer wrapper)."""
+        """Remove the job's RAM stage directory (or sub-stage if owned by an outer wrapper) and verify."""
         if not self.enable_ram or self.cleaned:
             return False
         assert self.ram_root is not None and self.stage_root is not None
         if self.own_stage_root:
             removed = cleanup_stage_dir(self.stage_root, ram_root=self.ram_root)
-            self.cleaned = True
+            self.cleaned = not self.stage_root.exists()
             return removed
         if self.stage_work_dir is not None and self.stage_work_dir.exists():
             shutil.rmtree(self.stage_work_dir)
-            self.cleaned = True
+            self.cleaned = not self.stage_work_dir.exists()
             return True
-        self.cleaned = True
+        self.cleaned = self.stage_work_dir is None or not self.stage_work_dir.exists()
         return False
 
     def build_record(
@@ -572,6 +856,9 @@ class QuietCellSession:
         cleaned: bool | None = None,
         external_services: list[dict] | None = None,
         services_requested: bool | None = None,
+        accepted: bool | None = None,
+        cell_exit_code: int | None = None,
+        cell_outcome: str | None = None,
     ) -> dict:
         """Produce the manifest / `quiet.json` record."""
         if self.enable_ram:
@@ -602,12 +889,20 @@ class QuietCellSession:
             else (self.controller.records() if self.controller is not None else [])
         )
         req = self.manage_services if services_requested is None else bool(services_requested)
-        return {
+        record = {
             "job_id": self.job_id,
             "ram_stage": ram_stage,
             "services_requested": req,
             "services": services,
+            "restored_ok": services_restored_ok(services, services_requested=req),
         }
+        if accepted is not None:
+            record["accepted"] = bool(accepted)
+        if cell_exit_code is not None:
+            record["cell_exit_code"] = int(cell_exit_code)
+        if cell_outcome is not None:
+            record["cell_outcome"] = cell_outcome
+        return record
 
     def close(self) -> None:
         """Unconditionally restore services, clean RAM stage, and restore signal handlers."""
@@ -657,8 +952,16 @@ def _service_fragment(entry: dict) -> str:
     else:
         stop_text = stop
     restore = entry.get("restore_status") or "unknown"
+    post_state = entry.get("post_state")
+    verified = entry.get("restore_verified")
     if restore == "failed" and entry.get("restore_error"):
         restore_text = f"restore failed: {entry['restore_error']}"
+        if post_state:
+            restore_text += f", state: {post_state}"
+    elif restore == "restored" and verified is True:
+        restore_text = f"restored, verified {post_state or 'active'}"
+    elif restore == "restored" and verified is False:
+        restore_text = f"restored, unverified ({post_state or 'unknown'})"
     else:
         restore_text = restore
     return f"`{entry['unit']}` ({stop_text} -> {restore_text})"
@@ -692,18 +995,36 @@ def env_flag(name: str, env: dict[str, str] | None = None) -> bool:
     return str(source_env.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _cmd_check_budget(args) -> int:
-    ram_root = resolve_ram_root(args.ram_root)
-    max_bytes = resolve_max_bytes(args.max_bytes)
-    stage_dir = pathlib.Path(args.stage_dir) if args.stage_dir else None
+def _cmd_resolve_config(args) -> int:
     try:
+        prof = load_profile(args.profile)
+        ram_root = None if args.no_ram else str(resolve_ram_root(args.ram_root, profile=prof))
+        max_bytes = resolve_max_bytes(args.max_bytes, profile=prof)
+        units = list(resolve_units(args.unit or None, profile=prof))
+    except (QuietCellError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps({
+        "ram_root": ram_root,
+        "max_bytes": max_bytes,
+        "units": units,
+    }))
+    return 0
+
+
+def _cmd_check_budget(args) -> int:
+    try:
+        prof = load_profile(args.profile)
+        ram_root = resolve_ram_root(args.ram_root, profile=prof)
+        max_bytes = resolve_max_bytes(args.max_bytes, profile=prof)
+        stage_dir = pathlib.Path(args.stage_dir) if args.stage_dir else None
         info = check_ram_budget(
             ram_root,
             stage_dir,
             max_bytes=max_bytes,
             required_free_bytes=args.required_free_bytes,
         )
-    except RamBudgetError as exc:
+    except QuietCellError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     if args.json:
@@ -712,9 +1033,10 @@ def _cmd_check_budget(args) -> int:
 
 
 def _cmd_copy_back(args) -> int:
-    ram_root = resolve_ram_root(args.ram_root)
-    max_bytes = resolve_max_bytes(args.max_bytes)
     try:
+        prof = load_profile(args.profile)
+        ram_root = resolve_ram_root(args.ram_root, profile=prof)
+        max_bytes = resolve_max_bytes(args.max_bytes, profile=prof)
         result = copy_stage_to_dest(
             args.stage_dir,
             args.dest,
@@ -730,8 +1052,9 @@ def _cmd_copy_back(args) -> int:
 
 
 def _cmd_cleanup(args) -> int:
-    ram_root = resolve_ram_root(args.ram_root)
     try:
+        prof = load_profile(args.profile)
+        ram_root = resolve_ram_root(args.ram_root, profile=prof)
         cleanup_stage_dir(args.stage_dir, ram_root=ram_root)
     except QuietCellError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -740,21 +1063,41 @@ def _cmd_cleanup(args) -> int:
 
 
 def _cmd_write_manifest(args) -> int:
+    try:
+        prof = load_profile(args.profile)
+        ram_root = None if args.no_ram else str(resolve_ram_root(args.ram_root, profile=prof))
+        max_bytes = resolve_max_bytes(args.max_bytes, profile=prof)
+    except QuietCellError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     services = json.loads(args.services_json) if args.services_json else []
+    req = bool(args.services_requested)
     record = {
         "job_id": args.job_id,
         "ram_stage": {
             "enabled": not args.no_ram,
-            "ram_root": None if args.no_ram else str(resolve_ram_root(args.ram_root)),
+            "ram_root": ram_root,
             "stage_dir": None if args.no_ram else args.stage_dir,
-            "max_bytes": resolve_max_bytes(args.max_bytes),
+            "max_bytes": max_bytes,
             "peak_bytes": int(args.peak_bytes),
             "copied_to": args.copied_to,
             "cleaned": bool(args.cleaned),
         },
-        "services_requested": bool(args.services_requested),
+        "services_requested": req,
         "services": services,
+        "restored_ok": (
+            False if args.restore_failed
+            else services_restored_ok(services, services_requested=req)
+        ),
     }
+    if args.accepted:
+        record["accepted"] = True
+    elif args.rejected:
+        record["accepted"] = False
+    if args.cell_exit_code is not None:
+        record["cell_exit_code"] = int(args.cell_exit_code)
+    if args.cell_outcome is not None:
+        record["cell_outcome"] = args.cell_outcome
     out_path = pathlib.Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(record, indent=2) + "\n")
@@ -781,6 +1124,38 @@ def _cmd_format_line(args) -> int:
     return 0
 
 
+def _cmd_verify(args) -> int:
+    try:
+        result = verify_restored_state(
+            ram_root=args.ram_root,
+            job_id=args.job_id,
+            stage_dir=args.stage_dir,
+            units=args.unit or None,
+            profile=args.profile,
+            quiet_json=args.quiet_json,
+            systemctl=args.systemctl,
+        )
+    except (QuietCellError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        if result["ok"]:
+            units_text = ", ".join(f"{u['unit']}={u['state']}" for u in result["units"])
+            stage_text = (
+                f"stage {result['stage_dir']} absent"
+                if result["stage_dir"] is not None
+                else "no stage dir specified"
+            )
+            print(f"quiet-cell verify ok: {stage_text}; user units: {units_text}")
+        else:
+            print("quiet-cell verify FAILED:", file=sys.stderr)
+            for problem in result["problems"]:
+                print(f"  - {problem}", file=sys.stderr)
+    return 0 if result["ok"] else 1
+
+
 def _cmd_run(args) -> int:
     command = list(args.command)
     if command and command[0] == "--":
@@ -789,20 +1164,24 @@ def _cmd_run(args) -> int:
         print("ERROR: quiet_cell run requires a command after --", file=sys.stderr)
         return 2
     manage_services = bool(args.quiet_services) or includes_16t(args.threads)
-    units = tuple(args.unit) if args.unit else DEFAULT_QUIET_UNITS
     try:
-        validate_units(units)
-    except ValueError as exc:
+        prof = load_profile(args.profile)
+        units = resolve_units(args.unit or None, profile=prof)
+    except (QuietCellError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
     cmd_rc = 0
+    cell_outcome = "accepted"
     budget_err: RamBudgetError | None = None
+    restore_ok = True
+    accepted = False
     record: dict | None = None
     try:
         with QuietCellSession(
             job_id=args.job_id,
             ram_root=args.ram_root,
+            profile=prof,
             max_bytes=args.max_bytes,
             enable_ram=not args.no_ram,
             manage_services=manage_services,
@@ -825,45 +1204,68 @@ def _cmd_run(args) -> int:
             if manage_services:
                 child_env["CAMPAIGN_QUIET_SERVICES_OUTER"] = "1"
             proc = subprocess.run(command, env=child_env, check=False)
-            cmd_rc = proc.returncode
+            cmd_rc, cell_outcome = classify_cell_exit(proc.returncode)
             session.restore_services()
+            restore_ok = session.restored_ok()
             try:
                 session.check_budget()
-                if args.dest and session.enable_ram:
-                    session.copy_to(args.dest)
             except RamBudgetError as exc:
                 budget_err = exc
-            record = session.build_record(cleaned=True)
+            # Fail closed: only copy staged outputs when the cell exited 0, stayed within
+            # the RAM budget, and every quieted user unit is verified restored.
+            accepted = (cmd_rc == 0) and (budget_err is None) and restore_ok
+            if accepted and args.dest and session.enable_ram:
+                try:
+                    session.copy_to(args.dest)
+                except RamBudgetError as exc:
+                    budget_err = exc
+                    accepted = False
+            if not accepted and cell_outcome == "accepted":
+                cell_outcome = "failed"
+            # Clean RAM and verify stage removal before writing quiet.json so `cleaned` is real.
+            if session.enable_ram:
+                session.cleanup_ram()
+            record = session.build_record(
+                accepted=accepted,
+                cell_exit_code=cmd_rc,
+                cell_outcome=cell_outcome,
+            )
             if args.quiet_json:
                 out = pathlib.Path(args.quiet_json)
                 out.parent.mkdir(parents=True, exist_ok=True)
                 out.write_text(json.dumps(record, indent=2) + "\n")
-            elif args.dest and budget_err is None:
+            elif args.dest and accepted:
                 write_sidecar(args.dest, record)
     except QuietCellError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
+    if record is not None:
+        print(format_report_line(record), file=sys.stderr)
+    if cmd_rc != 0:
+        return cmd_rc
     if budget_err is not None:
         print(f"ERROR: {budget_err}", file=sys.stderr)
         return 2
-    if record is not None:
-        print(format_report_line(record), file=sys.stderr)
-    return cmd_rc
+    if not restore_ok:
+        print("ERROR: quiet-cell user service restoration could not be verified", file=sys.stderr)
+        return 3
+    return 0
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="campaign-quiet-cell",
-        description="Slurm job-side /bench-ram staging and user-service quiet/restore harness.",
+        description="Slurm job-side RAM staging and user-service quiet/restore harness.",
     )
     sub = ap.add_subparsers(dest="subcommand", required=True)
 
-    p_run = sub.add_parser("run", help="run a cell command under /bench-ram staging and service trap")
+    p_run = sub.add_parser("run", help="run a cell command under RAM staging and service trap")
+    p_run.add_argument("--profile", default=None, help="hardware profile name or YAML path")
     p_run.add_argument("--job-id", default=None, help="explicit job ID (defaults to SLURM_JOB_ID)")
-    p_run.add_argument("--ram-root", default=None, help="tmpfs root (default: /bench-ram)")
-    p_run.add_argument("--max-bytes", type=int, default=None, help="max staged bytes (default: 8 GiB)")
-    p_run.add_argument("--no-ram", action="store_true", help="disable /bench-ram staging")
-    p_run.add_argument("--dest", default=None, help="copy staged outputs from $BENCH_RAM_OUT here after cell")
+    p_run.add_argument("--ram-root", default=None, help="tmpfs root (overrides profile/env)")
+    p_run.add_argument("--max-bytes", type=int, default=None, help="max staged bytes (default: profile or 8 GiB)")
+    p_run.add_argument("--no-ram", action="store_true", help="disable RAM staging")
+    p_run.add_argument("--dest", default=None, help="copy staged outputs from $BENCH_RAM_OUT here on accepted exit")
     p_run.add_argument("--quiet-json", default=None, help="write quiet.json manifest to this path")
     p_run.add_argument("--quiet-services", action="store_true", help="stop/restore user services regardless of threads")
     p_run.add_argument("--threads", default=None, help="thread list (e.g. 1,4,8,16); stops user services if 16 is present")
@@ -872,7 +1274,16 @@ def main(argv=None) -> int:
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="command to run (preceded by --)")
     p_run.set_defaults(func=_cmd_run)
 
-    p_chk = sub.add_parser("check-budget", help="fail closed if /bench-ram is unavailable or exceeds 8 GiB")
+    p_cfg = sub.add_parser("resolve-config", help="resolve RAM root, byte budget, and units from profile/env/flags")
+    p_cfg.add_argument("--profile", default=None)
+    p_cfg.add_argument("--ram-root", default=None)
+    p_cfg.add_argument("--max-bytes", type=int, default=None)
+    p_cfg.add_argument("--no-ram", action="store_true")
+    p_cfg.add_argument("--unit", action="append", default=[])
+    p_cfg.set_defaults(func=_cmd_resolve_config)
+
+    p_chk = sub.add_parser("check-budget", help="fail closed if RAM root is unavailable or exceeds budget")
+    p_chk.add_argument("--profile", default=None)
     p_chk.add_argument("--ram-root", default=None)
     p_chk.add_argument("--stage-dir", default=None)
     p_chk.add_argument("--max-bytes", type=int, default=None)
@@ -881,6 +1292,7 @@ def main(argv=None) -> int:
     p_chk.set_defaults(func=_cmd_check_budget)
 
     p_cp = sub.add_parser("copy-back", help="verify budget then copy staged outputs to destination")
+    p_cp.add_argument("--profile", default=None)
     p_cp.add_argument("--ram-root", default=None)
     p_cp.add_argument("--stage-dir", required=True)
     p_cp.add_argument("--dest", required=True)
@@ -888,12 +1300,14 @@ def main(argv=None) -> int:
     p_cp.add_argument("--json", action="store_true")
     p_cp.set_defaults(func=_cmd_copy_back)
 
-    p_rm = sub.add_parser("cleanup", help="remove /bench-ram/<job_id> safely")
+    p_rm = sub.add_parser("cleanup", help="remove <ram_root>/<job_id> safely and verify absence")
+    p_rm.add_argument("--profile", default=None)
     p_rm.add_argument("--ram-root", default=None)
     p_rm.add_argument("--stage-dir", required=True)
     p_rm.set_defaults(func=_cmd_cleanup)
 
     p_wm = sub.add_parser("write-manifest", help="write quiet.json from shell harness state")
+    p_wm.add_argument("--profile", default=None)
     p_wm.add_argument("--out", required=True)
     p_wm.add_argument("--job-id", default=None)
     p_wm.add_argument("--ram-root", default=None)
@@ -905,12 +1319,28 @@ def main(argv=None) -> int:
     p_wm.add_argument("--no-ram", action="store_true")
     p_wm.add_argument("--services-requested", action="store_true")
     p_wm.add_argument("--services-json", default="[]")
+    p_wm.add_argument("--accepted", action="store_true")
+    p_wm.add_argument("--rejected", action="store_true")
+    p_wm.add_argument("--cell-exit-code", type=int, default=None)
+    p_wm.add_argument("--cell-outcome", default=None)
+    p_wm.add_argument("--restore-failed", action="store_true")
     p_wm.add_argument("--print-line", action="store_true")
     p_wm.set_defaults(func=_cmd_write_manifest)
 
     p_fmt = sub.add_parser("format-line", help="print the 1-line report summary for a quiet.json or run dir")
     p_fmt.add_argument("path")
     p_fmt.set_defaults(func=_cmd_format_line)
+
+    p_ver = sub.add_parser("verify", help="verify user units are active and RAM stage directory is absent")
+    p_ver.add_argument("--profile", default=None)
+    p_ver.add_argument("--ram-root", default=None)
+    p_ver.add_argument("--job-id", default=None)
+    p_ver.add_argument("--stage-dir", default=None)
+    p_ver.add_argument("--quiet-json", default=None, help="optional quiet.json or run directory to cross-check")
+    p_ver.add_argument("--unit", action="append", default=[])
+    p_ver.add_argument("--systemctl", default="systemctl")
+    p_ver.add_argument("--json", action="store_true")
+    p_ver.set_defaults(func=_cmd_verify)
 
     args = ap.parse_args(argv)
     return args.func(args)

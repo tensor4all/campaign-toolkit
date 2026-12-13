@@ -474,7 +474,8 @@ def quiet_cell_errors(manifest):
             f"quiet_cell.ram_stage.peak_bytes ({ram.get('peak_bytes')}) exceeds "
             f"max_bytes ({ram.get('max_bytes')})"
         )
-    for entry in record.get("services") or []:
+    services = record.get("services") or []
+    for entry in services:
         unit = str(entry.get("unit") or "")
         if unit.lower() in quiet_cell.FORBIDDEN_SYSTEM_UNITS:
             errors.append(
@@ -487,6 +488,48 @@ def quiet_cell_errors(manifest):
             errors.append(f"quiet_cell.services[{unit}] says stop_status 'failed' without stop_error")
         if entry.get("restore_status") == "failed" and not (entry.get("restore_error") or "").strip():
             errors.append(f"quiet_cell.services[{unit}] says restore_status 'failed' without restore_error")
+        if entry.get("restore_verified") is True:
+            if entry.get("restore_status") != "restored":
+                errors.append(
+                    f"quiet_cell.services[{unit}] says restore_verified true with "
+                    f"restore_status {entry.get('restore_status')!r}"
+                )
+            if entry.get("post_state") not in (None, "active"):
+                errors.append(
+                    f"quiet_cell.services[{unit}] says restore_verified true with "
+                    f"post_state {entry.get('post_state')!r}"
+                )
+        if (entry.get("restore_status") == "restored"
+                and entry.get("post_state") not in (None, "active")
+                and entry.get("restore_verified") is not False):
+            errors.append(
+                f"quiet_cell.services[{unit}] says restore_status 'restored' with non-active "
+                f"post_state {entry.get('post_state')!r}"
+            )
+    if "restored_ok" in record:
+        expected_ok = quiet_cell.services_restored_ok(
+            services, services_requested=bool(record.get("services_requested"))
+        )
+        if record["restored_ok"] != expected_ok:
+            errors.append(
+                f"quiet_cell.restored_ok ({record['restored_ok']!r}) disagrees with recorded services "
+                f"(expected {expected_ok!r})"
+            )
+    exit_code = record.get("cell_exit_code")
+    outcome = record.get("cell_outcome")
+    accepted = record.get("accepted")
+    if exit_code is not None and exit_code != 0:
+        if accepted is True:
+            errors.append(
+                f"quiet_cell.accepted is true despite nonzero cell_exit_code {exit_code}"
+            )
+        if ram.get("copied_to") is not None:
+            errors.append(
+                f"quiet_cell.ram_stage.copied_to is {ram.get('copied_to')!r} despite nonzero "
+                f"cell_exit_code {exit_code}; failed/killed/refused cells must not copy results"
+            )
+    if outcome in ("failed", "killed", "refused") and accepted is True:
+        errors.append(f"quiet_cell.accepted is true despite cell_outcome {outcome!r}")
     return errors
 
 

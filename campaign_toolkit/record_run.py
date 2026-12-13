@@ -1127,16 +1127,17 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                     help='for a throwaway probe: do not require the recorded source commits to exist '
                          'on their remotes. The manifest records it and the run is never published.')
     ap.add_argument('--bench-ram', action='store_true',
-                    help='stage cell outputs in /bench-ram/<job-id> during measurement, copy to '
-                         'data/results/... after the cell, and remove /bench-ram/<job-id> '
+                    help='stage cell outputs in <ram-root>/<job-id> during measurement, copy to '
+                         'data/results/... after the cell, and remove <ram-root>/<job-id> '
                          '(also enabled by CAMPAIGN_QUIET_CELL=1 or CAMPAIGN_BENCH_RAM=1)')
     ap.add_argument('--ram-root', default=None,
-                    help='override the tmpfs staging root (default: /bench-ram or CAMPAIGN_BENCH_RAM_ROOT)')
+                    help='override the tmpfs staging root (default: CAMPAIGN_BENCH_RAM_ROOT or '
+                         'profile quiet_cell.ram_root)')
     ap.add_argument('--job-id', default=None,
-                    help='explicit job id for /bench-ram/<job-id> when SLURM_JOB_ID is unset')
+                    help='explicit job id for <ram-root>/<job-id> when SLURM_JOB_ID is unset')
     ap.add_argument('--quiet-services', choices=('auto', 'always', 'never'), default=None,
-                    help='stop user kache.service and docker.service during measurement and restore '
-                         'on exit (auto: when 16T is measured and quiet-cell/bench-ram is enabled)')
+                    help='stop configured user units during measurement and restore/verify '
+                         'on exit (auto: when 16T is measured and quiet-cell or --bench-ram is enabled)')
     args = ap.parse_args(argv)
     if args.pre_release and not args.no_publish:
         ap.error('--pre-release requires --no-publish; pre-release runs cannot be published')
@@ -1284,8 +1285,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     require_numa_recorded(profile)
     if args.reps < 1 or args.aa < 1 or args.prime_ms < 1:
         sys.exit('ERROR: repetitions, process sets and priming must be positive')
-    # Quiet-cell harness configuration (evo2 16T): opt-in via CLI flags or env vars.
-    # Validated before build/lock so a missing /bench-ram or SLURM_JOB_ID fails fast.
+    # Quiet-cell harness configuration: opt-in via CLI flags or env vars.
+    # Validated before build/lock so an unconfigured/missing RAM root or SLURM_JOB_ID fails fast.
     quiet_env = quiet_cell.env_flag("CAMPAIGN_QUIET_CELL")
     use_bench_ram = bool(args.bench_ram) or quiet_env or quiet_cell.env_flag("CAMPAIGN_BENCH_RAM")
     outer_services = quiet_cell.env_flag("CAMPAIGN_QUIET_SERVICES_OUTER")
@@ -1298,12 +1299,18 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         svc_mode == "always" or (svc_mode == "auto" and quiet_cell.includes_16t(threads))
     )
     use_quiet_session = use_bench_ram or manage_services or outer_services
-    quiet_ram_root = quiet_cell.resolve_ram_root(args.ram_root) if use_bench_ram else None
+    quiet_ram_root = (
+        quiet_cell.resolve_ram_root(args.ram_root, profile=profile) if use_bench_ram else None
+    )
     quiet_job_id = quiet_cell.resolve_job_id(args.job_id) if use_bench_ram else (
         quiet_cell.resolve_job_id(args.job_id)
         if (args.job_id or os.environ.get("SLURM_JOB_ID")) else None
     )
-    quiet_max_bytes = quiet_cell.resolve_max_bytes() if use_quiet_session else quiet_cell.DEFAULT_MAX_BYTES
+    quiet_max_bytes = (
+        quiet_cell.resolve_max_bytes(profile=profile)
+        if use_quiet_session else quiet_cell.DEFAULT_MAX_BYTES
+    )
+    quiet_units = quiet_cell.resolve_units(profile=profile) if manage_services else None
     if use_bench_ram:
         quiet_cell.check_ram_budget(quiet_ram_root, max_bytes=quiet_max_bytes)
     toolkit = None
@@ -1375,9 +1382,11 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         quiet_session = quiet_cell.QuietCellSession(
             job_id=quiet_job_id,
             ram_root=quiet_ram_root,
+            profile=profile,
             max_bytes=quiet_max_bytes,
             enable_ram=use_bench_ram,
             manage_services=manage_services,
+            units=quiet_units,
             systemctl=os.environ.get("CAMPAIGN_QUIET_SYSTEMCTL", "systemctl"),
             own_stage_root=own_stage_root,
             stage_subdir=None if own_stage_root else f"run-{name}",
@@ -1687,9 +1696,11 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                         row["_pin_error"] = True
                 (run_dir / f"{stem}.guard").write_text(r.stderr)
                 guards.append(f"{stem}.guard")
-                if r.returncode == 75:
-                    # No valid (idle) run was obtained: the guard's verdict, not a failed cell.
-                    sys.exit(f"ERROR: run failed for {population['regime']} {t}T (repeat {rep}): {r.stderr[-2000:]}")
+                if r.returncode in (74, 75):
+                    # 74: guard/host/allocation refusal; 75: no valid idle run obtained.
+                    # Both are guard verdicts, not a single failed cell — fail closed.
+                    sys.exit(f"ERROR: run refused (exit {r.returncode}) for {population['regime']} "
+                             f"{t}T (repeat {rep}): {r.stderr[-2000:]}")
                 if r.returncode != 0:
                     # One failed cell must not cost the run (#163): archive, record, go on. No retry.
                     record = failed_cell(stem, population["regime"], t, rep, r, run_dir)
@@ -1823,10 +1834,17 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             copied_label = str(dest_run_dir)
         quiet_record = quiet_session.build_record(
             copied_to=copied_label if quiet_session.enable_ram else None,
-            cleaned=True,
+            cleaned=False if quiet_session.enable_ram else True,
             external_services=external_services,
             services_requested=manage_services or outer_services,
+            accepted=True if quiet_session.restored_ok() else False,
+            cell_exit_code=0,
+            cell_outcome="accepted" if quiet_session.restored_ok() else "failed",
         )
+        if not quiet_record["restored_ok"] and not outer_services:
+            print("ERROR: quiet-cell user service restoration could not be verified; "
+                  "the run is recorded with the finding and will not be published",
+                  file=sys.stderr)
 
     manifest = {
         "schema_version": 1,
@@ -1939,6 +1957,11 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             ram_active[0] = False
         run_dir = dest_run_dir
         manifest_path = run_dir / "run.yaml"
+        # Persist the verified post-cleanup `cleaned` state into the final destination files.
+        quiet_record["ram_stage"]["cleaned"] = quiet_session.cleaned
+        manifest["quiet_cell"] = quiet_record
+        quiet_cell.write_sidecar(run_dir, quiet_record)
+        manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False))
     if quiet_session is not None and os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE"):
         with open(os.environ["CAMPAIGN_QUIET_RUN_DIRS_FILE"], "a") as handle:
             handle.write(f"{d.root}\t{dest_run_dir}\n")
@@ -1953,9 +1976,11 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                    env=dict(os.environ, CAMPAIGN_ROOT=str(d.root)),
                    cwd=str(pathlib.Path(__file__).resolve().parent.parent), check=True)
     code = 0
-    if (allocation_record and not allocation_record["ok"]) or (frequency_record and not frequency_record["ok"]):
-        # The page above carries the warning; a run that measured something other than its label is
-        # not published and does not exit 0 (#172).
+    if ((allocation_record and not allocation_record["ok"])
+            or (frequency_record and not frequency_record["ok"])
+            or (quiet_record and not outer_services and not quiet_record.get("restored_ok", True))):
+        # The page above carries the warning; a run that measured something other than its label
+        # or failed to verify quiet-cell service restoration is not published and does not exit 0.
         lock.close()
         return 1
     if not (args.no_publish or args.allow_local_commits):

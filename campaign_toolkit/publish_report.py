@@ -73,6 +73,22 @@ def publish(run_dir):
         detail = ("\n  " + "\n  ".join(failed)) if failed else ""
         sys.exit(f"ERROR: {run_dir}/run.yaml failed cross-implementation verification "
                  f"(verification.ok is false). Nothing published{':' + detail if detail else ''}")
+    qc = manifest.get("quiet_cell")
+    if isinstance(qc, dict):
+        if qc.get("accepted") is False:
+            sys.exit(f"ERROR: {run_dir}/run.yaml records quiet_cell.accepted: false "
+                     f"(outcome={qc.get('cell_outcome')!r}, exit={qc.get('cell_exit_code')!r}). "
+                     f"Nothing published")
+        if qc.get("restored_ok") is False:
+            bad_units = [
+                f"{s.get('unit')}: restore={s.get('restore_status')}, state={s.get('post_state')}"
+                for s in qc.get("services") or []
+                if s.get("restore_status") != "restored" or s.get("restore_verified") is False
+            ]
+            detail = ("\n  " + "\n  ".join(bad_units)) if bad_units else ""
+            sys.exit(f"ERROR: {run_dir}/run.yaml records unverified quiet-cell service restoration "
+                     f"(quiet_cell.restored_ok is false). Nothing published"
+                     f"{':' + detail if detail else ''}")
     # The recorder validates before it publishes, but a hand-run publication has to meet the same
     # bar: publishing is what makes a number citable, so it is not a step that may skip the gate.
     check = descriptor.run_module("validate_run", [str(run_dir / "run.yaml")],

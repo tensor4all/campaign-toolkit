@@ -1233,13 +1233,34 @@
         "services_requested",
         "services"
       ],
-      "description": "Slurm job-side noise-reduction harness record (evo2 16T): /bench-ram/<job_id> staging and user systemd unit stop/restore outcomes. Absent from runs recorded without the quiet-cell harness.",
+      "description": "Slurm job-side noise-reduction harness record: `<ram_root>/<job_id>` staging and user systemd unit stop/restore/verification outcomes. Absent from runs recorded without the quiet-cell harness.",
       "properties": {
         "job_id": {
           "type": [
             "string",
             "null"
           ]
+        },
+        "accepted": {
+          "type": "boolean"
+        },
+        "cell_exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cell_outcome": {
+          "enum": [
+            "accepted",
+            "failed",
+            "killed",
+            "refused",
+            null
+          ]
+        },
+        "restored_ok": {
+          "type": "boolean"
         },
         "ram_stage": {
           "type": "object",
@@ -1334,6 +1355,15 @@
                   "string",
                   "null"
                 ]
+              },
+              "post_state": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "restore_verified": {
+                "type": "boolean"
               }
             }
           }

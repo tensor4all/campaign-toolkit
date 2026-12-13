@@ -46,3 +46,11 @@ thread_rows:
   - {threads: 4, measured: "0-3", observer: "4-15,20-31"}
   - {threads: 8, measured: "0-7", observer: "8-15,24-31"}
   - {threads: 16, measured: "0-15", observer: ""}
+# Slurm job-side quiet-cell staging configuration (PR #139): RAM staging root,
+# tmpfs byte ceiling (8 GiB), and user systemd units stopped during quieted cells.
+quiet_cell:
+  ram_root: /bench-ram
+  max_bytes: 8589934592
+  user_units:
+    - kache.service
+    - docker.service

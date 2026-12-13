@@ -576,32 +576,59 @@ job-side noise on dedicated Slurm measurement hosts such as `evo2` without chang
 configuration, directory names, CSV columns, `run.yaml` structure, 16T unobserved metadata
 (`threads.observer.caveat`), or per-cell frequency recording (`threads.frequency`):
 
-1. **RAM-only staging during measurement**: cell outputs (CSVs, logs, raw traces, `.freq.csv`,
-   `.guard`, `run.yaml`) and `TMPDIR` are written under `/bench-ram/<job_id>/` (using
-   `SLURM_JOB_ID`, or explicit `--job-id`), copied to `data/results/...` only after the cell
-   finishes, and `/bench-ram/<job_id>` is always deleted on exit. `/bench-ram` ownership/mode
-   are never touched, and missing `/bench-ram` or exceeding the 8 GiB tmpfs cap fails closed in
+1. **Configurable RAM-only staging during measurement**: the tmpfs root is declared in the
+   host profile (`campaign_toolkit/profiles/evo2-zen5-16c.yaml` sets `quiet_cell.ram_root: /bench-ram`,
+   `max_bytes: 8589934592`, and `user_units: [kache.service, docker.service]`) and can be
+   overridden with `--ram-root` or `CAMPAIGN_BENCH_RAM_ROOT` — no host path is hard-coded
+   outside the profile. Cell outputs (CSVs, logs, raw traces, `.freq.csv`, `.guard`, `run.yaml`)
+   and `TMPDIR` are written under `<ram_root>/<job_id>/` (using `SLURM_JOB_ID` or `--job-id`),
+   copied to `data/results/...` only after an accepted exit, and `<ram_root>/<job_id>` is
+   always deleted and verified absent on exit. `<ram_root>` ownership/mode are never touched,
+   and an unconfigured/missing `<ram_root>` or exceeding the byte cap fails closed in
    `quiet_cell.check_ram_budget` (never silently falling back to disk).
-2. **User-unit quiet/restore on 16T jobs**: when a job includes a `16T` row (or
+2. **User-unit quiet/restore and fail-closed exits**: when a job includes a `16T` row (or
    `--quiet-services` is passed), `systemctl --user stop kache.service` and
    `systemctl --user stop docker.service` run before measurement and `systemctl --user start`
-   runs unconditionally afterwards via `trap` / `finally` (including on cell failure or
-   `SIGTERM` timeout). System `containerd` and `tailscaled` are explicitly forbidden and never
-   touched. Outcomes (and any failure reasons) are written to `run.yaml` (`quiet_cell`) and
-   `quiet.json`, and rendered as one `- quiet cell: ...` line on the report page.
+   followed by `systemctl --user is-active` runs unconditionally afterwards via `trap` /
+   `finally` on every exit path — normal exit, failed cell, killed cell (`SIGKILL`/`SIGTERM`/`SIGINT`),
+   exit `74`/`75` guard refusal, or Slurm timeout (including duplicate `SIGTERM` during teardown).
+   System `containerd` and `tailscaled` are explicitly forbidden and never touched. A failed
+   cell, killed cell, exit `74`, any nonzero exit without an accept/discard record, or an
+   unverified service restore fails closed: staged outputs are never copied into `--dest` (no
+   silent "measured" result), and `publish_report` refuses manifests with `restored_ok: false`
+   or `accepted: false`. Outcomes are written to `run.yaml` (`quiet_cell`) and `quiet.json`,
+   and rendered as one `- quiet cell: ...` line on the report page.
+3. **Verifying the restored state**: after every cell, the harness automatically runs
+   `systemctl --user is-active <unit>` on each managed unit (recording `post_state`,
+   `restore_verified`, and `restored_ok`) and checks that `<ram_root>/<job_id>` no longer
+   exists (recording verified `ram_stage.cleaned`). Operators or post-job checks can re-verify
+   the host and an optional `quiet.json` / run directory at any time with:
 
-Invocation from `tensor4all/colmat-benchmark` (unmodified `scripts/evo2/run.sbatch`, single env var):
+   ```bash
+   python3 -m campaign_toolkit.quiet_cell verify --profile evo2-zen5-16c --job-id "$SLURM_JOB_ID"
+   # optionally cross-check a recorded run or sidecar:
+   python3 -m campaign_toolkit.quiet_cell verify --profile evo2-zen5-16c --quiet-json path/to/quiet.json
+   ```
+
+   Under the hood, `verify` checks the exact two host invariants:
+   `systemctl --user is-active kache.service docker.service` (both `active`, exit 0) and
+   `test ! -e <ram_root>/<job_id>` (stage directory absent), exiting `0` only when all checks
+   pass.
+
+Invocation from `tensor4all/colmat-benchmark` (unmodified `scripts/evo2/run.sbatch`, single env var;
+`record_run` resolves `quiet_cell.ram_root` from the `evo2-zen5-16c` profile):
 
 ```bash
 ssh evo2 "cd \$HOME/work/colmat-evo2/small-mkl && sbatch --parsable --chdir=\$HOME/work/colmat-evo2/small-mkl \
   --export=ALL,PYTHONPATH=\$HOME/work/campaign-toolkit,CAMPAIGN_QUIET_CELL=1 scripts/evo2/run.sbatch small mkl"
 ```
 
-Invocation from `tensor4all/tenferro-benchmark` (wrapping a 16T cell via `scripts/bench_ram.sh`):
+Invocation from `tensor4all/tenferro-benchmark` (wrapping a 16T cell via `scripts/bench_ram.sh`
+with `--profile evo2-zen5-16c`):
 
 ```bash
 ssh evo2 "cd \$HOME/work/tenferro-evo2 && sbatch --parsable -p bench -N 1 -n 1 -c 16 --mem=29000M --exclusive -t 01:00:00 \
-  --wrap='\$HOME/work/campaign-toolkit/scripts/bench_ram.sh --threads 16 --quiet-json data/results/evo2-zen5-16c/cpu/quiet-\${SLURM_JOB_ID}.json -- env EVO2_THREADS=16 bash scripts/evo2/run.sbatch small_work'"
+  --wrap='\$HOME/work/campaign-toolkit/scripts/bench_ram.sh --profile evo2-zen5-16c --threads 16 --quiet-json data/results/evo2-zen5-16c/cpu/quiet-\${SLURM_JOB_ID}.json -- env EVO2_THREADS=16 bash scripts/evo2/run.sbatch small_work'"
 ```
 
 ## Layout
@@ -611,7 +638,7 @@ ssh evo2 "cd \$HOME/work/tenferro-evo2 && sbatch --parsable -p bench -N 1 -n 1 -
 | `campaign_toolkit/` | the package: the entry points and `descriptor.py`, `campaign.py`, `jsonschema_lite.py`, `declarations.py` |
 | `campaign_toolkit/charts.py`, `figures.py`, `trend.py` | the chart parts, the site's chart hook, and the trend points and chart |
 | `campaign_toolkit/link_preflight.py` | the link preflight: each declared vendor/baseline link line is linked and loaded before a build |
-| `campaign_toolkit/quiet_cell.py` | Slurm job-side `/bench-ram/<job_id>` staging (8 GiB fail-closed) and user-unit quiet/restore harness |
+| `campaign_toolkit/quiet_cell.py` | Slurm job-side `<ram_root>/<job_id>` staging (profile-configured, fail-closed) and user-unit quiet/restore/verify harness |
 | `scripts/bench_ram.sh` | shell Slurm wrapper around `quiet_cell` with `EXIT`/`INT`/`TERM` traps for any benchmark runner |
 | `campaign_toolkit/schemas/` | the packaged copies of the schemas, used at runtime and by an installed wheel |
 | `campaign_toolkit/profiles/` | the shared hardware profile library a campaign opts into by name |
