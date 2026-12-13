@@ -1038,6 +1038,8 @@ class BenchRamShellTest(unittest.TestCase):
             fail_dir,
             fail_calls=[["--user", "stop", "kache.service"]],
         )
+        sentinel = self.root / "child-started"
+        qjson = self.root / "stop-failed.json"
         r = subprocess.run(
             [
                 str(BENCH_RAM_SH),
@@ -1047,17 +1049,22 @@ class BenchRamShellTest(unittest.TestCase):
                 "--python", sys.executable,
                 "--quiet-services",
                 "--dest", str(self.dest),
+                "--quiet-json", str(qjson),
                 "--",
                 sys.executable, "-c",
-                "import os, pathlib; (pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'ok.csv').write_text('a\\n')",
+                f"import pathlib; pathlib.Path({str(sentinel)!r}).touch()",
             ],
             capture_output=True,
             text=True,
         )
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertFalse(self.dest.exists())
         self.assertFalse((self.ram_root / "stopfail1").exists())
         self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
-        sidecar = json.loads((self.dest / "quiet.json").read_text())
+        sidecar = json.loads(qjson.read_text())
+        self.assertFalse(sidecar["accepted"])
+        self.assertEqual(sidecar["cell_outcome"], "failed")
         self.assertEqual(sidecar["services"][0]["stop_status"], "failed")
         self.assertIn("fake failure", sidecar["services"][0]["stop_error"])
         self.assertEqual(sidecar["services"][0]["restore_status"], "restored")
@@ -1066,6 +1073,40 @@ class BenchRamShellTest(unittest.TestCase):
         self.assertEqual(sidecar["services"][1]["restore_status"], "restored")
         self.assertTrue(sidecar["services"][1]["restore_verified"])
         self.assertTrue(sidecar["restored_ok"])
+
+    def test_python_cli_stop_failure_refuses_child_and_records_restore(self):
+        ctl_bin, ctl_log = make_fake_systemctl(
+            self.root,
+            fail_calls=[["--user", "stop", "kache.service"]],
+        )
+        sentinel = self.root / "child-started"
+        qjson = self.root / "stop-failed.json"
+        r = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "run",
+                "--job-id", "stopfailpy",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(ctl_bin),
+                "--quiet-services", "--dest", str(self.dest),
+                "--quiet-json", str(qjson), "--",
+                sys.executable, "-c",
+                f"import pathlib; pathlib.Path({str(sentinel)!r}).touch()",
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("kache.service: fake failure", r.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertFalse(self.dest.exists())
+        self.assertFalse((self.ram_root / "stopfailpy").exists())
+        self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
+        record = json.loads(qjson.read_text())
+        self.assertFalse(record["accepted"])
+        self.assertEqual(record["cell_outcome"], "failed")
+        self.assertEqual(record["services"][0]["stop_status"], "failed")
+        self.assertTrue(record["restored_ok"])
+        self.assertTrue(record["ram_stage"]["cleaned"])
 
     def test_python_cli_run_and_format_line(self):
         r = subprocess.run(

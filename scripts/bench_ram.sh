@@ -120,7 +120,7 @@ STAGE_TMP="$STAGE_ROOT/tmp"
 STAGE_CREATED=0
 STAGE_CLEANED=0
 SERVICES_STOP_ATTEMPTED=0
-SERVICES_STOPPED=0
+SERVICES_STOP_OK=1
 SERVICES_RESTORED=0
 RESTORED_OK=1
 CHILD_PID=""
@@ -211,10 +211,10 @@ _stop_user_services() {
             local err=${SYSTEMCTL_LAST_OUT:-"exit $SYSTEMCTL_LAST_RC"}
             STOP_STATUSES[$i]="failed"
             STOP_ERRORS[$i]="$err"
+            SERVICES_STOP_OK=0
             echo "WARNING: bench_ram.sh: systemctl --user stop $unit failed: $err" >&2
         fi
     done
-    SERVICES_STOPPED=1
 }
 
 _restore_user_services() {
@@ -397,10 +397,15 @@ if [[ "$QUIET_SERVICES" -eq 1 ]]; then
 fi
 
 cmd_rc=0
-"$@" &
-CHILD_PID=$!
-wait "$CHILD_PID" || cmd_rc=$?
-CHILD_PID=""
+if [[ "$SERVICES_STOP_OK" -eq 1 ]]; then
+    "$@" &
+    CHILD_PID=$!
+    wait "$CHILD_PID" || cmd_rc=$?
+    CHILD_PID=""
+else
+    echo "ERROR: bench_ram.sh: refusing measurement because user services could not be stopped" >&2
+    cmd_rc=3
+fi
 
 # Restore and verify user services immediately after measurement so quiet.json records real state.
 _restore_user_services

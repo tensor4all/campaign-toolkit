@@ -598,6 +598,9 @@ configuration, directory names, CSV columns, `run.yaml` structure, 16T unobserve
    silent "measured" result), and `publish_report` refuses manifests with `restored_ok: false`
    or `accepted: false`. Outcomes are written to `run.yaml` (`quiet_cell`) and `quiet.json`,
    and rendered as one `- quiet cell: ...` line on the report page.
+   If any service stop fails, the measured command is not started; all configured units
+   are still restored and verified, and the RAM stage is removed. Pass `--quiet-json PATH`
+   to retain the failure record without creating an accepted result directory.
 3. **Verifying the restored state**: after every cell, the harness automatically runs
    `systemctl --user is-active <unit>` on each managed unit (recording `post_state`,
    `restore_verified`, and `restored_ok`) and checks that `<ram_root>/<job_id>` no longer

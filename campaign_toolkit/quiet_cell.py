@@ -802,7 +802,16 @@ class QuietCellSession:
                     ) from exc
             if self.controller is not None:
                 self._stop_attempted = True
-                self.controller.stop_all()
+                records = self.controller.stop_all()
+                failures = [
+                    f"{entry['unit']}: {entry['stop_error']}"
+                    for entry in records if entry['stop_status'] != 'stopped'
+                ]
+                if failures:
+                    raise QuietCellError(
+                        "refusing measurement because user services could not be stopped: "
+                        + "; ".join(failures)
+                    )
         except BaseException:
             self.close()
             raise
@@ -1196,8 +1205,9 @@ def _cmd_run(args) -> int:
     restore_ok = True
     accepted = False
     record: dict | None = None
+    session: QuietCellSession | None = None
     try:
-        with QuietCellSession(
+        session = QuietCellSession(
             job_id=args.job_id,
             ram_root=args.ram_root,
             profile=prof,
@@ -1206,7 +1216,8 @@ def _cmd_run(args) -> int:
             manage_services=manage_services,
             units=units,
             systemctl=args.systemctl,
-        ) as session:
+        )
+        with session:
             child_env = dict(os.environ)
             if session.enable_ram:
                 assert session.stage_root is not None
@@ -1262,6 +1273,13 @@ def _cmd_run(args) -> int:
             elif args.dest and accepted:
                 write_sidecar(args.dest, record)
     except QuietCellError as exc:
+        if args.quiet_json and session is not None and session._stop_attempted:
+            record = session.build_record(
+                accepted=False, cell_exit_code=2, cell_outcome="failed",
+            )
+            out = pathlib.Path(args.quiet_json)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(record, indent=2) + "\n")
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     if record is not None:
