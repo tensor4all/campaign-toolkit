@@ -61,6 +61,8 @@ def _walk(node):
 
 class FixtureCampaignTest(unittest.TestCase):
     def setUp(self):
+        from frequency_fixture import patch_frequency
+        patch_frequency(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.tmp.name) / "campaign"
         shutil.copytree(FIXTURE, self.root)
@@ -286,6 +288,39 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertIn('observer `1-7`', report)
         self.assertIn('min 3000000 kHz, mean 3000000.0 kHz', report)
         self.assertIn('max 47.5 °C', report)
+
+    def test_legacy_protocol_is_refused_before_any_cell(self):
+        with mock.patch.object(frequency, 'script_identity', side_effect=ValueError('requires boundary protocol b1')):
+            with self.assertRaisesRegex(SystemExit, r'/.*profiles.yaml.*boundary protocol b1'):
+                self._record_with_frequency('legacy')
+        frequency.run_pinned.assert_not_called()
+
+    def test_boundary_failure_aborts_with_a_cell_named_error(self):
+        with mock.patch.object(frequency, 'run_pinned', side_effect=RuntimeError('no accepted window')):
+            with self.assertRaisesRegex(SystemExit, r'ERROR: cell run0-small-1t, /.*no accepted window'):
+                self._record_with_frequency('bad-boundary')
+
+    def test_zero_sample_cells_are_recorded_unmeasured_and_not_published(self):
+        def no_samples(args, *, sampler, env, **kwargs):
+            return subprocess.run(args, env=env, **kwargs)
+
+        with mock.patch.object(frequency, 'run_pinned', side_effect=no_samples):
+            code, run = self._record_with_frequency('zero-samples', min_freq=2_900_000)
+        self.assertEqual(code, 1)
+        manifest = campaign.load(run / 'run.yaml')
+        row = manifest['threads']['frequency']['rows']['1']
+        self.assertEqual(row['status'], 'unmeasured')
+        self.assertEqual(row['sample_count'], 0)
+        self.assertEqual(row['cell_measurements'][0]['status'], 'unmeasured')
+        self.assertEqual(row['pinned_script']['protocol'], 'b1')
+        self.assertTrue(pathlib.Path(row['pinned_script']['path']).is_absolute())
+        self.assertEqual(len(row['pinned_script']['sha256']), 64)
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        self.assertIn('no measurement produced', '\n'.join(report_run.frequency_lines(manifest)))
+        manifest.pop('local_commits_allowed', None)
+        (run / 'run.yaml').write_text(yaml.safe_dump(manifest, sort_keys=False))
+        with self.assertRaisesRegex(SystemExit, 'min_freq_khz'):
+            publish_report.main([str(run)], root=self.root)
 
     def test_a_row_below_the_declared_min_freq_is_not_published(self):
         code, run = self._record_with_frequency('slow', min_freq=3_100_000)

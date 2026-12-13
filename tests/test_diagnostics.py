@@ -497,6 +497,8 @@ class CrossImplementationRecorderTest(unittest.TestCase):
                 path.write_text(path.read_text().replace('@COMMIT@', self.rev).replace('@SUITE_SHA@', sha))
         descriptor.set_root(self.root)
 
+        from frequency_fixture import patch_frequency
+        patch_frequency(self)
         self.sysfs = pathlib.Path(self.tmp.name) / 'sysfs'
         cpufreq = self.sysfs / 'sys/devices/system/cpu/cpu0/cpufreq'
         cpufreq.mkdir(parents=True, exist_ok=True)

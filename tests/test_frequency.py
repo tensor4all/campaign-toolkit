@@ -161,19 +161,6 @@ class FrequencyTest(unittest.TestCase):
         self.assertIn("cells == 0", description)
         self.assertIn("re-validating a run recorded before it", description)
 
-    def test_start_pins_the_sampling_thread_and_records_a_pin_error(self):
-        freqs = fake_sysfs(self.root / "sysfs", {0: 3_000_000}, (45.0,))
-        sampler = frequency.Sampler({0}, observer={1, 2}, root=freqs,
-                                    clock=lambda: 1.0, interval=0.01)
-        with mock.patch.object(frequency.os, "sched_setaffinity",
-                               side_effect=OSError("affinity not permitted")):
-            sampler.start()
-            self.assertEqual(sampler.pin_error, "affinity not permitted")
-            sampler.stop()
-        self.assertIsNone(sampler._thread)
-        self.assertGreaterEqual(len(sampler.samples), 1)
-        self.assertEqual(frequency.summarise(sampler.samples)["freq_khz"]["min"], 3_000_000)
-
     def test_stop_that_outlives_its_bounded_join_keeps_the_thread_and_closes_the_list(self):
         empty = self.root / "empty"
         empty.mkdir()

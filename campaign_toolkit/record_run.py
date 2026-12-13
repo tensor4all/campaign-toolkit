@@ -1365,6 +1365,13 @@ def main(argv=None, root=None):
     if not pinned.exists() or not idle.exists():
         sys.exit(f"ERROR: {pinned} or {idle} missing; the timing protocol must be present")
 
+    pinned_identity = None
+    if is_pinned:
+        try:
+            pinned_identity = frequency.script_identity(pinned)
+        except (OSError, ValueError) as exc:
+            sys.exit(f"ERROR: {pinned.resolve()}: required boundary protocol b1: {exc}")
+
     # The thread budget is the measurement's, not the environment's. The vendor
     # library is set from the row's budget by the harness and read back, so an
     # ambient value must not be inherited as if it were a declaration.
@@ -1562,29 +1569,27 @@ def main(argv=None, root=None):
                 # the interval the manifest records (last wins, and they agree today).
                 if sampler:
                     sampling_interval = sampler.interval
+                run_env = collector_env_for_threads(
+                    {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv')},
+                    collector_cfg, t)
                 try:
-                    if sampler:
-                        sampler.start()
-                    run_env = collector_env_for_threads(
-                        {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv')},
-                        collector_cfg, t)
-                    r = subprocess.run([str(pinned), measured_spec, "--", *cmd_prefix, "run", *harness_args,
-                                        "--threads", str(t),
-                                        "--n", ",".join(population["n"]),
-                                        "--batch", ",".join(str(b) for b in population["batch"]),
-                                        "--dtype", ",".join(dtypes),
-                                        "--family", ",".join(population["families"]),
-                                        "--regime", population["regime"],
-                                        "--rows", ",".join(engines),
-                                        "--reps", str(args.reps), "--prime-ms", str(args.prime_ms),
-                                        *(['--statistic', 'median', '--rotate-rows', str(rep % len(engines))]
-                                          if v2 else []),
-                                        "--csv", str(run_dir / f"{stem}.csv")],
-                                       env=run_env,
-                                       capture_output=True, text=True)
-                finally:
-                    if sampler:
-                        sampler.stop()
+                    r = frequency.run_pinned(
+                        [str(pinned), measured_spec, "--", *cmd_prefix, "run", *harness_args,
+                         "--threads", str(t),
+                         "--n", ",".join(population["n"]),
+                         "--batch", ",".join(str(b) for b in population["batch"]),
+                         "--dtype", ",".join(dtypes),
+                         "--family", ",".join(population["families"]),
+                         "--regime", population["regime"],
+                         "--rows", ",".join(engines),
+                         "--reps", str(args.reps), "--prime-ms", str(args.prime_ms),
+                         *(['--statistic', 'median', '--rotate-rows', str(rep % len(engines))]
+                           if v2 else []),
+                         "--csv", str(run_dir / f"{stem}.csv")],
+                        sampler=sampler, env=run_env, capture_output=True, text=True)
+                except RuntimeError as exc:
+                    sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
+                             "boundary evidence is invalid, run aborted without publication")
                 cell_frequency = frequency.summarise(sampler.samples) if sampler else None
                 sample_file = run_dir / f"{stem}.freq.csv"
                 if sampler:
@@ -1597,6 +1602,8 @@ def main(argv=None, root=None):
                         "unobserved": not observer["cpus"],
                         "min_freq_khz": profile.get("min_freq_khz"),
                         "samples": [],
+                        "cell_measurements": [],
+                        "pinned_script": pinned_identity,
                         "cells": 0,
                         "_samples": [],
                         "_pin_error": False,
@@ -1629,6 +1636,10 @@ def main(argv=None, root=None):
                     row["cells"] += 1
                     row["samples"].append(sample_file.name)
                     row["_samples"].extend(sampler.samples)
+                    status, problems = frequency.guard(row["min_freq_khz"], cell_frequency, cells=1)
+                    row["cell_measurements"].append({"sample_file": sample_file.name,
+                                                     **cell_frequency,
+                                                     "status": status, "problems": problems})
                     cell_csv = run_dir / f"{stem}.csv"
                     # `frequency.wanted_columns` is the same declaration `annotate_csv` reads, so
                     # the two cannot drift. A skip is collected and reported once (below): a
@@ -1683,8 +1694,8 @@ def main(argv=None, root=None):
             row.pop("_pin_error", None)
             stats = frequency.summarise(samples)
             row.update(stats)
-            row["status"], row["problems"] = frequency.guard(row["min_freq_khz"], stats,
-                                                             cells=row["cells"])
+            cells = row["cell_measurements"]
+            row["status"], row["problems"] = frequency.cell_verdict(cells)
             rows[key] = row
         frequency_record = {"interval_s": sampling_interval,
                             "source": frequency.SOURCE,
@@ -1692,7 +1703,9 @@ def main(argv=None, root=None):
                             "rows": rows}
         if not frequency_record["ok"]:
             details = [problem for row in rows.values() for problem in row["problems"]]
-            print("ERROR: the measured CPUs did not hold the profile's frequency floor; the run is "
+            if all(row["sample_count"] == 0 for row in rows.values()):
+                print("ERROR: no measurement produced: every cell is unmeasured", file=sys.stderr)
+            print("ERROR: frequency evidence is missing or below the profile's frequency floor; the run is "
                   "recorded with the finding and will not be published:\n  "
                   + "\n  ".join(details), file=sys.stderr)
     skipped = skipped_of(csvs)
