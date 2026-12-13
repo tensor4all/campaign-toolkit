@@ -172,10 +172,11 @@ def run_pinned(args, *, sampler, env, **kwargs):
         return subprocess.run(args, env=env, **kwargs)
     error = None
     accepted = False
+    verdict_received = False
     parent, child = socket.socketpair()
 
     def observe():
-        nonlocal accepted, error
+        nonlocal accepted, verdict_received, error
         state = "idle"
         try:
             sampler._pin_thread()
@@ -196,6 +197,7 @@ def run_pinned(args, *, sampler, env, **kwargs):
                     elif marker == "stop" and state == "running":
                         state = "stopped"
                     elif marker in ("accept", "discard") and state == "stopped":
+                        verdict_received = True
                         accepted = marker == "accept"
                         if not accepted:
                             sampler.samples.clear()
@@ -227,6 +229,9 @@ def run_pinned(args, *, sampler, env, **kwargs):
         raise RuntimeError(f"frequency boundary protocol failed: {error}") from error
     if result.returncode != 0:
         sampler.samples.clear()
+        if result.returncode == 74 or not verdict_received:
+            raise RuntimeError(f"frequency boundary protocol b1 failed: exit {result.returncode}"
+                               + (" without accept/discard record" if not verdict_received else ""))
     elif not accepted:
         raise RuntimeError("frequency boundary protocol b1: successful command supplied no accepted window")
     return result

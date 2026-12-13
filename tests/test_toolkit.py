@@ -32,6 +32,8 @@ from campaign_toolkit import (  # noqa: E402
     jsonschema_lite, pin_recorded, publish_report, record_run, report_run, union_index, validate_run,
 )
 
+REAL_RUN_PINNED = frequency.run_pinned
+
 FIXTURE = TOOLKIT / "tests/fixture"
 SUITE_REL = "benchmarks/suites/fixture-kernels.yaml"
 RUN_A_REL = "data/results/fixture-cpu/fixture-kernels/20260101T000000Z"
@@ -299,6 +301,35 @@ class FixtureCampaignTest(unittest.TestCase):
         with mock.patch.object(frequency, 'run_pinned', side_effect=RuntimeError('no accepted window')):
             with self.assertRaisesRegex(SystemExit, r'ERROR: cell run0-small-1t, /.*no accepted window'):
                 self._record_with_frequency('bad-boundary')
+
+    def test_shell_protocol_failure_aborts_without_archiving_cells(self):
+        real_run = subprocess.run
+        script = self.root / 'broken-pinned.sh'
+        for status, markers in ((74, ('start', 'stop', 'discard')), (9, ())):
+            with self.subTest(status=status):
+                script.write_text('#!/bin/bash\n# boundary-protocol: b1\n'
+                                  + ''.join(f'printf "{marker}\\n" >&$PINNED_BOUNDARY_FD\n'
+                                            'read -r ack <&$PINNED_BOUNDARY_FD\n'
+                                            for marker in markers)
+                                  + f'exit {status}\n')
+                script.chmod(0o755)
+
+                def run(args, *, sampler, env, **kwargs):
+                    with mock.patch.object(frequency.subprocess, 'run', real_run):
+                        return REAL_RUN_PINNED([str(script)], sampler=sampler, env=env, **kwargs)
+
+                label = f'protocol-exit-{status}'
+                with mock.patch.object(frequency, 'run_pinned', side_effect=run):
+                    with mock.patch.object(record_run, 'failed_cell') as archive:
+                        with self.assertRaisesRegex(SystemExit,
+                                                    rf'cell run0-small-1t, .*protocol b1 failed: exit {status}'):
+                            self._record_with_frequency(label)
+                        archive.assert_not_called()
+                runs = list((self.root / RUN_A_REL).parent.glob(f'*-{label}'))
+                self.assertTrue(runs)
+                for run_dir in runs:
+                    self.assertFalse((run_dir / 'run.yaml').exists())
+                    self.assertEqual(list(run_dir.glob('*.freq.csv')), [])
 
     def test_zero_sample_cells_are_recorded_unmeasured_and_not_published(self):
         def no_samples(args, *, sampler, env, **kwargs):
