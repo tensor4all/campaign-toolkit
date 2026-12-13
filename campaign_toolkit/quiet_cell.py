@@ -611,6 +611,16 @@ def verify_restored_state(
                 problems.append("recorded ram_stage.cleaned is false")
             if record.get("restored_ok") is False:
                 problems.append("recorded quiet_cell.restored_ok is false")
+            rec_exit = record.get("cell_exit_code")
+            if rec_exit not in (None, 0):
+                if record.get("accepted") is not False:
+                    problems.append(
+                        f"recorded nonzero cell_exit_code={rec_exit} without accepted=false"
+                    )
+                if ram.get("copied_to") is not None:
+                    problems.append(
+                        f"recorded nonzero cell_exit_code={rec_exit} with copied_to={ram.get('copied_to')!r}"
+                    )
             for entry in record.get("services") or []:
                 unit_name = str(entry.get("unit") or "")
                 if unit_name.lower() in FORBIDDEN_SYSTEM_UNITS:
@@ -1203,8 +1213,14 @@ def _cmd_run(args) -> int:
                 child_env["CAMPAIGN_BENCH_RAM_MAX_BYTES"] = str(session.max_bytes)
             if manage_services:
                 child_env["CAMPAIGN_QUIET_SERVICES_OUTER"] = "1"
-            proc = subprocess.run(command, env=child_env, check=False)
-            cmd_rc, cell_outcome = classify_cell_exit(proc.returncode)
+            try:
+                proc = subprocess.run(command, env=child_env, check=False)
+                cmd_rc, cell_outcome = classify_cell_exit(proc.returncode)
+            except SystemExit as exc:
+                session._closing = True
+                sig_rc = exc.code if isinstance(exc.code, int) else 143
+                cmd_rc = sig_rc if sig_rc != 0 else 143
+                cell_outcome = "killed"
             session.restore_services()
             restore_ok = session.restored_ok()
             try:

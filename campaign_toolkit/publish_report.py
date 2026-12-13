@@ -75,10 +75,16 @@ def publish(run_dir):
                  f"(verification.ok is false). Nothing published{':' + detail if detail else ''}")
     qc = manifest.get("quiet_cell")
     if isinstance(qc, dict):
-        if qc.get("accepted") is False:
-            sys.exit(f"ERROR: {run_dir}/run.yaml records quiet_cell.accepted: false "
-                     f"(outcome={qc.get('cell_outcome')!r}, exit={qc.get('cell_exit_code')!r}). "
+        qc_exit = qc.get("cell_exit_code")
+        qc_outcome = qc.get("cell_outcome")
+        if qc.get("accepted") is False or qc_exit not in (None, 0) or qc_outcome not in (None, "accepted"):
+            sys.exit(f"ERROR: {run_dir}/run.yaml records non-accepted quiet_cell state "
+                     f"(accepted={qc.get('accepted')!r}, outcome={qc_outcome!r}, exit={qc_exit!r}). "
                      f"Nothing published")
+        qc_ram = qc.get("ram_stage") or {}
+        if qc_ram.get("enabled") and not qc_ram.get("cleaned"):
+            sys.exit(f"ERROR: {run_dir}/run.yaml records uncleaned quiet_cell RAM stage "
+                     f"(ram_stage.cleaned is false). Nothing published")
         if qc.get("restored_ok") is False:
             bad_units = [
                 f"{s.get('unit')}: restore={s.get('restore_status')}, state={s.get('post_state')}"

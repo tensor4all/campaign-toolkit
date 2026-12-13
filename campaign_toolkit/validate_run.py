@@ -519,17 +519,28 @@ def quiet_cell_errors(manifest):
     outcome = record.get("cell_outcome")
     accepted = record.get("accepted")
     if exit_code is not None and exit_code != 0:
-        if accepted is True:
+        if accepted is not False:
             errors.append(
-                f"quiet_cell.accepted is true despite nonzero cell_exit_code {exit_code}"
+                f"quiet_cell.accepted is {accepted!r} despite nonzero cell_exit_code {exit_code}; "
+                f"nonzero exits must carry an explicit discard record (accepted: false)"
+            )
+        if outcome not in ("failed", "killed", "refused"):
+            errors.append(
+                f"quiet_cell.cell_outcome is {outcome!r} despite nonzero cell_exit_code {exit_code}; "
+                f"expected failed, killed, or refused"
             )
         if ram.get("copied_to") is not None:
             errors.append(
                 f"quiet_cell.ram_stage.copied_to is {ram.get('copied_to')!r} despite nonzero "
                 f"cell_exit_code {exit_code}; failed/killed/refused cells must not copy results"
             )
-    if outcome in ("failed", "killed", "refused") and accepted is True:
-        errors.append(f"quiet_cell.accepted is true despite cell_outcome {outcome!r}")
+    if outcome in ("failed", "killed", "refused") and accepted is not False:
+        errors.append(
+            f"quiet_cell.accepted is {accepted!r} despite cell_outcome {outcome!r}; "
+            f"expected accepted: false"
+        )
+    if record.get("restored_ok") is False and accepted is True:
+        errors.append("quiet_cell.accepted is true despite restored_ok: false")
     return errors
 
 

@@ -495,6 +495,10 @@ if qpath.is_file():
     rec["services_requested"] = True
     rec["restored_ok"] = restored_ok
     rec.setdefault("ram_stage", {})["cleaned"] = cleaned
+    if not restored_ok or not cleaned:
+        rec["accepted"] = False
+        if rec.get("cell_outcome") in (None, "accepted"):
+            rec["cell_outcome"] = "failed"
     qpath.write_text(json.dumps(rec, indent=2) + "\n")
 mpath = run_dir / "run.yaml"
 if mpath.is_file():
@@ -504,6 +508,10 @@ if mpath.is_file():
         manifest["quiet_cell"]["services_requested"] = True
         manifest["quiet_cell"]["restored_ok"] = restored_ok
         manifest["quiet_cell"].setdefault("ram_stage", {})["cleaned"] = cleaned
+        if not restored_ok or not cleaned:
+            manifest["quiet_cell"]["accepted"] = False
+            if manifest["quiet_cell"].get("cell_outcome") in (None, "accepted"):
+                manifest["quiet_cell"]["cell_outcome"] = "failed"
         mpath.write_text(yaml.safe_dump(manifest, sort_keys=False))
         if croot and (run_dir / "report.md").is_file():
             subprocess.run(

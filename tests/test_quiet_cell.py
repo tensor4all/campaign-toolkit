@@ -1095,6 +1095,99 @@ class BenchRamShellTest(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn("refusing to fall back to disk", bad.stderr)
 
+    def test_python_cli_run_sigterm_writes_discard_record_and_restores(self):
+        ready_file = self.root / "py-ready"
+        py_dest = self.root / "py-term-dest"
+        py_qjson = self.root / "py-term-quiet.json"
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "run",
+                "--job-id", "pyterm88",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(self.ctl_bin),
+                "--quiet-services",
+                "--dest", str(py_dest),
+                "--quiet-json", str(py_qjson),
+                "--",
+                sys.executable, "-c",
+                "import os, pathlib, time; "
+                "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'partial.csv').write_text('x\\n'); "
+                f"pathlib.Path({str(ready_file)!r}).write_text('go'); time.sleep(30)",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready_file.exists(), "child did not start in time")
+        proc.send_signal(signal.SIGTERM)
+        _out, err = proc.communicate(timeout=10.0)
+        self.assertEqual(proc.returncode, 143, err)
+        self.assertFalse((self.ram_root / "pyterm88").exists())
+        self.assertFalse(py_dest.exists())
+        self.assertEqual(read_systemctl_log(self.ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
+        sidecar = json.loads(py_qjson.read_text())
+        self.assertFalse(sidecar["accepted"])
+        self.assertEqual(sidecar["cell_exit_code"], 143)
+        self.assertEqual(sidecar["cell_outcome"], "killed")
+        self.assertTrue(sidecar["ram_stage"]["cleaned"])
+        self.assertTrue(sidecar["restored_ok"])
+
+    def test_bench_ram_registered_inner_run_marks_unaccepted_when_outer_restore_fails(self):
+        fail_dir = self.root / "outer-fail-ctl"
+        fail_dir.mkdir()
+        fail_ctl, _ = make_fake_systemctl(
+            fail_dir,
+            post_start_states={"docker.service": "failed"},
+        )
+        inner_run = self.root / "inner-run"
+        inner_run.mkdir()
+        base_qc = {
+            "job_id": "reg1",
+            "accepted": True,
+            "cell_exit_code": 0,
+            "cell_outcome": "accepted",
+            "restored_ok": True,
+            "ram_stage": {
+                "enabled": True,
+                "ram_root": str(self.ram_root),
+                "stage_dir": str(self.ram_root / "reg1"),
+                "max_bytes": 1024 * 1024,
+                "peak_bytes": 16,
+                "copied_to": str(inner_run),
+                "cleaned": False,
+            },
+            "services_requested": True,
+            "services": [],
+        }
+        (inner_run / "quiet.json").write_text(json.dumps(base_qc, indent=2) + "\n")
+        (inner_run / "run.yaml").write_text(yaml.safe_dump({"quiet_cell": base_qc}, sort_keys=False))
+        r = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--job-id", "reg1",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(fail_ctl),
+                "--python", sys.executable,
+                "--quiet-services",
+                "--",
+                sys.executable, "-c",
+                f"import os; open(os.environ['CAMPAIGN_QUIET_RUN_DIRS_FILE'], 'a').write('\\t{inner_run}\\n')",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3, r.stderr)
+        updated_q = json.loads((inner_run / "quiet.json").read_text())
+        updated_m = yaml.safe_load((inner_run / "run.yaml").read_text())["quiet_cell"]
+        for rec in (updated_q, updated_m):
+            self.assertFalse(rec["restored_ok"])
+            self.assertFalse(rec["accepted"])
+            self.assertEqual(rec["cell_outcome"], "failed")
+            self.assertTrue(rec["ram_stage"]["cleaned"])
+
     def test_fake_ssh_sbatch_submission_accept_and_exit_74_discard(self):
         fake_bin = self.root / "fake-bin"
         fake_bin.mkdir()
@@ -1310,8 +1403,36 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         bad_exit_copied = json.loads(json.dumps(base_manifest))
         bad_exit_copied["quiet_cell"]["cell_exit_code"] = 1
         bad_exit_copied["quiet_cell"]["accepted"] = False
+        bad_exit_copied["quiet_cell"]["cell_outcome"] = "failed"
         bad_exit_copied["quiet_cell"]["ram_stage"]["copied_to"] = "data/results/p/s/r"
         self.assertTrue(validate_run.quiet_cell_errors(bad_exit_copied))
+
+        # Nonzero exit without an explicit accept/discard record must fail closed.
+        missing_discard = json.loads(json.dumps(base_manifest))
+        missing_discard["quiet_cell"]["cell_exit_code"] = 74
+        missing_discard["quiet_cell"].pop("accepted", None)
+        missing_discard["quiet_cell"].pop("cell_outcome", None)
+        missing_discard["quiet_cell"]["ram_stage"]["copied_to"] = None
+        errs = validate_run.quiet_cell_errors(missing_discard)
+        self.assertTrue(any("accepted" in e for e in errs), errs)
+        self.assertTrue(any("cell_outcome" in e for e in errs), errs)
+
+        # Discard outcome without accepted: false must fail closed.
+        missing_accepted = json.loads(json.dumps(base_manifest))
+        missing_accepted["quiet_cell"]["cell_exit_code"] = 0
+        missing_accepted["quiet_cell"]["cell_outcome"] = "failed"
+        missing_accepted["quiet_cell"].pop("accepted", None)
+        self.assertTrue(validate_run.quiet_cell_errors(missing_accepted))
+
+        # Unverified restore with accepted: true must fail closed.
+        bad_restore_accepted = json.loads(json.dumps(base_manifest))
+        bad_restore_accepted["quiet_cell"]["services"][0]["restore_status"] = "failed"
+        bad_restore_accepted["quiet_cell"]["services"][0]["restore_error"] = "failed"
+        bad_restore_accepted["quiet_cell"]["services"][0]["restore_verified"] = False
+        bad_restore_accepted["quiet_cell"]["services"][0]["post_state"] = "failed"
+        bad_restore_accepted["quiet_cell"]["restored_ok"] = False
+        bad_restore_accepted["quiet_cell"]["accepted"] = True
+        self.assertTrue(validate_run.quiet_cell_errors(bad_restore_accepted))
 
     def test_report_run_renders_quiet_cell_line_from_manifest_or_sidecar(self):
         run_dir = self.root / "run"
@@ -1700,6 +1821,28 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             publish_report.publish(run_dir)
         self.assertIn("quiet_cell", str(ctx.exception))
+
+        # Nonzero cell_exit_code WITHOUT an accepted/cell_outcome field must also fail closed.
+        no_discard = yaml.safe_load((run_dir / "run.yaml").read_text())
+        no_discard["quiet_cell"]["restored_ok"] = True
+        no_discard["quiet_cell"]["cell_exit_code"] = 1
+        no_discard["quiet_cell"].pop("accepted", None)
+        no_discard["quiet_cell"].pop("cell_outcome", None)
+        (run_dir / "run.yaml").write_text(yaml.safe_dump(no_discard, sort_keys=False))
+        with self.assertRaises(SystemExit) as ctx:
+            publish_report.publish(run_dir)
+        self.assertIn("non-accepted quiet_cell", str(ctx.exception))
+
+        # Uncleaned RAM stage must also fail closed in publish_report.
+        uncleaned = yaml.safe_load((run_dir / "run.yaml").read_text())
+        uncleaned["quiet_cell"]["cell_exit_code"] = 0
+        uncleaned["quiet_cell"]["accepted"] = True
+        uncleaned["quiet_cell"]["cell_outcome"] = "accepted"
+        uncleaned["quiet_cell"]["ram_stage"]["cleaned"] = False
+        (run_dir / "run.yaml").write_text(yaml.safe_dump(uncleaned, sort_keys=False))
+        with self.assertRaises(SystemExit) as ctx:
+            publish_report.publish(run_dir)
+        self.assertIn("ram_stage.cleaned is false", str(ctx.exception))
 
     def test_record_run_over_8gib_budget_fails_closed_restores_and_cleans_ram(self):
         ram_root = self.root / "bench-ram"
