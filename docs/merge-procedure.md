@@ -10,6 +10,15 @@ A merge moves the measured library's `main` to a revision that has already been 
 revision*. A merge is not an adoption claim about cells nobody measured, and it is not the moment to
 prove the suite is clean.
 
+## Promises made in the owner's name
+
+Whenever a lead or worker promises work on an issue or PR in the owner's name —
+「こちらでやります」「測ります」「引き継ぎます」, or “I'll take this”, “we will measure this”,
+“handing this over” — they must create a ledger step in the **same turn**. The step's notes
+must contain the exact promised wording and the deadline; an issue/PR comment alone is not a step.
+
+Example step notes: promise: “We will measure this”; deadline: `2026-12-15 18:00 JST`.
+
 ## Preconditions
 
 1. **The branch is a descendant of `main`.** If it is not, rebase first; never merge a branch whose
