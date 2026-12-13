@@ -155,13 +155,18 @@ def resolve_ram_root(
     nor hardware profile declares `quiet_cell.ram_root`, this fails closed.
     """
     source_env = os.environ if env is None else env
-    raw = str(ram_root).strip() if ram_root is not None else ""
-    if not raw:
+    if ram_root is not None:
+        raw = str(ram_root).strip()
+        if not raw:
+            raise RamBudgetError(
+                "RAM stage root must not be empty; refusing to fall back to disk"
+            )
+    else:
         raw = (source_env.get("CAMPAIGN_BENCH_RAM_ROOT") or "").strip()
-    if not raw:
-        prof = load_profile(profile, env=source_env)
-        cfg = profile_quiet_config(prof)
-        raw = str(cfg.get("ram_root") or "").strip()
+        if not raw:
+            prof = load_profile(profile, env=source_env)
+            cfg = profile_quiet_config(prof)
+            raw = str(cfg.get("ram_root") or "").strip()
     if not raw:
         raise RamBudgetError(
             "RAM stage root is not configured: pass --ram-root, set CAMPAIGN_BENCH_RAM_ROOT, "
@@ -178,6 +183,10 @@ def resolve_max_bytes(
 ) -> int:
     """Resolve the RAM stage byte ceiling (explicit -> env -> profile -> 8 GiB)."""
     if max_bytes is not None:
+        if isinstance(max_bytes, bool):
+            raise RamBudgetError(
+                f"invalid max_bytes={max_bytes!r}: expected positive integer"
+            )
         limit = int(max_bytes)
     else:
         source_env = os.environ if env is None else env
@@ -306,8 +315,11 @@ def filesystem_type(
     Fails closed with `RamBudgetError` whenever the path cannot be resolved, the mount
     table cannot be read, or no mount entry covers `path`.
     """
+    path_text = str(path).strip()
+    if not path_text:
+        raise RamBudgetError("RAM stage path must not be empty; refusing to fall back to disk")
     try:
-        target = pathlib.Path(path).resolve(strict=True)
+        target = pathlib.Path(path_text).resolve(strict=True)
     except OSError as exc:
         raise RamBudgetError(
             f"cannot resolve RAM stage path {path}: {exc}; refusing to fall back to disk"
@@ -372,21 +384,20 @@ def check_ram_budget(
     an unresolvable filesystem type, an exhausted tmpfs, or staged outputs exceeding
     `max_bytes` raises `RamBudgetError`.
     """
-    if max_bytes <= 0:
+    if isinstance(max_bytes, bool) or max_bytes <= 0:
         raise RamBudgetError(f"RAM budget max_bytes must be positive, got {max_bytes}")
-    if required_free_bytes < 0:
+    if isinstance(required_free_bytes, bool) or required_free_bytes < 0:
         raise RamBudgetError(
             f"RAM budget required_free_bytes must be non-negative, got {required_free_bytes}"
         )
-    root = pathlib.Path(ram_root)
+    root_text = str(ram_root).strip()
+    if not root_text:
+        raise RamBudgetError("RAM stage root must not be empty; refusing to fall back to disk")
+    root = pathlib.Path(root_text)
     if not root.exists() or not root.is_dir():
         raise RamBudgetError(
             f"RAM stage root {root} does not exist or is not a directory; "
             f"refusing to fall back to disk"
-        )
-    if not os.access(root, os.W_OK | os.X_OK):
-        raise RamBudgetError(
-            f"RAM stage root {root} is not writable; refusing to fall back to disk"
         )
     try:
         detected_fs = fs_type(root)
@@ -405,6 +416,10 @@ def check_ram_budget(
         raise RamBudgetError(
             f"RAM stage root {root} is on filesystem {detected_fs!r}, not tmpfs; "
             f"refusing to fall back to disk"
+        )
+    if not os.access(root, os.W_OK | os.X_OK):
+        raise RamBudgetError(
+            f"RAM stage root {root} is not writable; refusing to fall back to disk"
         )
     try:
         st = statvfs(root)
@@ -430,6 +445,31 @@ def check_ram_budget(
                     f"RAM stage {stage_dir} resolves outside RAM root {root}; "
                     f"refusing to fall back to disk"
                 )
+            ancestor = resolved_stage.parent
+            while ancestor != resolved_root and ancestor.is_relative_to(resolved_root):
+                if ancestor.exists():
+                    try:
+                        anc_fs = fs_type(ancestor)
+                    except RamBudgetError:
+                        raise
+                    except OSError as exc:
+                        raise RamBudgetError(
+                            f"cannot determine filesystem type of RAM stage ancestor {ancestor}: {exc}; "
+                            f"refusing to fall back to disk"
+                        ) from exc
+                    anc_fs = anc_fs.strip() if isinstance(anc_fs, str) else ""
+                    if not anc_fs:
+                        raise RamBudgetError(
+                            f"cannot determine filesystem type of RAM stage ancestor {ancestor}; "
+                            f"refusing to fall back to disk"
+                        )
+                    if anc_fs != "tmpfs":
+                        raise RamBudgetError(
+                            f"RAM stage {stage_dir} sits under {ancestor} on filesystem {anc_fs!r}, "
+                            f"not tmpfs; refusing to fall back to disk"
+                        )
+                    break
+                ancestor = ancestor.parent
             stage_bytes = 0
         except OSError as exc:
             raise RamBudgetError(
@@ -540,18 +580,30 @@ def cleanup_stage_dir(
     ram_root: str | pathlib.Path,
 ) -> bool:
     """Remove `<ram_root>/<job_id>` only and verify its absence."""
-    root = pathlib.Path(ram_root).resolve()
-    target = pathlib.Path(stage_dir).resolve()
-    if target == root or target.parent != root:
+    root_text = str(ram_root).strip()
+    stage_text = str(stage_dir).strip()
+    if not root_text or not stage_text:
+        raise QuietCellError("refusing to clean RAM stage with empty ram_root or stage_dir")
+    root = pathlib.Path(root_text).resolve()
+    raw_target = pathlib.Path(stage_text)
+    if not raw_target.name or raw_target.name in (".", ".."):
         raise QuietCellError(
-            f"refusing to remove {target}: must be a direct child of RAM root {root}"
+            f"refusing to remove {raw_target}: must be a direct child of RAM root {root}"
         )
+    parent = raw_target.parent.resolve()
+    if parent != root:
+        raise QuietCellError(
+            f"refusing to remove {raw_target}: must be a direct child of RAM root {root}"
+        )
+    target = parent / raw_target.name
     try:
-        os.lstat(target)
+        st = os.lstat(target)
     except FileNotFoundError:
         return False
     except OSError as exc:
         raise QuietCellError(f"cannot inspect RAM stage {target}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise QuietCellError(f"refusing to remove symlink RAM stage {target}")
     shutil.rmtree(target)
     try:
         os.lstat(target)
@@ -581,6 +633,8 @@ def includes_16t(threads: str | list[int] | tuple[int, ...] | None) -> bool:
 
 def validate_units(units) -> tuple[str, ...]:
     """Validate user systemd unit names, explicitly forbidding system units."""
+    if isinstance(units, (str, bytes)):
+        raise ValueError("systemd units must be a sequence of unit names, not a string")
     cleaned: list[str] = []
     for raw in units:
         unit = str(raw).strip()

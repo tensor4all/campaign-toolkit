@@ -312,7 +312,7 @@ _cleanup_stage() {
             --ram-root "$RAM_ROOT" \
             --stage-dir "$STAGE_ROOT" || true
     fi
-    if [[ ! -e "$STAGE_ROOT" ]]; then
+    if [[ ! -e "$STAGE_ROOT" && ! -L "$STAGE_ROOT" ]]; then
         STAGE_CLEANED=1
     else
         STAGE_CLEANED=0

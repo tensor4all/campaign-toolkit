@@ -351,6 +351,36 @@ class QuietCellUnitTest(unittest.TestCase):
                 fs_type=lambda p: quiet_cell.filesystem_type(p, mounts_file=mounts_nested),
             )
         self.assertIn("not tmpfs", str(nested_ctx.exception))
+        # Even a not-yet-created stage_dir under a nested non-tmpfs submount must fail closed.
+        with self.assertRaises(quiet_cell.RamBudgetError) as nested_child_ctx:
+            quiet_cell.check_ram_budget(
+                sub_ram,
+                nested_stage / "job1",
+                max_bytes=4096,
+                fs_type=lambda p: quiet_cell.filesystem_type(p, mounts_file=mounts_nested),
+            )
+        self.assertIn("not tmpfs", str(nested_child_ctx.exception))
+        # Empty/whitespace ram_root must never resolve to CWD (even when CWD is on tmpfs).
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.filesystem_type("   ")
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.check_ram_budget("   ", max_bytes=4096)
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.resolve_ram_root(
+                "   ",
+                profile="evo2-zen5-16c",
+                env={"CAMPAIGN_BENCH_RAM_ROOT": str(self.ram_root)},
+            )
+        # Unwritable non-tmpfs mountpoint still reports the clear "not tmpfs" root cause.
+        if os.geteuid() != 0 and plain_fs != "tmpfs":
+            ro_plain = self.root / "ro-plain-mountpoint"
+            ro_plain.mkdir()
+            ro_plain.chmod(0o555)
+            self.addCleanup(lambda: ro_plain.chmod(0o755) if ro_plain.exists() else None)
+            with self.assertRaises(quiet_cell.RamBudgetError) as ro_ctx:
+                quiet_cell.check_ram_budget(ro_plain, max_bytes=4096)
+            self.assertIn("not tmpfs", str(ro_ctx.exception))
+            ro_plain.chmod(0o755)
         with self.assertRaises(quiet_cell.RamBudgetError):
             quiet_cell.check_ram_budget(self.ram_root, max_bytes=4096, required_free_bytes=-1)
 
@@ -378,7 +408,16 @@ class QuietCellUnitTest(unittest.TestCase):
         self.assertEqual((dest / "run0-small-16t.csv").read_text(), "col1,col2\n1,2\n")
         self.assertEqual((dest / "nested" / "note.txt").read_text(), "ok\n")
 
-        # Refuses to remove the ram_root itself or a directory outside ram_root.
+        # Refuses empty paths, symlinks, the ram_root itself, or a directory outside ram_root.
+        with self.assertRaises(quiet_cell.QuietCellError):
+            quiet_cell.cleanup_stage_dir("", ram_root=self.ram_root)
+        with self.assertRaises(quiet_cell.QuietCellError):
+            quiet_cell.cleanup_stage_dir(stage, ram_root="")
+        broken_clean = self.ram_root / "broken-clean-link"
+        broken_clean.symlink_to(self.ram_root / "missing-target")
+        with self.assertRaises(quiet_cell.QuietCellError):
+            quiet_cell.cleanup_stage_dir(broken_clean, ram_root=self.ram_root)
+        broken_clean.unlink()
         with self.assertRaises(quiet_cell.QuietCellError):
             quiet_cell.cleanup_stage_dir(self.ram_root, ram_root=self.ram_root)
         with self.assertRaises(quiet_cell.QuietCellError):
@@ -1015,6 +1054,18 @@ class QuietCellUnitTest(unittest.TestCase):
             quiet_cell.load_profile("   ", env={})
         with self.assertRaises(quiet_cell.RamBudgetError):
             quiet_cell.resolve_max_bytes(profile={"quiet_cell": {"max_bytes": "not-an-int"}}, env={})
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.resolve_max_bytes(max_bytes=True, env={})
+        with self.assertRaises(ValueError):
+            quiet_cell.validate_units("kache.service")
+        res_empty_root = quiet_cell.verify_restored_state(
+            job_id="j1",
+            ram_root="   ",
+            profile="evo2-zen5-16c",
+            systemctl=str(ctl_bin),
+            env={"CAMPAIGN_BENCH_RAM_ROOT": str(self.ram_root)},
+        )
+        self.assertFalse(res_empty_root["ok"])
 
 
 class BenchRamShellTest(unittest.TestCase):
