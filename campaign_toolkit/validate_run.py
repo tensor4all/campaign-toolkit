@@ -555,12 +555,14 @@ def _quiet_cell_record_errors(record, prefix="quiet_cell"):
         stop_status = entry.get("stop_status")
         if stop_status not in ("stopped", "failed", "skipped"):
             errors.append(f"{prefix}.services[{label}] has invalid stop_status {stop_status!r}")
-        if stop_status == "failed" and not (entry.get("stop_error") or "").strip():
+        stop_err = entry.get("stop_error")
+        if stop_status == "failed" and (not isinstance(stop_err, str) or not stop_err.strip()):
             errors.append(f"{prefix}.services[{label}] says stop_status 'failed' without stop_error")
         restore_status = entry.get("restore_status")
         if restore_status not in ("restored", "failed", "not_attempted"):
             errors.append(f"{prefix}.services[{label}] has invalid restore_status {restore_status!r}")
-        if restore_status == "failed" and not (entry.get("restore_error") or "").strip():
+        restore_err = entry.get("restore_error")
+        if restore_status == "failed" and (not isinstance(restore_err, str) or not restore_err.strip()):
             errors.append(f"{prefix}.services[{label}] says restore_status 'failed' without restore_error")
         restore_verified = entry.get("restore_verified")
         if not isinstance(restore_verified, bool):
@@ -625,6 +627,13 @@ def _quiet_cell_record_errors(record, prefix="quiet_cell"):
                 f"{prefix}.ram_stage.copied_to is {ram.get('copied_to')!r} despite nonzero "
                 f"cell_exit_code {exit_code}; failed/killed/refused cells must not copy results"
             )
+    if outcome is not None and outcome not in ("accepted", "failed", "killed", "refused"):
+        errors.append(f"{prefix}.cell_outcome has invalid value {outcome!r}")
+    if outcome == "accepted" and accepted is not True:
+        errors.append(
+            f"{prefix}.accepted is {accepted!r} despite cell_outcome 'accepted'; "
+            f"expected accepted: true"
+        )
     if outcome in ("failed", "killed", "refused") and accepted is not False:
         errors.append(
             f"{prefix}.accepted is {accepted!r} despite cell_outcome {outcome!r}; "
@@ -632,6 +641,8 @@ def _quiet_cell_record_errors(record, prefix="quiet_cell"):
         )
     if restored_ok is False and accepted is True:
         errors.append(f"{prefix}.accepted is true despite restored_ok: false")
+    if ram.get("enabled") is True and ram.get("cleaned") is False and accepted is True:
+        errors.append(f"{prefix}.accepted is true despite ram_stage.cleaned: false")
     return errors
 
 

@@ -625,12 +625,18 @@ def parse_threads_spec(spec: str | list[int] | tuple[int, ...] | None) -> list[i
     if isinstance(spec, (list, tuple, set)):
         values: list[int] = []
         for item in spec:
-            if isinstance(item, bool):
+            if isinstance(item, (bool, float)):
                 raise ValueError(f"invalid thread count {item!r}: expected positive integer")
-            try:
-                val = int(item)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"invalid thread count {item!r}: expected positive integer") from exc
+            if isinstance(item, str):
+                tok = item.strip()
+                if not re.fullmatch(r"[0-9]+", tok):
+                    raise ValueError(f"invalid thread count {item!r}: expected positive integer")
+                val = int(tok)
+            else:
+                try:
+                    val = int(item)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"invalid thread count {item!r}: expected positive integer") from exc
             if val <= 0:
                 raise ValueError(f"invalid thread count {item!r}: expected positive integer")
             values.append(val)
@@ -870,10 +876,21 @@ def verify_restored_state(
             try:
                 if qpath.is_dir():
                     record = read_sidecar(qpath)
-                    if record is None and (qpath / "run.yaml").is_file():
+                    manifest_record = None
+                    if (qpath / "run.yaml").is_file():
                         loaded = yaml.safe_load((qpath / "run.yaml").read_text())
-                        if isinstance(loaded, dict):
-                            record = loaded.get("quiet_cell")
+                        if isinstance(loaded, dict) and "quiet_cell" in loaded:
+                            manifest_record = loaded.get("quiet_cell")
+                    if record is None:
+                        if manifest_record is not None:
+                            problems.append(
+                                f"missing {QUIET_SIDECAR_NAME} sidecar in {qpath}"
+                            )
+                            record = manifest_record if isinstance(manifest_record, dict) else None
+                    elif manifest_record is not None and manifest_record != record:
+                        problems.append(
+                            f"{QUIET_SIDECAR_NAME} disagrees with run.yaml quiet_cell in {qpath}"
+                        )
                 elif qpath.is_file():
                     if qpath.suffix == ".json":
                         record = json.loads(qpath.read_text())

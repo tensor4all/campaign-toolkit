@@ -101,7 +101,7 @@ ORIG_DEFAULT_MOUNTS_FILE = quiet_cell.DEFAULT_MOUNTS_FILE
 
 def install_fake_mounts(testcase: unittest.TestCase) -> pathlib.Path:
     """Install a deterministic synthetic mounts table in `testcase.root` for in-process and subprocess runs."""
-    mounts_file = testcase.root / "fake-mounts"
+    mounts_file = testcase.root / "_test_mounts"
     mounts_file.write_text("/dev/fake0 / ext4 rw,relatime 0 0\n")
     site_dir = testcase.root / "_test_site"
     site_dir.mkdir(exist_ok=True)
@@ -348,22 +348,28 @@ class QuietCellUnitTest(unittest.TestCase):
 
         # 3. stage_dir symlink, empty stage_dir, stage_dir outside ram_root (existing or not),
         # nested non-tmpfs mount at stage_dir, or negative required_free_bytes fails closed.
+        self.assertEqual(quiet_cell.filesystem_type(self.ram_root), "tmpfs")
         outside_stage = self.root / "outside-stage"
         outside_stage.mkdir()
-        with self.assertRaises(quiet_cell.RamBudgetError):
+        with self.assertRaises(quiet_cell.RamBudgetError) as outside_ctx:
             quiet_cell.check_ram_budget(self.ram_root, outside_stage, max_bytes=4096)
-        with self.assertRaises(quiet_cell.RamBudgetError):
+        self.assertIn("outside RAM root", str(outside_ctx.exception))
+        with self.assertRaises(quiet_cell.RamBudgetError) as outside_missing_ctx:
             quiet_cell.check_ram_budget(self.ram_root, self.root / "nonexistent-outside", max_bytes=4096)
-        with self.assertRaises(quiet_cell.RamBudgetError):
+        self.assertIn("outside RAM root", str(outside_missing_ctx.exception))
+        with self.assertRaises(quiet_cell.RamBudgetError) as empty_stage_ctx:
             quiet_cell.check_ram_budget(self.ram_root, "   ", max_bytes=4096)
+        self.assertIn("stage_dir must not be empty", str(empty_stage_ctx.exception))
         link_stage = self.ram_root / "link-stage"
         link_stage.symlink_to(outside_stage)
-        with self.assertRaises(quiet_cell.RamBudgetError):
+        with self.assertRaises(quiet_cell.RamBudgetError) as symlink_ctx:
             quiet_cell.check_ram_budget(self.ram_root, link_stage, max_bytes=4096)
+        self.assertIn("must not be a symlink", str(symlink_ctx.exception))
         broken_link_stage = self.ram_root / "broken-stage"
         broken_link_stage.symlink_to(self.root / "missing-target")
-        with self.assertRaises(quiet_cell.RamBudgetError):
+        with self.assertRaises(quiet_cell.RamBudgetError) as broken_symlink_ctx:
             quiet_cell.check_ram_budget(self.ram_root, broken_link_stage, max_bytes=4096)
+        self.assertIn("must not be a symlink", str(broken_symlink_ctx.exception))
         nested_stage = sub_ram / "nested-disk"
         nested_stage.mkdir()
         mounts_nested = self.root / "fake-mounts-nested"
@@ -410,8 +416,9 @@ class QuietCellUnitTest(unittest.TestCase):
                 quiet_cell.check_ram_budget(ro_plain, max_bytes=4096)
         self.assertIn("not tmpfs", str(ro_ctx.exception))
         ro_plain.chmod(0o755)
-        with self.assertRaises(quiet_cell.RamBudgetError):
+        with self.assertRaises(quiet_cell.RamBudgetError) as neg_free_ctx:
             quiet_cell.check_ram_budget(self.ram_root, max_bytes=4096, required_free_bytes=-1)
+        self.assertIn("required_free_bytes must be non-negative", str(neg_free_ctx.exception))
 
         # 4. Unreadable subdirectory inside stage_dir must fail closed rather than undercounting 0.
         unreadable_stage = self.ram_root / "unreadable-stage"
@@ -421,8 +428,9 @@ class QuietCellUnitTest(unittest.TestCase):
         if os.geteuid() != 0:
             secret.chmod(0o000)
             self.addCleanup(lambda: secret.chmod(0o700) if secret.exists() else None)
-            with self.assertRaises(quiet_cell.RamBudgetError):
+            with self.assertRaises(quiet_cell.RamBudgetError) as unread_ctx:
                 quiet_cell.check_ram_budget(self.ram_root, unreadable_stage, max_bytes=4096)
+            self.assertIn("cannot measure RAM stage size", str(unread_ctx.exception))
             secret.chmod(0o700)
         else:
             def _fail_walk(_root, followlinks=False, onerror=None):
@@ -431,8 +439,9 @@ class QuietCellUnitTest(unittest.TestCase):
                 return iter(())
 
             with mock.patch.object(os, "walk", side_effect=_fail_walk):
-                with self.assertRaises(quiet_cell.RamBudgetError):
+                with self.assertRaises(quiet_cell.RamBudgetError) as unread_ctx:
                     quiet_cell.check_ram_budget(self.ram_root, unreadable_stage, max_bytes=4096)
+            self.assertIn("cannot measure RAM stage size", str(unread_ctx.exception))
 
     def test_copy_stage_and_guarded_cleanup(self):
         stage = self.ram_root / "job7"
@@ -613,7 +622,7 @@ class QuietCellUnitTest(unittest.TestCase):
         self.assertFalse(quiet_cell.includes_16t([1, 4, 8]))
         self.assertFalse(quiet_cell.includes_16t(None))
 
-        for bad in ("", "   ", "abc", "1,foo,16", "1,,16", ",16", "16,", ",", "0", "-16", "+16", "1.5", [True], [0], [-4]):
+        for bad in ("", "   ", "abc", "1,foo,16", "1,,16", ",16", "16,", ",", "0", "-16", "+16", "1.5", [True], [16.5], ["16.5"], [0], [-4]):
             with self.assertRaises(ValueError, msg=f"accepted malformed threads {bad!r}"):
                 quiet_cell.parse_threads_spec(bad)
             with self.assertRaises(ValueError, msg=f"includes_16t accepted malformed threads {bad!r}"):
@@ -3060,7 +3069,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
                 publish_report.publish(run_dir)
             self.assertIn("non-accepted quiet_cell", str(ctx.exception))
 
-        # 4. Missing quiet.json sidecar when run.yaml has quiet_cell fails both validate and publish.
+        # 4. Missing quiet.json sidecar when run.yaml has quiet_cell fails validate, publish, and verify.
         reset()
         (run_dir / "quiet.json").unlink()
         self.assertTrue(
@@ -3069,8 +3078,18 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             publish_report.publish(run_dir)
         self.assertIn("quiet.json is missing", str(ctx.exception))
+        ver_missing = quiet_cell.verify_restored_state(
+            quiet_json=run_dir,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(ver_missing["ok"])
+        self.assertTrue(
+            any("missing quiet.json" in p for p in ver_missing["problems"]),
+            ver_missing["problems"],
+        )
 
-        # 5. Sidecar-only incomplete/empty/corrupt quiet.json fails both validate and publish.
+        # 5. Sidecar-only incomplete/empty/corrupt/invalid quiet.json fails both validate and publish.
         for label, payload in (
             ("empty-object", "{}\n"),
             ("non-object", "[]\n"),
@@ -3078,6 +3097,11 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
             ("missing-stage-dir", json.dumps({
                 **orig_qc,
                 "ram_stage": {**orig_qc["ram_stage"], "stage_dir": ""},
+            })),
+            ("invalid-outcome", json.dumps({**orig_qc, "cell_outcome": "bogus"})),
+            ("accepted-uncleaned", json.dumps({
+                **orig_qc,
+                "ram_stage": {**orig_qc["ram_stage"], "cleaned": False},
             })),
         ):
             with self.subTest(sidecar_case=label):
@@ -3090,7 +3114,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     publish_report.publish(run_dir)
 
-        # 6. Mismatched quiet.json vs run.yaml quiet_cell fails both validate and publish.
+        # 6. Mismatched quiet.json vs run.yaml quiet_cell fails validate, publish, and verify.
         reset()
         mismatched = json.loads(json.dumps(orig_qc))
         mismatched["job_id"] = "different-job"
@@ -3101,6 +3125,16 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             publish_report.publish(run_dir)
         self.assertIn("disagrees", str(ctx.exception))
+        ver_mismatch = quiet_cell.verify_restored_state(
+            quiet_json=run_dir,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(ver_mismatch["ok"])
+        self.assertTrue(
+            any("disagrees" in p for p in ver_mismatch["problems"]),
+            ver_mismatch["problems"],
+        )
 
 
 if __name__ == "__main__":
