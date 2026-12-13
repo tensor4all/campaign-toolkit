@@ -20,9 +20,10 @@ Three invariants live here in one place so every campaign shares the same behavi
    `quiet_cell.user_units`) are stopped via `systemctl --user stop` before
    measurement and unconditionally restored via `systemctl --user start`
    afterwards on every exit path — normal exit, failed cell, killed cell
-   (`SIGKILL`/`SIGTERM`/`SIGINT`), exit 74/75 refusal, exception, or Slurm
-   timeout. System units `containerd` and `tailscaled` are explicitly forbidden
-   and never touched. After `start`, each unit is verified with
+   (child `SIGKILL`, wrapper `SIGTERM`/`SIGINT`), exit 74/75 refusal, exception,
+   or Slurm timeout with sufficient teardown time. Killing the wrapper with
+   SIGKILL cannot run restoration. System units `containerd` and `tailscaled`
+   are explicitly forbidden and never touched. After `start`, each unit is verified with
    `systemctl --user is-active <unit>`, and a failed cell, killed cell, exit 74,
    any nonzero exit without an accept/discard record, or unverified restoration
    fails closed (never copying staged outputs as a silent "measured" result).
@@ -45,6 +46,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 
 import yaml
 
@@ -754,8 +756,13 @@ class QuietCellSession:
         self._stage_created: bool = False
         self._stop_attempted: bool = False
         self._closing: bool = False
+        self._restoring: bool = False
+        self._restore_signal: int | None = None
 
     def _on_signal(self, signum, _frame):
+        if self._restoring:
+            self._restore_signal = self._restore_signal or signum
+            return
         # Never abort in-flight service restoration or RAM cleanup on a duplicate signal.
         if self._closing:
             return
@@ -836,7 +843,14 @@ class QuietCellSession:
         """Restore and verify stopped user services now (idempotent; also called on exit)."""
         if self.controller is None:
             return []
-        return self.controller.restore_all()
+        self._restoring = True
+        try:
+            records = self.controller.restore_all()
+        finally:
+            self._restoring = False
+        if self._restore_signal is not None and not self._closing:
+            raise SystemExit(128 + self._restore_signal)
+        return records
 
     def restored_ok(self) -> bool:
         """True when services were not managed, or all managed units were restored & verified."""
@@ -1233,14 +1247,28 @@ def _cmd_run(args) -> int:
                 child_env["CAMPAIGN_BENCH_RAM_MAX_BYTES"] = str(session.max_bytes)
             if manage_services:
                 child_env["CAMPAIGN_QUIET_SERVICES_OUTER"] = "1"
+            proc = subprocess.Popen(command, env=child_env, start_new_session=True)
             try:
-                proc = subprocess.run(command, env=child_env, check=False)
-                cmd_rc, cell_outcome = classify_cell_exit(proc.returncode)
+                cmd_rc, cell_outcome = classify_cell_exit(proc.wait())
+                session.restore_services()
             except SystemExit as exc:
                 session._closing = True
                 sig_rc = exc.code if isinstance(exc.code, int) else 143
                 cmd_rc = sig_rc if sig_rc != 0 else 143
                 cell_outcome = "killed"
+                # A departed leader does not mean its descendants have stopped.
+                # Bound teardown of the owned process group before restoring or
+                # removing files that a surviving child might still be writing.
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    time.sleep(1)
+                except ProcessLookupError:
+                    pass
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
             session.restore_services()
             restore_ok = session.restored_ok()
             try:

@@ -988,6 +988,146 @@ class BenchRamShellTest(unittest.TestCase):
         self.assertFalse((self.ram_root / "termdup89").exists())
         self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
 
+    @unittest.skipUnless(sys.platform == "linux", "Slurm process-group teardown uses Linux")
+    def test_cancellation_kills_descendants_even_when_leader_exits(self):
+        for entrypoint in ("shell", "python"):
+            for ignore_term in (False, True):
+                with self.subTest(entrypoint=entrypoint, ignore_term=ignore_term):
+                    case = self.root / f"{entrypoint}-{ignore_term}"
+                    case.mkdir()
+                    ctl, log = make_fake_systemctl(case)
+                    leader = case / "leader"
+                    descendant = case / "descendant"
+                    dest = case / "dest"
+                    qjson = case / "quiet.json"
+                    command = ([str(BENCH_RAM_SH)] if entrypoint == "shell" else
+                               [sys.executable, "-m", "campaign_toolkit.quiet_cell", "run"])
+                    child = (
+                        "import os, pathlib, signal, time\n"
+                        f"pathlib.Path({str(leader)!r}).write_text(str(os.getpid()))\n"
+                        f"signal.signal(signal.SIGTERM, signal.SIG_IGN if {ignore_term!r} else signal.SIG_DFL)\n"
+                        "if os.fork() == 0:\n"
+                        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                        f"    pathlib.Path({str(descendant)!r}).write_text(str(os.getpid()))\n"
+                        "time.sleep(60)\n"
+                    )
+                    proc = subprocess.Popen(
+                        command + ["--job-id", case.name, "--ram-root", str(self.ram_root),
+                                   "--systemctl", str(ctl), "--quiet-services", "--dest", str(dest),
+                                   "--quiet-json", str(qjson), "--", sys.executable, "-c", child],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+                    )
+                    try:
+                        deadline = time.monotonic() + 5
+                        while not descendant.exists() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertTrue(descendant.exists(), "descendant did not start")
+                        proc.send_signal(signal.SIGTERM)
+                        _, err = proc.communicate(timeout=5)
+                        self.assertEqual(proc.returncode, 143, err)
+                        # An orphan can remain a zombie until init reaps it, but
+                        # must no longer execute or write into the removed stage.
+                        status = pathlib.Path(f"/proc/{descendant.read_text()}/stat")
+                        self.assertTrue(not status.exists() or status.read_text().split()[2] == "Z")
+                        self.assertEqual(read_systemctl_log(log), EXPECTED_STOP_RESTORE_VERIFY)
+                        self.assertFalse((self.ram_root / case.name).exists())
+                        self.assertFalse(dest.exists())
+                        record = json.loads(qjson.read_text())
+                        self.assertFalse(record["accepted"])
+                        self.assertEqual(record["cell_outcome"], "killed")
+                        self.assertTrue(record["restored_ok"])
+                    finally:
+                        if leader.exists():
+                            try:
+                                os.killpg(int(leader.read_text()), signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        for pidfile in (descendant, leader):
+                            if pidfile.exists():
+                                try:
+                                    os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.communicate(timeout=5)
+
+    @unittest.skipUnless(sys.platform == "linux", "Slurm process-group teardown uses Linux")
+    def test_cancellation_during_normal_restore_is_latched_and_rejected(self):
+        for entrypoint in ("shell", "python"):
+            with self.subTest(entrypoint=entrypoint):
+                case = self.root / entrypoint
+                case.mkdir()
+                ctl, log = make_fake_systemctl(case)
+                # Synchronize the signal with restoration, without real systemd.
+                started = case / "restoring"
+                release = case / "release"
+                ctl.write_text(ctl.read_text().replace(
+                    "    if action == 'start':\n",
+                    "    if action == 'start':\n"
+                    "        if unit == 'kache.service':\n"
+                    "            import time\n"
+                    f"            pathlib.Path({str(started)!r}).touch()\n"
+                    "            deadline = time.monotonic() + 5\n"
+                    f"            while not pathlib.Path({str(release)!r}).exists() and time.monotonic() < deadline:\n"
+                    "                time.sleep(0.01)\n",
+                ))
+                dest = case / "dest"
+                qjson = case / "quiet.json"
+                descendant = case / "descendant"
+                # Leader exits before restoration; its child still belongs to
+                # the cell and must be stopped if restoration is cancelled.
+                child = (
+                    "import os, pathlib, signal, time\n"
+                    "if os.fork() == 0:\n"
+                    "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                    f"    pathlib.Path({str(descendant)!r}).write_text(str(os.getpid()))\n"
+                    "    time.sleep(60)\n"
+                    "else:\n"
+                    f"    while not pathlib.Path({str(descendant)!r}).exists():\n"
+                    "        time.sleep(0.01)\n"
+                )
+                command = ([str(BENCH_RAM_SH)] if entrypoint == "shell" else
+                           [sys.executable, "-m", "campaign_toolkit.quiet_cell", "run"])
+                proc = subprocess.Popen(
+                    command + ["--job-id", entrypoint, "--ram-root", str(self.ram_root),
+                               "--systemctl", str(ctl), "--quiet-services", "--dest", str(dest),
+                               "--quiet-json", str(qjson), "--", sys.executable, "-c", child],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+                )
+                try:
+                    deadline = time.monotonic() + 5
+                    while not started.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(started.exists(), "restore did not start")
+                    proc.send_signal(signal.SIGTERM)
+                    time.sleep(0.05)
+                    proc.send_signal(signal.SIGTERM)
+                    release.touch()
+                    _, err = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode, 143, err)
+                    status = pathlib.Path(f"/proc/{descendant.read_text()}/stat")
+                    self.assertTrue(not status.exists() or status.read_text().split()[2] == "Z")
+                    self.assertEqual(read_systemctl_log(log), EXPECTED_STOP_RESTORE_VERIFY)
+                    self.assertFalse(dest.exists())
+                    self.assertFalse((self.ram_root / entrypoint).exists())
+                    record = json.loads(qjson.read_text())
+                    self.assertFalse(record["accepted"])
+                    self.assertEqual(record["cell_exit_code"], 143)
+                    self.assertTrue(record["restored_ok"])
+                finally:
+                    release.touch()
+                    if descendant.exists():
+                        try:
+                            os.kill(int(descendant.read_text()), signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.communicate(timeout=5)
+
     def test_over_budget_fails_closed_without_copying_and_cleans_stage(self):
         r = self._run_wrapper(
             [

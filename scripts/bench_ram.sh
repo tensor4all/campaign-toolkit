@@ -24,7 +24,8 @@
 #   - Fails closed if <ram-root> is missing/unwritable or exceeds the byte cap (never falls back to disk).
 #   - Only ever calls `systemctl --user`; never touches system containerd or tailscaled.
 #   - Restores stopped user units, verifies `systemctl --user is-active <unit>`, and removes
-#     <ram-root>/<job-id> on every exit path (normal, failed, killed, exit 74, INT/TERM).
+#     <ram-root>/<job-id> on catchable exits (normal, failed, exit 74, INT/TERM).
+#     Slurm must leave time for teardown; SIGKILL cannot run traps.
 #   - Failed, killed, exit-74, or unverified-restore runs never copy staged outputs to --dest.
 #   - Post-job state can be verified with:
 #       python3 -m campaign_toolkit.quiet_cell verify --profile <name> --job-id <id>
@@ -124,6 +125,7 @@ SERVICES_STOP_OK=1
 SERVICES_RESTORED=0
 RESTORED_OK=1
 CHILD_PID=""
+CANCEL_RC=0
 
 declare -a STOP_STATUSES=()
 declare -a STOP_ERRORS=()
@@ -221,7 +223,11 @@ _restore_user_services() {
     if [[ "$QUIET_SERVICES" -eq 0 || "$SERVICES_STOP_ATTEMPTED" -eq 0 || "$SERVICES_RESTORED" -eq 1 ]]; then
         return 0
     fi
-    SERVICES_RESTORED=1
+    # Latch cancellation without interrupting a start/check or skipping later units.
+    local previous_traps
+    previous_traps=$(trap -p INT TERM)
+    trap 'CANCEL_RC=130' INT
+    trap 'CANCEL_RC=143' TERM
     if [[ ${#STOP_STATUSES[@]} -ne ${#UNITS[@]} ]]; then
         _init_service_arrays
     fi
@@ -253,6 +259,8 @@ _restore_user_services() {
             fi
         fi
     done
+    SERVICES_RESTORED=1
+    eval "$previous_traps"
 }
 
 _build_services_json() {
@@ -352,9 +360,14 @@ _on_signal() {
     local sig=$1 code=$2
     # Ignore duplicate signals while forwarding and running restore/cleanup teardown.
     trap '' INT TERM
-    if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
-        kill "-$sig" "$CHILD_PID" 2>/dev/null || true
+    if [[ -n "$CHILD_PID" ]]; then
+        # The leader may exit while descendants keep writing. Signal the whole
+        # owned session, then bound its grace period even if it ignores TERM.
+        kill "-$sig" -- "-$CHILD_PID" 2>/dev/null || true
+        sleep 1
+        kill -KILL -- "-$CHILD_PID" 2>/dev/null || true
         wait "$CHILD_PID" 2>/dev/null || true
+        CHILD_PID=""
     fi
     _restore_user_services
     local peak
@@ -398,10 +411,9 @@ fi
 
 cmd_rc=0
 if [[ "$SERVICES_STOP_OK" -eq 1 ]]; then
-    "$@" &
+    setsid "$@" &
     CHILD_PID=$!
     wait "$CHILD_PID" || cmd_rc=$?
-    CHILD_PID=""
 else
     echo "ERROR: bench_ram.sh: refusing measurement because user services could not be stopped" >&2
     cmd_rc=3
@@ -409,6 +421,10 @@ fi
 
 # Restore and verify user services immediately after measurement so quiet.json records real state.
 _restore_user_services
+if [[ "$CANCEL_RC" -ne 0 ]]; then
+    _on_signal "$((CANCEL_RC - 128))" "$CANCEL_RC"
+fi
+CHILD_PID=""
 
 cell_outcome="accepted"
 if [[ "$cmd_rc" -gt 128 ]]; then
