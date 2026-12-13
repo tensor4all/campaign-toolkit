@@ -113,7 +113,7 @@ fi
 # Single fail-closed gate for RAM root existence, writability, and byte budget.
 STAGE_ROOT="$RAM_ROOT/$JOB_ID"
 precheck_args=(--ram-root "$RAM_ROOT" --max-bytes "$MAX_BYTES")
-[[ -e "$STAGE_ROOT" ]] && precheck_args+=(--stage-dir "$STAGE_ROOT")
+[[ -e "$STAGE_ROOT" || -L "$STAGE_ROOT" ]] && precheck_args+=(--stage-dir "$STAGE_ROOT")
 "$PYTHON_BIN" -m campaign_toolkit.quiet_cell check-budget "${precheck_args[@]}"
 
 STAGE_OUT="$STAGE_ROOT/out"

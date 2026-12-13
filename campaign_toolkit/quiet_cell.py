@@ -84,12 +84,15 @@ def load_profile(
     if isinstance(profile, dict):
         return profile
     source_env = os.environ if env is None else env
-    spec = profile if profile is not None else (source_env.get("CAMPAIGN_QUIET_PROFILE") or None)
-    if spec is None:
-        return None
-    text = str(spec).strip()
-    if not text:
-        return None
+    if profile is not None:
+        text = str(profile).strip()
+        if not text:
+            raise QuietCellError("profile specification must not be empty")
+    else:
+        raw_env = source_env.get("CAMPAIGN_QUIET_PROFILE")
+        text = str(raw_env).strip() if raw_env is not None else ""
+        if not text:
+            return None
     candidate = pathlib.Path(text)
     if os.sep in text or text.endswith((".yaml", ".yml")) or candidate.is_file():
         if not candidate.is_file():
@@ -189,7 +192,20 @@ def resolve_max_bytes(
         else:
             prof = load_profile(profile, env=source_env)
             cfg = profile_quiet_config(prof)
-            limit = int(cfg["max_bytes"]) if cfg.get("max_bytes") is not None else DEFAULT_MAX_BYTES
+            if cfg.get("max_bytes") is not None:
+                raw_limit = cfg["max_bytes"]
+                if isinstance(raw_limit, bool):
+                    raise RamBudgetError(
+                        f"invalid profile quiet_cell.max_bytes={raw_limit!r}: expected positive integer"
+                    )
+                try:
+                    limit = int(raw_limit)
+                except (TypeError, ValueError) as exc:
+                    raise RamBudgetError(
+                        f"invalid profile quiet_cell.max_bytes={raw_limit!r}: expected positive integer"
+                    ) from exc
+            else:
+                limit = DEFAULT_MAX_BYTES
     if limit <= 0:
         raise RamBudgetError(f"RAM budget max_bytes must be positive, got {limit}")
     return limit
@@ -400,11 +416,20 @@ def check_ram_budget(
     fs_free = int(st.f_bavail) * int(st.f_frsize)
     stage_bytes = 0
     if stage_dir is not None:
-        stage_path = pathlib.Path(stage_dir)
+        stage_text = str(stage_dir).strip()
+        if not stage_text:
+            raise RamBudgetError("stage_dir must not be empty; refusing to fall back to disk")
+        stage_path = pathlib.Path(stage_text)
         resolved_root = root.resolve()
         try:
             stage_st = os.lstat(stage_path)
         except FileNotFoundError:
+            resolved_stage = stage_path.resolve(strict=False)
+            if resolved_stage != resolved_root and not resolved_stage.is_relative_to(resolved_root):
+                raise RamBudgetError(
+                    f"RAM stage {stage_dir} resolves outside RAM root {root}; "
+                    f"refusing to fall back to disk"
+                )
             stage_bytes = 0
         except OSError as exc:
             raise RamBudgetError(
@@ -421,6 +446,27 @@ def check_ram_budget(
                     f"RAM stage {stage_dir} resolves outside RAM root {root}; "
                     f"refusing to fall back to disk"
                 )
+            if resolved_stage != resolved_root:
+                try:
+                    stage_fs = fs_type(resolved_stage)
+                except RamBudgetError:
+                    raise
+                except OSError as exc:
+                    raise RamBudgetError(
+                        f"cannot determine filesystem type of RAM stage {stage_dir}: {exc}; "
+                        f"refusing to fall back to disk"
+                    ) from exc
+                stage_fs = stage_fs.strip() if isinstance(stage_fs, str) else ""
+                if not stage_fs:
+                    raise RamBudgetError(
+                        f"cannot determine filesystem type of RAM stage {stage_dir}; "
+                        f"refusing to fall back to disk"
+                    )
+                if stage_fs != "tmpfs":
+                    raise RamBudgetError(
+                        f"RAM stage {stage_dir} is on filesystem {stage_fs!r}, not tmpfs; "
+                        f"refusing to fall back to disk"
+                    )
             try:
                 stage_bytes = dir_size_bytes(stage_path)
             except OSError as exc:
@@ -732,39 +778,48 @@ def verify_restored_state(
     record: dict | None = None
     record_path: str | None = None
     if quiet_json is not None:
-        qpath = pathlib.Path(quiet_json)
-        record_path = str(qpath)
-        try:
-            if qpath.is_dir():
-                record = read_sidecar(qpath)
-                if record is None and (qpath / "run.yaml").is_file():
-                    loaded = yaml.safe_load((qpath / "run.yaml").read_text())
-                    if isinstance(loaded, dict):
-                        record = loaded.get("quiet_cell")
-            elif qpath.is_file():
-                if qpath.suffix == ".json":
-                    record = json.loads(qpath.read_text())
-                else:
-                    data = yaml.safe_load(qpath.read_text())
-                    if isinstance(data, dict):
-                        record = data.get("quiet_cell") if "quiet_cell" in data else data
-        except (OSError, ValueError, yaml.YAMLError) as exc:
-            problems.append(f"cannot read quiet_cell record at {qpath}: {exc}")
-            record = None
+        qtext = str(quiet_json).strip()
+        if not qtext:
+            problems.append("quiet_json path is empty; cannot verify quiet_cell record")
         else:
-            if not isinstance(record, dict) or not record:
-                problems.append(f"quiet_cell record not found at {qpath}")
+            qpath = pathlib.Path(qtext)
+            record_path = str(qpath)
+            try:
+                if qpath.is_dir():
+                    record = read_sidecar(qpath)
+                    if record is None and (qpath / "run.yaml").is_file():
+                        loaded = yaml.safe_load((qpath / "run.yaml").read_text())
+                        if isinstance(loaded, dict):
+                            record = loaded.get("quiet_cell")
+                elif qpath.is_file():
+                    if qpath.suffix == ".json":
+                        record = json.loads(qpath.read_text())
+                    else:
+                        data = yaml.safe_load(qpath.read_text())
+                        if isinstance(data, dict):
+                            record = data.get("quiet_cell") if "quiet_cell" in data else data
+            except (OSError, ValueError, yaml.YAMLError) as exc:
+                problems.append(f"cannot read quiet_cell record at {qpath}: {exc}")
                 record = None
+            else:
+                if not isinstance(record, dict) or not record:
+                    problems.append(f"quiet_cell record not found at {qpath}")
+                    record = None
         if record is not None:
             raw_ram = record.get("ram_stage")
-            if raw_ram is not None and not isinstance(raw_ram, dict):
+            if not isinstance(raw_ram, dict):
                 problems.append(
-                    f"recorded ram_stage is not a mapping (got {type(raw_ram).__name__})"
+                    f"recorded ram_stage is missing or not a mapping (got {type(raw_ram).__name__})"
                 )
                 ram: dict = {}
             else:
-                ram = raw_ram or {}
-            if ram.get("enabled") and ram.get("cleaned") is not True:
+                ram = raw_ram
+                if not isinstance(ram.get("enabled"), bool):
+                    problems.append(
+                        f"recorded ram_stage.enabled is missing or not a boolean "
+                        f"(got {ram.get('enabled')!r})"
+                    )
+            if ram.get("enabled") is True and ram.get("cleaned") is not True:
                 problems.append("recorded ram_stage.cleaned is false")
             restored_ok_val = record.get("restored_ok")
             if restored_ok_val is False:
@@ -792,13 +847,20 @@ def verify_restored_state(
                 problems.append(
                     f"recorded cell_outcome={rec_outcome!r} without accepted=false"
                 )
+            raw_svc_req = record.get("services_requested")
+            if not isinstance(raw_svc_req, bool):
+                problems.append(
+                    f"recorded services_requested is missing or not a boolean (got {raw_svc_req!r})"
+                )
             raw_services = record.get("services")
-            if raw_services is not None and not isinstance(raw_services, list):
-                problems.append("recorded services is not a list")
+            if not isinstance(raw_services, list):
+                problems.append(
+                    f"recorded services is missing or not a list (got {type(raw_services).__name__})"
+                )
                 rec_services: list = []
             else:
-                rec_services = raw_services or []
-            if record.get("services_requested") is True and not rec_services:
+                rec_services = raw_services
+            if raw_svc_req is True and not rec_services:
                 problems.append("recorded services_requested is true but no services were recorded")
             for entry in rec_services:
                 if not isinstance(entry, dict):
@@ -851,15 +913,14 @@ def verify_restored_state(
         or record_job_id is not None
     )
 
+    explicit_stage_target = job_id is not None or ram_root is not None
     if stage_dir is not None:
         stage_text = str(stage_dir).strip()
         if not stage_text:
             problems.append("stage_dir is empty; cannot verify RAM stage absence")
         else:
             stage_path = pathlib.Path(stage_text)
-    elif record_stage_dir:
-        stage_path = pathlib.Path(record_stage_dir)
-    elif need_stage_resolution:
+    elif explicit_stage_target:
         effective_job_id = (
             job_id
             if job_id is not None
@@ -868,6 +929,22 @@ def verify_restored_state(
         effective_ram_root = (
             ram_root if ram_root is not None else (record_ram.get("ram_root") or None)
         )
+        try:
+            stage_path = resolve_stage_root(
+                effective_job_id,
+                ram_root=effective_ram_root,
+                profile=loaded_profile,
+                env=source_env,
+            )
+        except QuietCellError as exc:
+            problems.append(f"cannot verify RAM stage absence: {exc}")
+    elif record_stage_dir:
+        stage_path = pathlib.Path(record_stage_dir)
+    elif need_stage_resolution:
+        effective_job_id = (
+            env_job_id if env_job_id is not None else record_job_id
+        )
+        effective_ram_root = record_ram.get("ram_root") or None
         try:
             stage_path = resolve_stage_root(
                 effective_job_id,
@@ -892,6 +969,20 @@ def verify_restored_state(
         else:
             stage_absent = False
             problems.append(f"RAM stage directory still exists: {stage_path}")
+
+    if record_stage_dir:
+        rec_stage_path = pathlib.Path(record_stage_dir)
+        if stage_path is None or rec_stage_path != stage_path:
+            try:
+                os.lstat(rec_stage_path)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                problems.append(
+                    f"cannot determine whether recorded RAM stage directory exists at {rec_stage_path}: {exc}"
+                )
+            else:
+                problems.append(f"recorded RAM stage directory still exists: {rec_stage_path}")
 
     unit_list: tuple[str, ...]
     if units:
@@ -1028,7 +1119,7 @@ class QuietCellSession:
                 assert self.ram_root is not None and self.stage_root is not None
                 check_ram_budget(
                     self.ram_root,
-                    self.stage_root if self.stage_root.exists() else None,
+                    self.stage_root,
                     max_bytes=self.max_bytes,
                     statvfs=self.statvfs,
                     fs_type=self.fs_type,

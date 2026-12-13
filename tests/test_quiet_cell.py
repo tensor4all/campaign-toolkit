@@ -317,15 +317,40 @@ class QuietCellUnitTest(unittest.TestCase):
         with self.assertRaises(quiet_cell.RamBudgetError):
             quiet_cell.check_ram_budget(self.ram_root, max_bytes=4096, fs_type=lambda _p: None)
 
-        # 3. stage_dir symlink or stage_dir outside ram_root or negative required_free_bytes fails closed.
+        # 3. stage_dir symlink, empty stage_dir, stage_dir outside ram_root (existing or not),
+        # nested non-tmpfs mount at stage_dir, or negative required_free_bytes fails closed.
         outside_stage = self.root / "outside-stage"
         outside_stage.mkdir()
         with self.assertRaises(quiet_cell.RamBudgetError):
             quiet_cell.check_ram_budget(self.ram_root, outside_stage, max_bytes=4096)
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.check_ram_budget(self.ram_root, self.root / "nonexistent-outside", max_bytes=4096)
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.check_ram_budget(self.ram_root, "   ", max_bytes=4096)
         link_stage = self.ram_root / "link-stage"
         link_stage.symlink_to(outside_stage)
         with self.assertRaises(quiet_cell.RamBudgetError):
             quiet_cell.check_ram_budget(self.ram_root, link_stage, max_bytes=4096)
+        broken_link_stage = self.ram_root / "broken-stage"
+        broken_link_stage.symlink_to(self.root / "missing-target")
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.check_ram_budget(self.ram_root, broken_link_stage, max_bytes=4096)
+        nested_stage = sub_ram / "nested-disk"
+        nested_stage.mkdir()
+        mounts_nested = self.root / "fake-mounts-nested"
+        mounts_nested.write_text(
+            "/dev/sda1 / ext4 rw 0 0\n"
+            f"tmpfs {sub_ram.resolve()} tmpfs rw 0 0\n"
+            f"/dev/sdb1 {nested_stage.resolve()} ext4 rw 0 0\n"
+        )
+        with self.assertRaises(quiet_cell.RamBudgetError) as nested_ctx:
+            quiet_cell.check_ram_budget(
+                sub_ram,
+                nested_stage,
+                max_bytes=4096,
+                fs_type=lambda p: quiet_cell.filesystem_type(p, mounts_file=mounts_nested),
+            )
+        self.assertIn("not tmpfs", str(nested_ctx.exception))
         with self.assertRaises(quiet_cell.RamBudgetError):
             quiet_cell.check_ram_budget(self.ram_root, max_bytes=4096, required_free_bytes=-1)
 
@@ -884,6 +909,15 @@ class QuietCellUnitTest(unittest.TestCase):
                 "restored_ok": True,
                 "services": [],
             })),
+            ("missing-ram-stage-and-services.json", json.dumps({
+                "restored_ok": True,
+            })),
+            ("missing-ram-stage-enabled.json", json.dumps({
+                "ram_stage": {"cleaned": True},
+                "services_requested": False,
+                "restored_ok": True,
+                "services": [],
+            })),
         ):
             bad_file = self.root / name
             bad_file.write_text(body)
@@ -893,6 +927,75 @@ class QuietCellUnitTest(unittest.TestCase):
                 env={},
             )
             self.assertFalse(res_bad["ok"], f"{name} unexpectedly passed verify")
+
+        # 8b. Empty quiet_json path must fail closed rather than resolving to cwd.
+        res_empty_qjson = quiet_cell.verify_restored_state(
+            quiet_json="   ",
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_empty_qjson["ok"])
+
+        # 8c. Explicit --job-id / --ram-root alongside --quiet-json must not be silently shadowed
+        # by quiet.json's stage_dir when the explicit job still exists or cannot be resolved.
+        valid_qjson = self.root / "valid-quiet.json"
+        valid_qjson.write_text(json.dumps({
+            "job_id": "old10",
+            "ram_stage": {
+                "enabled": True,
+                "ram_root": str(self.ram_root),
+                "stage_dir": str(self.ram_root / "old10"),
+                "max_bytes": 4096,
+                "peak_bytes": 0,
+                "copied_to": None,
+                "cleaned": True,
+            },
+            "services_requested": False,
+            "restored_ok": True,
+            "services": [],
+        }))
+        other_leftover = self.ram_root / "new20"
+        other_leftover.mkdir()
+        res_explicit_job = quiet_cell.verify_restored_state(
+            job_id="new20",
+            quiet_json=valid_qjson,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_explicit_job["ok"])
+        self.assertFalse(res_explicit_job["stage_absent"])
+        self.assertTrue(
+            any("new20" in p for p in res_explicit_job["problems"]),
+            res_explicit_job["problems"],
+        )
+        other_leftover.rmdir()
+
+        no_root_qjson = self.root / "no-root-quiet.json"
+        no_root_qjson.write_text(json.dumps({
+            "job_id": "old10",
+            "ram_stage": {
+                "enabled": True,
+                "stage_dir": str(self.ram_root / "old10"),
+                "max_bytes": 4096,
+                "peak_bytes": 0,
+                "copied_to": None,
+                "cleaned": True,
+            },
+            "services_requested": False,
+            "restored_ok": True,
+            "services": [],
+        }))
+        res_unresolvable_explicit = quiet_cell.verify_restored_state(
+            job_id="new20",
+            quiet_json=no_root_qjson,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_unresolvable_explicit["ok"])
+        self.assertTrue(
+            any("RAM stage root is not configured" in p for p in res_unresolvable_explicit["problems"]),
+            res_unresolvable_explicit["problems"],
+        )
 
         # 9. QuietCellSession(enable_ram=False, env={}) must not leak ambient SLURM_JOB_ID.
         with mock.patch.dict(os.environ, {"SLURM_JOB_ID": "leaked999"}, clear=False):
@@ -904,9 +1007,14 @@ class QuietCellUnitTest(unittest.TestCase):
             )
             self.assertIsNone(sess.job_id)
 
-        # 10. profile_quiet_config rejects non-mapping quiet_cell instead of silently returning {}.
+        # 10. profile_quiet_config rejects non-mapping quiet_cell, and explicit empty profile
+        # specification fails closed instead of silently returning None.
         with self.assertRaises(quiet_cell.QuietCellError):
             quiet_cell.profile_quiet_config({"quiet_cell": "invalid"})
+        with self.assertRaises(quiet_cell.QuietCellError):
+            quiet_cell.load_profile("   ", env={})
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.resolve_max_bytes(profile={"quiet_cell": {"max_bytes": "not-an-int"}}, env={})
 
 
 class BenchRamShellTest(unittest.TestCase):
