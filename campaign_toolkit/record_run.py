@@ -1837,9 +1837,12 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             cleaned=False if quiet_session.enable_ram else True,
             external_services=external_services,
             services_requested=manage_services or outer_services,
-            accepted=True if quiet_session.restored_ok() else False,
+            accepted=False if outer_services else quiet_session.restored_ok(),
             cell_exit_code=0,
-            cell_outcome="accepted" if quiet_session.restored_ok() else "failed",
+            cell_outcome=(
+                None if outer_services
+                else ("accepted" if quiet_session.restored_ok() else "failed")
+            ),
         )
         if not quiet_record["restored_ok"] and not outer_services:
             print("ERROR: quiet-cell user service restoration could not be verified; "

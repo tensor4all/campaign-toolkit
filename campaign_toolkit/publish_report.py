@@ -13,7 +13,7 @@ import argparse
 import pathlib
 import sys
 
-from . import descriptor
+from . import descriptor, quiet_cell
 from .campaign import coverage_of, find_suite, load, page_relative, page_source
 
 
@@ -74,6 +74,12 @@ def publish(run_dir):
         sys.exit(f"ERROR: {run_dir}/run.yaml failed cross-implementation verification "
                  f"(verification.ok is false). Nothing published{':' + detail if detail else ''}")
     qc = manifest.get("quiet_cell")
+    if qc is None:
+        try:
+            qc = quiet_cell.read_sidecar(run_dir)
+        except (OSError, ValueError) as exc:
+            sys.exit(f"ERROR: {run_dir}/{quiet_cell.QUIET_SIDECAR_NAME} is unreadable ({exc}). "
+                     f"Nothing published")
     if isinstance(qc, dict):
         qc_exit = qc.get("cell_exit_code")
         qc_outcome = qc.get("cell_outcome")

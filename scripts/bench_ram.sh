@@ -110,11 +110,11 @@ if [[ "$QUIET_SERVICES" -eq 0 && -n "$THREADS_SPEC" ]]; then
 fi
 
 # Single fail-closed gate for RAM root existence, writability, and byte budget.
-"$PYTHON_BIN" -m campaign_toolkit.quiet_cell check-budget \
-    --ram-root "$RAM_ROOT" \
-    --max-bytes "$MAX_BYTES"
-
 STAGE_ROOT="$RAM_ROOT/$JOB_ID"
+precheck_args=(--ram-root "$RAM_ROOT" --max-bytes "$MAX_BYTES")
+[[ -e "$STAGE_ROOT" ]] && precheck_args+=(--stage-dir "$STAGE_ROOT")
+"$PYTHON_BIN" -m campaign_toolkit.quiet_cell check-budget "${precheck_args[@]}"
+
 STAGE_OUT="$STAGE_ROOT/out"
 STAGE_TMP="$STAGE_ROOT/tmp"
 STAGE_CREATED=0
@@ -480,7 +480,7 @@ if [[ "$QUIET_SERVICES" -eq 1 && ${#REGISTERED_RUN_DIRS[@]} -gt 0 ]]; then
             croot=""
         fi
         [[ -n "$rdir" && -d "$rdir" ]] || continue
-        "$PYTHON_BIN" - "$rdir" "$services_json" "$croot" "$STAGE_CLEANED" "$RESTORED_OK" <<'PY'
+        "$PYTHON_BIN" - "$rdir" "$services_json" "$croot" "$STAGE_CLEANED" "$RESTORED_OK" "$cmd_rc" "$cell_outcome" <<'PY'
 import json, os, pathlib, subprocess, sys
 import yaml
 run_dir = pathlib.Path(sys.argv[1])
@@ -488,30 +488,36 @@ services = json.loads(sys.argv[2])
 croot = sys.argv[3]
 cleaned = sys.argv[4] == "1"
 restored_ok = sys.argv[5] == "1"
-qpath = run_dir / "quiet.json"
-if qpath.is_file():
-    rec = json.loads(qpath.read_text())
+cmd_rc = int(sys.argv[6])
+outer_outcome = sys.argv[7]
+
+def finalize(rec):
     rec["services"] = services
     rec["services_requested"] = True
     rec["restored_ok"] = restored_ok
     rec.setdefault("ram_stage", {})["cleaned"] = cleaned
-    if not restored_ok or not cleaned:
+    if cmd_rc != 0:
+        rec["cell_exit_code"] = cmd_rc
+        rec["accepted"] = False
+        rec["cell_outcome"] = outer_outcome if outer_outcome in ("failed", "killed", "refused") else "failed"
+    elif not restored_ok or not cleaned:
         rec["accepted"] = False
         if rec.get("cell_outcome") in (None, "accepted"):
             rec["cell_outcome"] = "failed"
+    elif rec.get("cell_exit_code") in (None, 0) and rec.get("cell_outcome") not in ("failed", "killed", "refused"):
+        rec["accepted"] = True
+        rec["cell_outcome"] = "accepted"
+
+qpath = run_dir / "quiet.json"
+if qpath.is_file():
+    rec = json.loads(qpath.read_text())
+    finalize(rec)
     qpath.write_text(json.dumps(rec, indent=2) + "\n")
 mpath = run_dir / "run.yaml"
 if mpath.is_file():
     manifest = yaml.safe_load(mpath.read_text())
     if isinstance(manifest, dict) and isinstance(manifest.get("quiet_cell"), dict):
-        manifest["quiet_cell"]["services"] = services
-        manifest["quiet_cell"]["services_requested"] = True
-        manifest["quiet_cell"]["restored_ok"] = restored_ok
-        manifest["quiet_cell"].setdefault("ram_stage", {})["cleaned"] = cleaned
-        if not restored_ok or not cleaned:
-            manifest["quiet_cell"]["accepted"] = False
-            if manifest["quiet_cell"].get("cell_outcome") in (None, "accepted"):
-                manifest["quiet_cell"]["cell_outcome"] = "failed"
+        finalize(manifest["quiet_cell"])
         mpath.write_text(yaml.safe_dump(manifest, sort_keys=False))
         if croot and (run_dir / "report.md").is_file():
             subprocess.run(

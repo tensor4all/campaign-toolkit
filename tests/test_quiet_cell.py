@@ -555,6 +555,26 @@ class QuietCellUnitTest(unittest.TestCase):
         self.assertEqual(bad_rec.returncode, 1)
         self.assertIn("restored_ok is false", bad_rec.stderr)
 
+        # 5. quiet.json with nonzero exit and missing discard outcome -> exit 1.
+        no_outcome_qjson = self.root / "no-outcome-quiet.json"
+        rec2 = json.loads(qjson.read_text())
+        rec2["cell_exit_code"] = 74
+        rec2["accepted"] = False
+        rec2["ram_stage"]["copied_to"] = None
+        no_outcome_qjson.write_text(json.dumps(rec2))
+        bad_outcome = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--profile", str(prof_file),
+                "--quiet-json", str(no_outcome_qjson),
+                "--systemctl", str(ctl_bin),
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(bad_outcome.returncode, 1)
+        self.assertIn("cell_outcome", bad_outcome.stderr)
+
 
 class BenchRamShellTest(unittest.TestCase):
     def setUp(self):
@@ -1870,6 +1890,140 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         self.assertFalse((ram_root / "9002").exists())
         self.assertFalse((camp / "data/results").exists())
         self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
+
+    def test_bench_ram_wrapping_record_run_finalizes_manifest_and_fail_closes_on_restore_error(self):
+        ram_root = self.root / "bench-ram"
+        ram_root.mkdir()
+        ctl_bin, ctl_log = make_fake_systemctl(self.root)
+        camp, lib = self._build_fake_16t_campaign(
+            self.root / "campaign/data/results",
+            profile_quiet_cell={
+                "ram_root": str(ram_root),
+                "max_bytes": 10 * 1024 * 1024,
+                "user_units": ["kache.service", "docker.service"],
+            },
+        )
+        prof_yaml = self.root / "outer-profile.yaml"
+        prof_yaml.write_text(yaml.safe_dump({
+            "name": "evo2-fake-16c",
+            "cpu": "Fake Zen5 16C",
+            "logical_cpus": 16,
+            "quiet_cell": {
+                "ram_root": str(ram_root),
+                "max_bytes": 10 * 1024 * 1024,
+                "user_units": ["kache.service", "docker.service"],
+            },
+        }))
+        runner_py = self.root / "run_record.py"
+        runner_py.write_text(
+            "import os, pathlib, sys\n"
+            "from unittest import mock\n"
+            "from campaign_toolkit import record_run\n"
+            "camp, lib = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
+            "with mock.patch.object(record_run, 'online_cpus', return_value=set(range(16))), \\\n"
+            "     mock.patch.object(record_run, 'l3_domain', side_effect=lambda c: set(range(8)) if c < 8 else set(range(8, 16))), \\\n"
+            "     mock.patch.object(record_run, 'require_boost_disabled', return_value=None):\n"
+            "    rc = record_run.main(['evo2-fake-16c', 'tiny', '--checkout', str(lib), '--allow-local-commits', '--no-publish', '--label', 'outer'], root=camp)\n"
+            "sys.exit(rc)\n"
+        )
+
+        # 1. Happy path: bench_ram.sh wraps record_run (outer_services=True); record_run validates
+        # cleanly while restore is pending, and bench_ram.sh finalizes accepted=True & restored_ok=True.
+        ok = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--profile", str(prof_yaml),
+                "--job-id", "outer1",
+                "--threads", "16",
+                "--systemctl", str(ctl_bin),
+                "--python", sys.executable,
+                "--",
+                sys.executable, str(runner_py), str(camp), str(lib),
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertFalse((ram_root / "outer1").exists())
+        self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
+        runs = sorted((camp / "data/results/evo2-fake-16c/tiny").iterdir())
+        self.assertEqual(len(runs), 1)
+        run_dir = runs[0]
+        manifest = yaml.safe_load((run_dir / "run.yaml").read_text())
+        qc = manifest["quiet_cell"]
+        self.assertTrue(qc["restored_ok"])
+        self.assertTrue(qc["accepted"])
+        self.assertEqual(qc["cell_outcome"], "accepted")
+        self.assertTrue(qc["ram_stage"]["cleaned"])
+        self.assertEqual(json.loads((run_dir / "quiet.json").read_text()), qc)
+        self.assertIn("`kache.service` (stopped -> restored, verified active)", (run_dir / "report.md").read_text())
+        descriptor.set_root(camp)
+        self.assertEqual(validate_run.validate(run_dir / "run.yaml", check_git=False), [])
+
+        ver = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--profile", str(prof_yaml),
+                "--job-id", "outer1",
+                "--quiet-json", str(run_dir),
+                "--systemctl", str(ctl_bin),
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(ver.returncode, 0, ver.stderr)
+
+        # 2. Sidecar-only quiet.json failure: even if manifest["quiet_cell"] is absent,
+        # publish_report must still refuse an unaccepted/unrestored quiet.json sidecar.
+        manifest_no_qc = dict(manifest)
+        manifest_no_qc.pop("quiet_cell", None)
+        manifest_no_qc.pop("local_commits_allowed", None)
+        (run_dir / "run.yaml").write_text(yaml.safe_dump(manifest_no_qc, sort_keys=False))
+        bad_sidecar = dict(qc, accepted=False, cell_outcome="failed", restored_ok=False)
+        quiet_cell.write_sidecar(run_dir, bad_sidecar)
+        with self.assertRaises(SystemExit) as ctx:
+            publish_report.publish(run_dir)
+        self.assertIn("quiet_cell", str(ctx.exception))
+
+        # 3. Outer restore failure: bench_ram.sh exits 3 and marks the registered run unaccepted.
+        fail_dir = self.root / "outer-bad-ctl"
+        fail_dir.mkdir()
+        fail_ctl, _ = make_fake_systemctl(fail_dir, post_start_states={"docker.service": "failed"})
+        # Clean previous run dir so fake-harness zero-disk-write check stays green.
+        for old in (camp / "data/results/evo2-fake-16c/tiny").iterdir():
+            for child in sorted(old.rglob("*"), reverse=True):
+                child.unlink() if child.is_file() else child.rmdir()
+            old.rmdir()
+        (camp / "data/results/evo2-fake-16c/tiny").rmdir()
+        (camp / "data/results/evo2-fake-16c").rmdir()
+        (camp / "data/results").rmdir()
+        bad = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--profile", str(prof_yaml),
+                "--job-id", "outer2",
+                "--threads", "16",
+                "--systemctl", str(fail_ctl),
+                "--python", sys.executable,
+                "--",
+                sys.executable, str(runner_py), str(camp), str(lib),
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+        )
+        self.assertEqual(bad.returncode, 3, bad.stderr)
+        self.assertFalse((ram_root / "outer2").exists())
+        runs2 = sorted((camp / "data/results/evo2-fake-16c/tiny").iterdir())
+        self.assertEqual(len(runs2), 1)
+        m2 = yaml.safe_load((runs2[0] / "run.yaml").read_text())
+        self.assertFalse(m2["quiet_cell"]["restored_ok"])
+        self.assertFalse(m2["quiet_cell"]["accepted"])
+        self.assertEqual(m2["quiet_cell"]["cell_outcome"], "failed")
+        m2.pop("local_commits_allowed", None)
+        (runs2[0] / "run.yaml").write_text(yaml.safe_dump(m2, sort_keys=False))
+        with self.assertRaises(SystemExit) as ctx2:
+            publish_report.publish(runs2[0])
+        self.assertIn("quiet_cell", str(ctx2.exception))
 
 
 if __name__ == "__main__":

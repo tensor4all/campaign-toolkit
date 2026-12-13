@@ -612,15 +612,24 @@ def verify_restored_state(
             if record.get("restored_ok") is False:
                 problems.append("recorded quiet_cell.restored_ok is false")
             rec_exit = record.get("cell_exit_code")
+            rec_outcome = record.get("cell_outcome")
             if rec_exit not in (None, 0):
                 if record.get("accepted") is not False:
                     problems.append(
                         f"recorded nonzero cell_exit_code={rec_exit} without accepted=false"
                     )
+                if rec_outcome not in ("failed", "killed", "refused"):
+                    problems.append(
+                        f"recorded nonzero cell_exit_code={rec_exit} with cell_outcome={rec_outcome!r}"
+                    )
                 if ram.get("copied_to") is not None:
                     problems.append(
                         f"recorded nonzero cell_exit_code={rec_exit} with copied_to={ram.get('copied_to')!r}"
                     )
+            if rec_outcome in ("failed", "killed", "refused") and record.get("accepted") is not False:
+                problems.append(
+                    f"recorded cell_outcome={rec_outcome!r} without accepted=false"
+                )
             for entry in record.get("services") or []:
                 unit_name = str(entry.get("unit") or "")
                 if unit_name.lower() in FORBIDDEN_SYSTEM_UNITS:
@@ -1257,13 +1266,15 @@ def _cmd_run(args) -> int:
         return 2
     if record is not None:
         print(format_report_line(record), file=sys.stderr)
+    if budget_err is not None:
+        print(f"ERROR: {budget_err}", file=sys.stderr)
+    if not restore_ok:
+        print("ERROR: quiet-cell user service restoration could not be verified", file=sys.stderr)
     if cmd_rc != 0:
         return cmd_rc
     if budget_err is not None:
-        print(f"ERROR: {budget_err}", file=sys.stderr)
         return 2
     if not restore_ok:
-        print("ERROR: quiet-cell user service restoration could not be verified", file=sys.stderr)
         return 3
     return 0
 
