@@ -189,11 +189,7 @@ _query_systemctl_active() {
         rc=$?
     fi
     state=$(printf '%s\n' "$out" | awk 'NF { print tolower($1); exit }')
-    if [[ "$rc" -eq 0 ]]; then
-        [[ -z "$state" ]] && state="active"
-    else
-        [[ -z "$state" ]] && state="unknown"
-    fi
+    [[ -z "$state" ]] && state="unknown"
     SYSTEMCTL_ACTIVE_RC=$rc
     SYSTEMCTL_ACTIVE_STATE=$state
     SYSTEMCTL_ACTIVE_OUT=$out

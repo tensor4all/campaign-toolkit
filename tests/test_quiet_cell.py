@@ -96,6 +96,33 @@ def read_systemctl_log(log_path: pathlib.Path) -> list[list[str]]:
     return [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
 
 
+def _find_writable_tmpfs() -> pathlib.Path | None:
+    """Return a writable real tmpfs directory (e.g. /dev/shm on Linux) if available."""
+    for candidate in (pathlib.Path("/dev/shm"), pathlib.Path("/tmp")):
+        if not candidate.is_dir() or not os.access(candidate, os.W_OK | os.X_OK):
+            continue
+        try:
+            if quiet_cell.filesystem_type(candidate) == "tmpfs":
+                return candidate
+        except quiet_cell.RamBudgetError:
+            continue
+    return None
+
+
+WRITABLE_TMPFS = _find_writable_tmpfs()
+
+
+def make_test_ram_root(testcase: unittest.TestCase, name: str = "bench-ram") -> pathlib.Path:
+    """Create a temporary RAM root inside a real tmpfs so every test runs the real tmpfs gate."""
+    if WRITABLE_TMPFS is None:
+        testcase.skipTest("requires a writable tmpfs (e.g. /dev/shm on Linux)")
+    tmp = tempfile.TemporaryDirectory(dir=str(WRITABLE_TMPFS), prefix="campaign-toolkit-qc-")
+    testcase.addCleanup(tmp.cleanup)
+    ram_root = pathlib.Path(tmp.name) / name
+    ram_root.mkdir()
+    return ram_root
+
+
 EXPECTED_STOP_RESTORE_VERIFY = [
     ["--user", "stop", "kache.service"],
     ["--user", "stop", "docker.service"],
@@ -111,8 +138,7 @@ class QuietCellUnitTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
-        self.ram_root = self.root / "bench-ram"
-        self.ram_root.mkdir()
+        self.ram_root = make_test_ram_root(self)
 
     def test_no_hardcoded_bench_ram_outside_profile(self):
         # Without --ram-root, CAMPAIGN_BENCH_RAM_ROOT, or profile.quiet_cell.ram_root, fail closed.
@@ -201,6 +227,119 @@ class QuietCellUnitTest(unittest.TestCase):
             quiet_cell.check_ram_budget(
                 self.ram_root, stage, max_bytes=1024 * 1024, required_free_bytes=8192, statvfs=tight_fs
             )
+
+    def test_ram_budget_verifies_tmpfs_and_fails_closed_on_plain_dir_or_unknown_fs(self):
+        # 1. Plain directory on non-tmpfs filesystem fails closed via check_ram_budget and CLI.
+        plain_dir = self.root / "plain-not-tmpfs"
+        plain_dir.mkdir()
+        plain_fs = quiet_cell.filesystem_type(plain_dir)
+        if plain_fs != "tmpfs":
+            with self.assertRaises(quiet_cell.RamBudgetError) as ctx:
+                quiet_cell.check_ram_budget(plain_dir, max_bytes=4096)
+            self.assertIn("not tmpfs", str(ctx.exception))
+            self.assertIn(plain_fs, str(ctx.exception))
+
+            cli = subprocess.run(
+                [
+                    sys.executable, "-m", "campaign_toolkit.quiet_cell", "check-budget",
+                    "--ram-root", str(plain_dir),
+                    "--max-bytes", "4096",
+                ],
+                capture_output=True, text=True,
+                env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            )
+            self.assertEqual(cli.returncode, 2)
+            self.assertIn("not tmpfs", cli.stderr)
+
+            # Symlink inside tmpfs pointing to a non-tmpfs directory must also fail closed.
+            sneaky_link = self.ram_root / "link-to-disk"
+            sneaky_link.symlink_to(plain_dir)
+            with self.assertRaises(quiet_cell.RamBudgetError) as link_ctx:
+                quiet_cell.check_ram_budget(sneaky_link, max_bytes=4096)
+            self.assertIn("not tmpfs", str(link_ctx.exception))
+
+        # 2. Synthetic /proc/mounts parsing: ext4 fails, tmpfs passes, stacked mounts take last,
+        # prefix boundary (/ram2 vs /ram) is respected, octal escapes work, and unreadable/empty
+        # mount tables fail closed instead of silently passing.
+        sub_ram = self.root / "ram"
+        sub_ram2 = self.root / "ram2"
+        spaced = self.root / "ram disk"
+        for d in (sub_ram, sub_ram2, spaced):
+            d.mkdir()
+        escaped_spaced = str(spaced.resolve()).replace(" ", r"\040")
+        mounts = self.root / "fake-mounts"
+        mounts.write_text(
+            "rootfs / rootfs rw 0 0\n"
+            "/dev/nvme0n1p2 / ext4 rw,relatime 0 0\n"
+            f"systemd-1 {sub_ram.resolve()} autofs rw 0 0\n"
+            f"tmpfs {sub_ram.resolve()} tmpfs rw,size=8G 0 0\n"
+            f"tmpfs {escaped_spaced} tmpfs rw,size=8G 0 0\n"
+        )
+        self.assertEqual(quiet_cell.filesystem_type(sub_ram, mounts_file=mounts), "tmpfs")
+        self.assertEqual(quiet_cell.filesystem_type(spaced, mounts_file=mounts), "tmpfs")
+        self.assertEqual(quiet_cell.filesystem_type(sub_ram2, mounts_file=mounts), "ext4")
+        self.assertEqual(quiet_cell.filesystem_type(plain_dir, mounts_file=mounts), "ext4")
+
+        ok = quiet_cell.check_ram_budget(
+            sub_ram,
+            max_bytes=4096,
+            fs_type=lambda p: quiet_cell.filesystem_type(p, mounts_file=mounts),
+        )
+        self.assertEqual(ok["fs_type"], "tmpfs")
+
+        with self.assertRaises(quiet_cell.RamBudgetError) as ext4_ctx:
+            quiet_cell.check_ram_budget(
+                sub_ram2,
+                max_bytes=4096,
+                fs_type=lambda p: quiet_cell.filesystem_type(p, mounts_file=mounts),
+            )
+        self.assertIn("ext4", str(ext4_ctx.exception))
+        self.assertIn("not tmpfs", str(ext4_ctx.exception))
+
+        # Stacked disk mount over tmpfs fails closed (later mount wins).
+        mounts_stacked = self.root / "fake-mounts-stacked"
+        mounts_stacked.write_text(
+            "/dev/sda1 / ext4 rw 0 0\n"
+            f"tmpfs {sub_ram.resolve()} tmpfs rw 0 0\n"
+            f"/dev/sdb1 {sub_ram.resolve()} xfs rw 0 0\n"
+        )
+        self.assertEqual(quiet_cell.filesystem_type(sub_ram, mounts_file=mounts_stacked), "xfs")
+
+        # Missing or empty mounts file, or empty/None fs_type result, must fail closed.
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.filesystem_type(sub_ram, mounts_file=self.root / "no-such-mounts")
+        empty_mounts = self.root / "empty-mounts"
+        empty_mounts.write_text("")
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.filesystem_type(sub_ram, mounts_file=empty_mounts)
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.check_ram_budget(self.ram_root, max_bytes=4096, fs_type=lambda _p: "")
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.check_ram_budget(self.ram_root, max_bytes=4096, fs_type=lambda _p: None)
+
+        # 3. stage_dir symlink or stage_dir outside ram_root or negative required_free_bytes fails closed.
+        outside_stage = self.root / "outside-stage"
+        outside_stage.mkdir()
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.check_ram_budget(self.ram_root, outside_stage, max_bytes=4096)
+        link_stage = self.ram_root / "link-stage"
+        link_stage.symlink_to(outside_stage)
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.check_ram_budget(self.ram_root, link_stage, max_bytes=4096)
+        with self.assertRaises(quiet_cell.RamBudgetError):
+            quiet_cell.check_ram_budget(self.ram_root, max_bytes=4096, required_free_bytes=-1)
+
+        # 4. Unreadable subdirectory inside stage_dir must fail closed rather than undercounting 0.
+        if os.geteuid() != 0:
+            unreadable_stage = self.ram_root / "unreadable-stage"
+            secret = unreadable_stage / "locked"
+            secret.mkdir(parents=True)
+            (secret / "big.bin").write_bytes(b"x" * 1024)
+            secret.chmod(0o000)
+            self.addCleanup(lambda: secret.chmod(0o700) if secret.exists() else None)
+            with self.assertRaises(quiet_cell.RamBudgetError):
+                quiet_cell.check_ram_budget(self.ram_root, unreadable_stage, max_bytes=4096)
+            secret.chmod(0o700)
 
     def test_copy_stage_and_guarded_cleanup(self):
         stage = self.ram_root / "job7"
@@ -575,14 +714,207 @@ class QuietCellUnitTest(unittest.TestCase):
         self.assertEqual(bad_outcome.returncode, 1)
         self.assertIn("cell_outcome", bad_outcome.stderr)
 
+    def test_verify_and_checks_never_silently_pass_when_inputs_cannot_be_resolved(self):
+        ctl_bin, _log = make_fake_systemctl(self.root)
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k not in (
+                "SLURM_JOB_ID",
+                "CAMPAIGN_BENCH_RAM_JOB_ID",
+                "CAMPAIGN_BENCH_RAM_ROOT",
+                "CAMPAIGN_QUIET_PROFILE",
+            )
+        }
+        clean_env["PYTHONPATH"] = str(TOOLKIT)
+
+        # 1. verify --job-id <id> with neither --ram-root nor --profile MUST fail (exit 1),
+        # never silently skipping the stage check while <ram_root>/<job_id> still exists.
+        leftover = self.ram_root / "unres42"
+        leftover.mkdir()
+        res_cli = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--job-id", "unres42",
+                "--systemctl", str(ctl_bin),
+                "--json",
+            ],
+            capture_output=True, text=True, env=clean_env,
+        )
+        self.assertEqual(res_cli.returncode, 1, res_cli.stdout + res_cli.stderr)
+        payload = json.loads(res_cli.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["stage_dir"])
+        self.assertIsNone(payload["stage_absent"])
+        self.assertTrue(
+            any("RAM stage root is not configured" in p for p in payload["problems"]),
+            payload["problems"],
+        )
+        leftover.rmdir()
+
+        # 2. Same via ambient SLURM_JOB_ID or CAMPAIGN_BENCH_RAM_JOB_ID with no ram_root/profile.
+        for env_key in ("SLURM_JOB_ID", "CAMPAIGN_BENCH_RAM_JOB_ID"):
+            res_env = quiet_cell.verify_restored_state(
+                systemctl=str(ctl_bin),
+                env={env_key: "amb77"},
+            )
+            self.assertFalse(res_env["ok"], f"{env_key} silently passed")
+            self.assertTrue(
+                any("RAM stage root is not configured" in p for p in res_env["problems"]),
+                res_env["problems"],
+            )
+
+        # 3. Profile that exists but declares no quiet_cell.ram_root + known job_id -> fails closed.
+        no_ram_prof = self.root / "no-ram-profile.yaml"
+        no_ram_prof.write_text(yaml.safe_dump({
+            "name": "no-ram-host",
+            "cpu": "Fake CPU",
+            "logical_cpus": 16,
+        }))
+        res_prof = quiet_cell.verify_restored_state(
+            job_id="prof42",
+            profile=no_ram_prof,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_prof["ok"])
+        self.assertTrue(
+            any("RAM stage root is not configured" in p for p in res_prof["problems"]),
+            res_prof["problems"],
+        )
+
+        # 4. Explicit --ram-root without job_id / SLURM_JOB_ID / stage_dir -> fails closed.
+        res_no_jid = quiet_cell.verify_restored_state(
+            ram_root=self.ram_root,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_no_jid["ok"])
+        self.assertTrue(
+            any("job id is required" in p for p in res_no_jid["problems"]),
+            res_no_jid["problems"],
+        )
+
+        # 5. Empty stage_dir, broken symlink leftover, or unreadable parent (PermissionError) -> fail closed.
+        res_empty_stage = quiet_cell.verify_restored_state(
+            stage_dir="   ",
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_empty_stage["ok"])
+
+        broken_stage = self.ram_root / "broken-link-job"
+        broken_stage.symlink_to(self.ram_root / "nonexistent-target")
+        res_broken = quiet_cell.verify_restored_state(
+            ram_root=self.ram_root,
+            job_id="broken-link-job",
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_broken["ok"])
+        self.assertFalse(res_broken["stage_absent"])
+        broken_stage.unlink()
+
+        if os.geteuid() != 0:
+            locked_parent = self.ram_root / "locked-parent"
+            locked_parent.mkdir()
+            (locked_parent / "job1").mkdir()
+            locked_parent.chmod(0o000)
+            self.addCleanup(lambda: locked_parent.chmod(0o700) if locked_parent.exists() else None)
+            res_perm = quiet_cell.verify_restored_state(
+                ram_root=locked_parent,
+                job_id="job1",
+                systemctl=str(ctl_bin),
+                env={},
+            )
+            self.assertFalse(res_perm["ok"])
+            self.assertIsNone(res_perm["stage_absent"])
+            self.assertTrue(
+                any("cannot determine whether RAM stage directory exists" in p for p in res_perm["problems"]),
+                res_perm["problems"],
+            )
+            locked_parent.chmod(0o700)
+
+        # 6. query_user_unit_active must NOT treat exit-0 with empty stdout as active.
+        empty_runner = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")  # noqa: E731
+        active_ok, state, detail = quiet_cell.query_user_unit_active(
+            "kache.service", runner=empty_runner, env={}
+        )
+        self.assertFalse(active_ok)
+        self.assertEqual(state, "unknown")
+        self.assertIn("empty output", detail)
+
+        # 7. services_restored_ok must NOT pass when restore_verified is missing/None.
+        unverified_svcs = [{"unit": "kache.service", "restore_status": "restored"}]
+        self.assertFalse(quiet_cell.services_restored_ok(unverified_svcs, services_requested=True))
+        self.assertFalse(
+            quiet_cell.services_restored_ok(
+                [{"unit": "kache.service", "restore_status": "restored", "restore_verified": None}],
+                services_requested=True,
+            )
+        )
+
+        # 8. verify_restored_state with empty/incomplete quiet.json must fail closed.
+        for name, body in (
+            ("empty.json", "{}"),
+            ("invalid.json", "{not-json"),
+            ("missing-restored-ok.json", json.dumps({
+                "job_id": "x1",
+                "ram_stage": {"enabled": False, "cleaned": True},
+                "services_requested": False,
+                "services": [],
+            })),
+            ("missing-restore-verified.json", json.dumps({
+                "job_id": "x2",
+                "ram_stage": {"enabled": False, "cleaned": True},
+                "services_requested": True,
+                "restored_ok": True,
+                "services": [{"unit": "kache.service", "restore_status": "restored"}],
+            })),
+            ("empty-requested-services.json", json.dumps({
+                "job_id": "x3",
+                "ram_stage": {"enabled": False, "cleaned": True},
+                "services_requested": True,
+                "restored_ok": True,
+                "services": [],
+            })),
+            ("enabled-ram-missing-stage-dir.json", json.dumps({
+                "job_id": "x4",
+                "ram_stage": {"enabled": True, "cleaned": True},
+                "services_requested": False,
+                "restored_ok": True,
+                "services": [],
+            })),
+        ):
+            bad_file = self.root / name
+            bad_file.write_text(body)
+            res_bad = quiet_cell.verify_restored_state(
+                quiet_json=bad_file,
+                systemctl=str(ctl_bin),
+                env={},
+            )
+            self.assertFalse(res_bad["ok"], f"{name} unexpectedly passed verify")
+
+        # 9. QuietCellSession(enable_ram=False, env={}) must not leak ambient SLURM_JOB_ID.
+        with mock.patch.dict(os.environ, {"SLURM_JOB_ID": "leaked999"}, clear=False):
+            sess = quiet_cell.QuietCellSession(
+                enable_ram=False,
+                manage_services=False,
+                env={},
+                install_signal_handlers=False,
+            )
+            self.assertIsNone(sess.job_id)
+
+        # 10. profile_quiet_config rejects non-mapping quiet_cell instead of silently returning {}.
+        with self.assertRaises(quiet_cell.QuietCellError):
+            quiet_cell.profile_quiet_config({"quiet_cell": "invalid"})
+
 
 class BenchRamShellTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
-        self.ram_root = self.root / "bench-ram"
-        self.ram_root.mkdir()
+        self.ram_root = make_test_ram_root(self)
         self.dest = self.root / "data/results/cell1"
         self.ctl_bin, self.ctl_log = make_fake_systemctl(self.root)
 
@@ -619,9 +951,23 @@ class BenchRamShellTest(unittest.TestCase):
         self.assertEqual(unconfigured.returncode, 2)
         self.assertIn("RAM stage root is not configured", unconfigured.stderr)
 
+        # Plain non-tmpfs directory must fail closed in bench_ram.sh (child never runs).
+        plain_ram = self.root / "plain-ram"
+        plain_ram.mkdir()
+        if quiet_cell.filesystem_type(plain_ram) != "tmpfs":
+            sentinel = self.root / "plain-child-ran"
+            non_tmpfs = self._run_wrapper(
+                ["--ram-root", str(plain_ram), "--job-id", "plain1", "--quiet-services"],
+                [sys.executable, "-c", f"import pathlib; pathlib.Path({str(sentinel)!r}).touch()"],
+                include_ram_root=False,
+            )
+            self.assertEqual(non_tmpfs.returncode, 2)
+            self.assertIn("not tmpfs", non_tmpfs.stderr)
+            self.assertFalse(sentinel.exists())
+            self.assertEqual(read_systemctl_log(self.ctl_log), [])
+
         # Profile YAML supplies quiet_cell.ram_root, max_bytes, and user_units.
-        prof_ram = self.root / "profile-ram"
-        prof_ram.mkdir()
+        prof_ram = make_test_ram_root(self, "profile-ram")
         prof_yaml = self.root / "evo2-fake.yaml"
         prof_yaml.write_text(yaml.safe_dump({
             "name": "evo2-fake",
@@ -892,6 +1238,35 @@ class BenchRamShellTest(unittest.TestCase):
         py_sidecar = json.loads(py_qjson.read_text())
         self.assertFalse(py_sidecar["accepted"])
         self.assertFalse(py_sidecar["restored_ok"])
+
+        # Case 3: `is-active` exiting 0 with empty stdout must fail closed in bench_ram.sh too.
+        silent_ctl = self.root / "silent-systemctl"
+        silent_ctl.write_text("#!/usr/bin/env bash\nexit 0\n")
+        silent_ctl.chmod(0o755)
+        silent_qjson = self.root / "silent-unverified.json"
+        sh_silent = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--job-id", "silent1",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(silent_ctl),
+                "--python", sys.executable,
+                "--quiet-services",
+                "--dest", str(self.dest),
+                "--quiet-json", str(silent_qjson),
+                "--",
+                sys.executable, "-c",
+                "import os, pathlib; (pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'a.csv').write_text('1\\n')",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(sh_silent.returncode, 3, sh_silent.stderr)
+        self.assertFalse(self.dest.exists())
+        silent_sidecar = json.loads(silent_qjson.read_text())
+        self.assertFalse(silent_sidecar["accepted"])
+        self.assertFalse(silent_sidecar["restored_ok"])
+        self.assertEqual(silent_sidecar["services"][0]["post_state"], "unknown")
+        self.assertFalse(silent_sidecar["services"][0]["restore_verified"])
 
     def test_sigterm_timeout_trap_restores_services_cleans_stage_and_writes_discard_record(self):
         ready_file = self.root / "ready"
@@ -1875,8 +2250,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         return camp, lib
 
     def test_record_run_quiet_cell_16t_ram_stage_services_and_preserves_unobserved_freq(self):
-        ram_root = self.root / "bench-ram"
-        ram_root.mkdir()
+        ram_root = make_test_ram_root(self)
         ctl_bin, ctl_log = make_fake_systemctl(self.root)
         # Declare quiet_cell.ram_root directly in the profile (NO CAMPAIGN_BENCH_RAM_ROOT env!).
         camp, lib = self._build_fake_16t_campaign(
@@ -1956,8 +2330,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         self.assertEqual(validate_run.validate(run_dir / "run.yaml", check_git=False), [])
 
     def test_record_run_exit_74_fails_closed_restores_and_cleans_ram(self):
-        ram_root = self.root / "bench-ram"
-        ram_root.mkdir()
+        ram_root = make_test_ram_root(self)
         ctl_bin, ctl_log = make_fake_systemctl(self.root)
         camp, lib = self._build_fake_16t_campaign(
             self.root / "campaign/data/results",
@@ -1985,8 +2358,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
 
     def test_record_run_unverified_restore_exits_nonzero_and_publish_refuses(self):
-        ram_root = self.root / "bench-ram"
-        ram_root.mkdir()
+        ram_root = make_test_ram_root(self)
         ctl_bin, _ctl_log = make_fake_systemctl(
             self.root,
             post_start_states={"docker.service": "failed"},
@@ -2046,8 +2418,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         self.assertIn("ram_stage.cleaned is false", str(ctx.exception))
 
     def test_record_run_over_8gib_budget_fails_closed_restores_and_cleans_ram(self):
-        ram_root = self.root / "bench-ram"
-        ram_root.mkdir()
+        ram_root = make_test_ram_root(self)
         ctl_bin, ctl_log = make_fake_systemctl(self.root)
         camp, lib = self._build_fake_16t_campaign(self.root / "campaign/data/results")
 
@@ -2073,8 +2444,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
 
     def test_bench_ram_wrapping_record_run_finalizes_manifest_and_fail_closes_on_restore_error(self):
-        ram_root = self.root / "bench-ram"
-        ram_root.mkdir()
+        ram_root = make_test_ram_root(self)
         ctl_bin, ctl_log = make_fake_systemctl(self.root)
         camp, lib = self._build_fake_16t_campaign(
             self.root / "campaign/data/results",

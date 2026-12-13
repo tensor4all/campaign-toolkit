@@ -44,6 +44,7 @@ import pathlib
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -63,6 +64,7 @@ FORBIDDEN_SYSTEM_UNITS = frozenset({
 REFUSAL_EXIT_CODES = frozenset({74, 75})
 QUIET_SIDECAR_NAME = "quiet.json"
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_MOUNT_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 
 
 class QuietCellError(RuntimeError):
@@ -104,10 +106,16 @@ def load_profile(
 
 def profile_quiet_config(profile: dict | None) -> dict:
     """Return the optional `quiet_cell` mapping from a loaded hardware profile."""
-    if not isinstance(profile, dict):
+    if profile is None:
         return {}
+    if not isinstance(profile, dict):
+        raise QuietCellError(f"profile must be a mapping, got {type(profile).__name__}")
     cfg = profile.get("quiet_cell")
-    return dict(cfg) if isinstance(cfg, dict) else {}
+    if cfg is None:
+        return {}
+    if not isinstance(cfg, dict):
+        raise QuietCellError(f"profile quiet_cell must be a mapping, got {type(cfg).__name__}")
+    return dict(cfg)
 
 
 def resolve_job_id(job_id: str | None = None, env: dict[str, str] | None = None) -> str:
@@ -241,12 +249,21 @@ def classify_cell_exit(returncode: int) -> tuple[int, str]:
 def dir_size_bytes(path: str | pathlib.Path) -> int:
     """Total size in bytes of all regular files under `path` (without following symlinks)."""
     root = pathlib.Path(path)
-    if not root.exists():
+    try:
+        root_st = os.lstat(root)
+    except FileNotFoundError:
         return 0
-    if root.is_file() and not root.is_symlink():
-        return root.stat().st_size
+    if stat.S_ISLNK(root_st.st_mode):
+        return 0
+    if stat.S_ISREG(root_st.st_mode):
+        return root_st.st_size
     total = 0
-    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+
+    def _on_walk_error(exc: OSError) -> None:
+        if exc.errno != errno.ENOENT:
+            raise exc
+
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False, onerror=_on_walk_error):
         base = pathlib.Path(dirpath)
         for name in filenames:
             entry = base / name
@@ -254,9 +271,62 @@ def dir_size_bytes(path: str | pathlib.Path) -> int:
                 st = os.lstat(entry)
             except FileNotFoundError:
                 continue
-            if not os.path.islink(entry):
+            if stat.S_ISREG(st.st_mode):
                 total += st.st_size
     return total
+
+
+def _unescape_mount_field(raw: str) -> str:
+    return _MOUNT_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 8)), raw)
+
+
+def filesystem_type(
+    path: str | pathlib.Path,
+    *,
+    mounts_file: str | pathlib.Path = "/proc/mounts",
+) -> str:
+    """Resolve the mounted filesystem type (e.g. `tmpfs`, `ext4`) for `path` via `/proc/mounts`.
+
+    Fails closed with `RamBudgetError` whenever the path cannot be resolved, the mount
+    table cannot be read, or no mount entry covers `path`.
+    """
+    try:
+        target = pathlib.Path(path).resolve(strict=True)
+    except OSError as exc:
+        raise RamBudgetError(
+            f"cannot resolve RAM stage path {path}: {exc}; refusing to fall back to disk"
+        ) from exc
+    try:
+        text = pathlib.Path(mounts_file).read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise RamBudgetError(
+            f"cannot determine filesystem type of {path} from {mounts_file}: {exc}; "
+            f"refusing to fall back to disk"
+        ) from exc
+
+    best_key: tuple[int, int] | None = None
+    best_fstype: str | None = None
+    for idx, line in enumerate(text.splitlines()):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if len(parts) < 3:
+            continue
+        mountpoint = pathlib.Path(_unescape_mount_field(parts[1]))
+        fstype = parts[2]
+        if target == mountpoint or target.is_relative_to(mountpoint):
+            key = (len(mountpoint.parts), idx)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_fstype = fstype
+
+    if not best_fstype:
+        raise RamBudgetError(
+            f"cannot determine filesystem type of {path}: no matching mount in {mounts_file}; "
+            f"refusing to fall back to disk"
+        )
+    return best_fstype
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -278,14 +348,20 @@ def check_ram_budget(
     max_bytes: int = DEFAULT_MAX_BYTES,
     required_free_bytes: int = 0,
     statvfs=os.statvfs,
+    fs_type=filesystem_type,
 ) -> dict:
-    """Single fail-closed gate for RAM root availability and the byte ceiling.
+    """Single fail-closed gate for RAM root tmpfs verification, availability, and the byte ceiling.
 
-    Never falls back to disk: a missing/unwritable RAM root, an exhausted tmpfs,
-    or staged outputs exceeding `max_bytes` raises `RamBudgetError`.
+    Never falls back to disk: a missing/unwritable RAM root, a non-tmpfs directory,
+    an unresolvable filesystem type, an exhausted tmpfs, or staged outputs exceeding
+    `max_bytes` raises `RamBudgetError`.
     """
     if max_bytes <= 0:
         raise RamBudgetError(f"RAM budget max_bytes must be positive, got {max_bytes}")
+    if required_free_bytes < 0:
+        raise RamBudgetError(
+            f"RAM budget required_free_bytes must be non-negative, got {required_free_bytes}"
+        )
     root = pathlib.Path(ram_root)
     if not root.exists() or not root.is_dir():
         raise RamBudgetError(
@@ -297,6 +373,24 @@ def check_ram_budget(
             f"RAM stage root {root} is not writable; refusing to fall back to disk"
         )
     try:
+        detected_fs = fs_type(root)
+    except RamBudgetError:
+        raise
+    except OSError as exc:
+        raise RamBudgetError(
+            f"cannot determine filesystem type of {root}: {exc}; refusing to fall back to disk"
+        ) from exc
+    detected_fs = detected_fs.strip() if isinstance(detected_fs, str) else ""
+    if not detected_fs:
+        raise RamBudgetError(
+            f"cannot determine filesystem type of {root}; refusing to fall back to disk"
+        )
+    if detected_fs != "tmpfs":
+        raise RamBudgetError(
+            f"RAM stage root {root} is on filesystem {detected_fs!r}, not tmpfs; "
+            f"refusing to fall back to disk"
+        )
+    try:
         st = statvfs(root)
     except OSError as exc:
         raise RamBudgetError(
@@ -304,7 +398,36 @@ def check_ram_budget(
         ) from exc
     fs_total = int(st.f_blocks) * int(st.f_frsize)
     fs_free = int(st.f_bavail) * int(st.f_frsize)
-    stage_bytes = dir_size_bytes(stage_dir) if stage_dir is not None else 0
+    stage_bytes = 0
+    if stage_dir is not None:
+        stage_path = pathlib.Path(stage_dir)
+        resolved_root = root.resolve()
+        try:
+            stage_st = os.lstat(stage_path)
+        except FileNotFoundError:
+            stage_bytes = 0
+        except OSError as exc:
+            raise RamBudgetError(
+                f"cannot inspect RAM stage {stage_dir}: {exc}; refusing to fall back to disk"
+            ) from exc
+        else:
+            if stat.S_ISLNK(stage_st.st_mode):
+                raise RamBudgetError(
+                    f"RAM stage {stage_dir} must not be a symlink; refusing to fall back to disk"
+                )
+            resolved_stage = stage_path.resolve()
+            if resolved_stage != resolved_root and not resolved_stage.is_relative_to(resolved_root):
+                raise RamBudgetError(
+                    f"RAM stage {stage_dir} resolves outside RAM root {root}; "
+                    f"refusing to fall back to disk"
+                )
+            try:
+                stage_bytes = dir_size_bytes(stage_path)
+            except OSError as exc:
+                raise RamBudgetError(
+                    f"cannot measure RAM stage size of {stage_dir}: {exc}; "
+                    f"refusing to fall back to disk"
+                ) from exc
 
     if stage_bytes > max_bytes:
         raise RamBudgetError(
@@ -331,6 +454,7 @@ def check_ram_budget(
         )
     return {
         "ram_root": str(root),
+        "fs_type": detected_fs,
         "max_bytes": max_bytes,
         "stage_bytes": stage_bytes,
         "fs_total_bytes": fs_total,
@@ -345,12 +469,13 @@ def copy_stage_to_dest(
     ram_root: str | pathlib.Path | None = None,
     max_bytes: int = DEFAULT_MAX_BYTES,
     statvfs=os.statvfs,
+    fs_type=filesystem_type,
 ) -> dict:
     """Verify the RAM budget, then copy staged cell outputs into `dest_dir`."""
     src = pathlib.Path(stage_dir)
     dst = pathlib.Path(dest_dir)
     root = pathlib.Path(ram_root) if ram_root is not None else src.parent
-    budget = check_ram_budget(root, src, max_bytes=max_bytes, statvfs=statvfs)
+    budget = check_ram_budget(root, src, max_bytes=max_bytes, statvfs=statvfs, fs_type=fs_type)
     if not src.exists():
         raise QuietCellError(f"staged output directory {src} does not exist")
     dst.mkdir(parents=True, exist_ok=True)
@@ -375,12 +500,22 @@ def cleanup_stage_dir(
         raise QuietCellError(
             f"refusing to remove {target}: must be a direct child of RAM root {root}"
         )
-    if not target.exists():
+    try:
+        os.lstat(target)
+    except FileNotFoundError:
         return False
+    except OSError as exc:
+        raise QuietCellError(f"cannot inspect RAM stage {target}: {exc}") from exc
     shutil.rmtree(target)
-    if target.exists():
-        raise QuietCellError(f"failed to verify removal of RAM stage {target}")
-    return True
+    try:
+        os.lstat(target)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        raise QuietCellError(
+            f"failed to verify removal of RAM stage {target}: {exc}"
+        ) from exc
+    raise QuietCellError(f"failed to verify removal of RAM stage {target}")
 
 
 def parse_threads_spec(spec: str | list[int] | tuple[int, ...] | None) -> list[int]:
@@ -445,7 +580,9 @@ def query_user_unit_active(
     stdout_lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
     stderr_text = (proc.stderr or "").strip()
     if proc.returncode == 0:
-        state = stdout_lines[0].lower() if stdout_lines else "active"
+        if not stdout_lines:
+            return False, "unknown", "systemctl --user is-active produced empty output"
+        state = stdout_lines[0].lower()
         if state == "active":
             return True, "active", None
         return False, state, f"unexpected is-active state {state!r}"
@@ -459,7 +596,7 @@ def services_restored_ok(services: list[dict], *, services_requested: bool) -> b
     if not services:
         return not services_requested
     return all(
-        entry.get("restore_status") == "restored" and entry.get("restore_verified") is not False
+        entry.get("restore_status") == "restored" and entry.get("restore_verified") is True
         for entry in services
     )
 
@@ -589,30 +726,53 @@ def verify_restored_state(
     env: dict[str, str] | None = None,
 ) -> dict:
     """Verify live host restoration (user units active, RAM stage absent) and optional `quiet.json`."""
+    source_env = os.environ if env is None else env
+    loaded_profile = load_profile(profile, env=source_env)
     problems: list[str] = []
     record: dict | None = None
     record_path: str | None = None
     if quiet_json is not None:
         qpath = pathlib.Path(quiet_json)
         record_path = str(qpath)
-        if qpath.is_dir():
-            record = read_sidecar(qpath)
-            if record is None and (qpath / "run.yaml").is_file():
-                record = (yaml.safe_load((qpath / "run.yaml").read_text()) or {}).get("quiet_cell")
-        elif qpath.is_file():
-            if qpath.suffix == ".json":
-                record = json.loads(qpath.read_text())
-            else:
-                data = yaml.safe_load(qpath.read_text()) or {}
-                record = data.get("quiet_cell") if "quiet_cell" in data else data
-        if record is None:
-            problems.append(f"quiet_cell record not found at {qpath}")
+        try:
+            if qpath.is_dir():
+                record = read_sidecar(qpath)
+                if record is None and (qpath / "run.yaml").is_file():
+                    loaded = yaml.safe_load((qpath / "run.yaml").read_text())
+                    if isinstance(loaded, dict):
+                        record = loaded.get("quiet_cell")
+            elif qpath.is_file():
+                if qpath.suffix == ".json":
+                    record = json.loads(qpath.read_text())
+                else:
+                    data = yaml.safe_load(qpath.read_text())
+                    if isinstance(data, dict):
+                        record = data.get("quiet_cell") if "quiet_cell" in data else data
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            problems.append(f"cannot read quiet_cell record at {qpath}: {exc}")
+            record = None
         else:
-            ram = record.get("ram_stage") or {}
-            if ram.get("enabled") and not ram.get("cleaned"):
+            if not isinstance(record, dict) or not record:
+                problems.append(f"quiet_cell record not found at {qpath}")
+                record = None
+        if record is not None:
+            raw_ram = record.get("ram_stage")
+            if raw_ram is not None and not isinstance(raw_ram, dict):
+                problems.append(
+                    f"recorded ram_stage is not a mapping (got {type(raw_ram).__name__})"
+                )
+                ram: dict = {}
+            else:
+                ram = raw_ram or {}
+            if ram.get("enabled") and ram.get("cleaned") is not True:
                 problems.append("recorded ram_stage.cleaned is false")
-            if record.get("restored_ok") is False:
+            restored_ok_val = record.get("restored_ok")
+            if restored_ok_val is False:
                 problems.append("recorded quiet_cell.restored_ok is false")
+            elif restored_ok_val is not True:
+                problems.append(
+                    f"recorded quiet_cell.restored_ok is not true (got {restored_ok_val!r})"
+                )
             rec_exit = record.get("cell_exit_code")
             rec_outcome = record.get("cell_outcome")
             if rec_exit not in (None, 0):
@@ -632,50 +792,128 @@ def verify_restored_state(
                 problems.append(
                     f"recorded cell_outcome={rec_outcome!r} without accepted=false"
                 )
-            for entry in record.get("services") or []:
-                unit_name = str(entry.get("unit") or "")
+            raw_services = record.get("services")
+            if raw_services is not None and not isinstance(raw_services, list):
+                problems.append("recorded services is not a list")
+                rec_services: list = []
+            else:
+                rec_services = raw_services or []
+            if record.get("services_requested") is True and not rec_services:
+                problems.append("recorded services_requested is true but no services were recorded")
+            for entry in rec_services:
+                if not isinstance(entry, dict):
+                    problems.append(f"recorded service entry is not a mapping: {entry!r}")
+                    continue
+                unit_name = str(entry.get("unit") or "").strip()
+                if not unit_name:
+                    problems.append("recorded service entry is missing unit name")
+                    continue
                 if unit_name.lower() in FORBIDDEN_SYSTEM_UNITS:
                     problems.append(f"recorded forbidden system unit {unit_name!r}")
                 if entry.get("restore_status") != "restored":
                     problems.append(
                         f"recorded unit {unit_name} restore_status={entry.get('restore_status')!r}"
                     )
-                if entry.get("restore_verified") is False:
+                rv = entry.get("restore_verified")
+                if rv is False:
                     problems.append(
                         f"recorded unit {unit_name} restore_verified is false "
                         f"(post_state={entry.get('post_state')!r})"
                     )
+                elif rv is not True:
+                    problems.append(
+                        f"recorded unit {unit_name} restore_verified is not true "
+                        f"(got {rv!r}, post_state={entry.get('post_state')!r})"
+                    )
 
     stage_path: pathlib.Path | None = None
+    record_ram = (
+        record.get("ram_stage")
+        if isinstance(record, dict) and isinstance(record.get("ram_stage"), dict)
+        else {}
+    )
+    record_stage_dir = str(record_ram.get("stage_dir") or "").strip() if record_ram else ""
+    env_job_id = (
+        source_env.get("CAMPAIGN_BENCH_RAM_JOB_ID")
+        or source_env.get("SLURM_JOB_ID")
+        or ""
+    ).strip() or None
+    record_job_id = (
+        str(record.get("job_id") or "").strip() or None
+        if isinstance(record, dict) and record_ram.get("enabled") is not False
+        else None
+    )
+    need_stage_resolution = (
+        job_id is not None
+        or env_job_id is not None
+        or ram_root is not None
+        or bool(record_ram.get("enabled"))
+        or record_job_id is not None
+    )
+
     if stage_dir is not None:
-        stage_path = pathlib.Path(stage_dir)
-    elif record is not None and (record.get("ram_stage") or {}).get("stage_dir"):
-        stage_path = pathlib.Path(record["ram_stage"]["stage_dir"])
-    elif job_id is not None or (env or os.environ).get("SLURM_JOB_ID"):
+        stage_text = str(stage_dir).strip()
+        if not stage_text:
+            problems.append("stage_dir is empty; cannot verify RAM stage absence")
+        else:
+            stage_path = pathlib.Path(stage_text)
+    elif record_stage_dir:
+        stage_path = pathlib.Path(record_stage_dir)
+    elif need_stage_resolution:
+        effective_job_id = (
+            job_id
+            if job_id is not None
+            else (env_job_id if env_job_id is not None else record_job_id)
+        )
+        effective_ram_root = (
+            ram_root if ram_root is not None else (record_ram.get("ram_root") or None)
+        )
         try:
-            stage_path = resolve_stage_root(job_id, ram_root=ram_root, profile=profile, env=env)
-        except QuietCellError:
-            if ram_root is not None or profile is not None:
-                raise
+            stage_path = resolve_stage_root(
+                effective_job_id,
+                ram_root=effective_ram_root,
+                profile=loaded_profile,
+                env=source_env,
+            )
+        except QuietCellError as exc:
+            problems.append(f"cannot verify RAM stage absence: {exc}")
 
     stage_absent: bool | None = None
     if stage_path is not None:
-        stage_absent = not stage_path.exists()
-        if not stage_absent:
+        try:
+            os.lstat(stage_path)
+        except FileNotFoundError:
+            stage_absent = True
+        except OSError as exc:
+            stage_absent = None
+            problems.append(
+                f"cannot determine whether RAM stage directory exists at {stage_path}: {exc}"
+            )
+        else:
+            stage_absent = False
             problems.append(f"RAM stage directory still exists: {stage_path}")
 
     unit_list: tuple[str, ...]
     if units:
         unit_list = validate_units(units)
-    elif record is not None and record.get("services"):
-        unit_list = validate_units([s["unit"] for s in record["services"]])
+    elif record is not None and isinstance(record.get("services"), list) and record.get("services"):
+        recorded_units = [
+            s["unit"]
+            for s in record["services"]
+            if isinstance(s, dict) and str(s.get("unit") or "").strip()
+        ]
+        unit_list = (
+            validate_units(recorded_units)
+            if recorded_units
+            else resolve_units(None, profile=loaded_profile, env=source_env)
+        )
     else:
-        unit_list = resolve_units(None, profile=profile, env=env)
+        unit_list = resolve_units(None, profile=loaded_profile, env=source_env)
 
     unit_checks: list[dict] = []
     for unit in unit_list:
         active_ok, state, detail = query_user_unit_active(
-            unit, systemctl=systemctl, runner=runner, env=env
+            unit, systemctl=systemctl, runner=runner, env=source_env
         )
         unit_checks.append({
             "unit": unit,
@@ -714,22 +952,25 @@ class QuietCellSession:
         runner=subprocess.run,
         env: dict[str, str] | None = None,
         statvfs=os.statvfs,
+        fs_type=filesystem_type,
         own_stage_root: bool = True,
         stage_subdir: str | None = None,
         install_signal_handlers: bool = True,
     ):
+        source_env = os.environ if env is None else env
         self.env = env
-        self.profile = load_profile(profile, env=env)
+        self.profile = load_profile(profile, env=source_env)
         self.enable_ram = bool(enable_ram)
         self.manage_services = bool(manage_services)
         self.own_stage_root = bool(own_stage_root)
         self.stage_subdir = stage_subdir
         self.statvfs = statvfs
+        self.fs_type = fs_type
         self.install_signal_handlers = install_signal_handlers
 
         self.job_id: str | None = None
         self.ram_root: pathlib.Path | None = None
-        self.max_bytes: int = resolve_max_bytes(max_bytes, profile=self.profile, env=env)
+        self.max_bytes: int = resolve_max_bytes(max_bytes, profile=self.profile, env=source_env)
         self.stage_root: pathlib.Path | None = None
         self.stage_work_dir: pathlib.Path | None = None
         self.stage_tmp_dir: pathlib.Path | None = None
@@ -738,15 +979,19 @@ class QuietCellSession:
         self.copied_to: str | None = None
 
         if self.enable_ram:
-            self.job_id = resolve_job_id(job_id, env=env)
-            self.ram_root = resolve_ram_root(ram_root, profile=self.profile, env=env)
+            self.job_id = resolve_job_id(job_id, env=source_env)
+            self.ram_root = resolve_ram_root(ram_root, profile=self.profile, env=source_env)
             self.stage_root = resolve_stage_root(
-                self.job_id, ram_root=self.ram_root, profile=self.profile, env=env
+                self.job_id, ram_root=self.ram_root, profile=self.profile, env=source_env
             )
-        elif job_id or (env or os.environ).get("SLURM_JOB_ID"):
-            self.job_id = resolve_job_id(job_id, env=env)
+        elif (
+            job_id is not None
+            or source_env.get("CAMPAIGN_BENCH_RAM_JOB_ID")
+            or source_env.get("SLURM_JOB_ID")
+        ):
+            self.job_id = resolve_job_id(job_id, env=source_env)
 
-        resolved_units = resolve_units(units, profile=self.profile, env=env)
+        resolved_units = resolve_units(units, profile=self.profile, env=source_env)
         self.controller = (
             ServiceController(resolved_units, systemctl=systemctl, runner=runner, env=env)
             if self.manage_services
@@ -786,6 +1031,7 @@ class QuietCellSession:
                     self.stage_root if self.stage_root.exists() else None,
                     max_bytes=self.max_bytes,
                     statvfs=self.statvfs,
+                    fs_type=self.fs_type,
                 )
                 try:
                     self.stage_root.mkdir(parents=True, exist_ok=True)
@@ -835,6 +1081,7 @@ class QuietCellSession:
             max_bytes=self.max_bytes,
             required_free_bytes=required_free_bytes,
             statvfs=self.statvfs,
+            fs_type=self.fs_type,
         )
         self.peak_bytes = max(self.peak_bytes, info["stage_bytes"])
         return info
@@ -870,6 +1117,7 @@ class QuietCellSession:
             ram_root=self.ram_root,
             max_bytes=self.max_bytes,
             statvfs=self.statvfs,
+            fs_type=self.fs_type,
         )
         self.peak_bytes = max(self.peak_bytes, result["bytes_copied"])
         self.copied_to = label if label is not None else str(dest_dir)
@@ -882,14 +1130,44 @@ class QuietCellSession:
         assert self.ram_root is not None and self.stage_root is not None
         if self.own_stage_root:
             removed = cleanup_stage_dir(self.stage_root, ram_root=self.ram_root)
-            self.cleaned = not self.stage_root.exists()
+            try:
+                os.lstat(self.stage_root)
+            except FileNotFoundError:
+                self.cleaned = True
+            except OSError as exc:
+                self.cleaned = False
+                raise QuietCellError(
+                    f"failed to verify removal of RAM stage {self.stage_root}: {exc}"
+                ) from exc
+            else:
+                self.cleaned = False
             return removed
-        if self.stage_work_dir is not None and self.stage_work_dir.exists():
-            shutil.rmtree(self.stage_work_dir)
-            self.cleaned = not self.stage_work_dir.exists()
+        if self.stage_work_dir is None:
+            self.cleaned = not self._stage_created
+            return False
+        try:
+            os.lstat(self.stage_work_dir)
+        except FileNotFoundError:
+            self.cleaned = True
+            return False
+        except OSError as exc:
+            self.cleaned = False
+            raise QuietCellError(
+                f"cannot inspect RAM work stage {self.stage_work_dir}: {exc}"
+            ) from exc
+        shutil.rmtree(self.stage_work_dir)
+        try:
+            os.lstat(self.stage_work_dir)
+        except FileNotFoundError:
+            self.cleaned = True
             return True
-        self.cleaned = self.stage_work_dir is None or not self.stage_work_dir.exists()
-        return False
+        except OSError as exc:
+            self.cleaned = False
+            raise QuietCellError(
+                f"failed to verify removal of RAM work stage {self.stage_work_dir}: {exc}"
+            ) from exc
+        self.cleaned = False
+        raise QuietCellError(f"failed to verify removal of RAM work stage {self.stage_work_dir}")
 
     def build_record(
         self,
@@ -1002,7 +1280,7 @@ def _service_fragment(entry: dict) -> str:
             restore_text += f", state: {post_state}"
     elif restore == "restored" and verified is True:
         restore_text = f"restored, verified {post_state or 'active'}"
-    elif restore == "restored" and verified is False:
+    elif restore == "restored":
         restore_text = f"restored, unverified ({post_state or 'unknown'})"
     else:
         restore_text = restore
@@ -1059,7 +1337,12 @@ def _cmd_check_budget(args) -> int:
         prof = load_profile(args.profile)
         ram_root = resolve_ram_root(args.ram_root, profile=prof)
         max_bytes = resolve_max_bytes(args.max_bytes, profile=prof)
-        stage_dir = pathlib.Path(args.stage_dir) if args.stage_dir else None
+        stage_dir: pathlib.Path | None = None
+        if args.stage_dir is not None:
+            stage_text = args.stage_dir.strip()
+            if not stage_text:
+                raise RamBudgetError("stage_dir must not be empty")
+            stage_dir = pathlib.Path(stage_text)
         info = check_ram_budget(
             ram_root,
             stage_dir,
@@ -1205,8 +1488,8 @@ def _cmd_run(args) -> int:
     if not command:
         print("ERROR: quiet_cell run requires a command after --", file=sys.stderr)
         return 2
-    manage_services = bool(args.quiet_services) or includes_16t(args.threads)
     try:
+        manage_services = bool(args.quiet_services) or includes_16t(args.threads)
         prof = load_profile(args.profile)
         units = resolve_units(args.unit or None, profile=prof)
     except (QuietCellError, ValueError) as exc:
