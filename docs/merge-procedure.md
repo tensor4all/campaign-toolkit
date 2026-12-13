@@ -12,8 +12,8 @@ prove the suite is clean.
 
 ## Preconditions
 
-1. **The branch is a descendant of `main`.** If it is not, rebase first; never merge a branch whose
-   base predates `main`.
+1. **A PR branch is updated only when GitHub reports a conflict.** Do not merge or rebase main
+   into a green, approved PR: a new head needs CI and a review again (owner, 2026-12-12).
 2. **The correctness gate passes** - the measured crate's own test target, with the same
    pass/ignore count as `main` plus whatever the change adds. The change's focused tests are part of
    that gate, not a substitute for it.
