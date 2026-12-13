@@ -1231,7 +1231,8 @@
       "required": [
         "ram_stage",
         "services_requested",
-        "services"
+        "services",
+        "restored_ok"
       ],
       "description": "Slurm job-side noise-reduction harness record: `<ram_root>/<job_id>` staging and user systemd unit stop/restore/verification outcomes. Absent from runs recorded without the quiet-cell harness.",
       "properties": {
@@ -1318,7 +1319,8 @@
               "unit",
               "scope",
               "stop_status",
-              "restore_status"
+              "restore_status",
+              "restore_verified"
             ],
             "properties": {
               "unit": {

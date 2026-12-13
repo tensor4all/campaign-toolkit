@@ -96,30 +96,56 @@ def read_systemctl_log(log_path: pathlib.Path) -> list[list[str]]:
     return [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
 
 
-def _find_writable_tmpfs() -> pathlib.Path | None:
-    """Return a writable real tmpfs directory (e.g. /dev/shm on Linux) if available."""
-    for candidate in (pathlib.Path("/dev/shm"), pathlib.Path("/tmp")):
-        if not candidate.is_dir() or not os.access(candidate, os.W_OK | os.X_OK):
-            continue
-        try:
-            if quiet_cell.filesystem_type(candidate) == "tmpfs":
-                return candidate
-        except quiet_cell.RamBudgetError:
-            continue
-    return None
+ORIG_DEFAULT_MOUNTS_FILE = quiet_cell.DEFAULT_MOUNTS_FILE
 
 
-WRITABLE_TMPFS = _find_writable_tmpfs()
+def install_fake_mounts(testcase: unittest.TestCase) -> pathlib.Path:
+    """Install a deterministic synthetic mounts table in `testcase.root` for in-process and subprocess runs."""
+    mounts_file = testcase.root / "fake-mounts"
+    mounts_file.write_text("/dev/fake0 / ext4 rw,relatime 0 0\n")
+    site_dir = testcase.root / "_test_site"
+    site_dir.mkdir(exist_ok=True)
+    (site_dir / "sitecustomize.py").write_text(
+        "import os, pathlib\n"
+        "_mounts = os.environ.get('_TEST_QUIET_CELL_MOUNTS_FILE')\n"
+        "if _mounts:\n"
+        "    _orig_read_text = pathlib.Path.read_text\n"
+        "    def _patched_read_text(self, *args, **kwargs):\n"
+        "        if str(self) == '/proc/mounts':\n"
+        "            return _orig_read_text(pathlib.Path(_mounts), *args, **kwargs)\n"
+        "        return _orig_read_text(self, *args, **kwargs)\n"
+        "    pathlib.Path.read_text = _patched_read_text\n"
+    )
+    testcase.mounts_file = mounts_file
+    testcase.site_dir = site_dir
+    testcase.pythonpath = f"{TOOLKIT}{os.pathsep}{site_dir}"
+
+    patch_mounts = mock.patch.object(quiet_cell, "DEFAULT_MOUNTS_FILE", str(mounts_file))
+    patch_mounts.start()
+    testcase.addCleanup(patch_mounts.stop)
+
+    existing_pp = os.environ.get("PYTHONPATH")
+    full_pp = f"{testcase.pythonpath}{os.pathsep}{existing_pp}" if existing_pp else testcase.pythonpath
+    patch_env = mock.patch.dict(
+        os.environ,
+        {
+            "_TEST_QUIET_CELL_MOUNTS_FILE": str(mounts_file),
+            "PYTHONPATH": full_pp,
+        },
+        clear=False,
+    )
+    patch_env.start()
+    testcase.addCleanup(patch_env.stop)
+    return mounts_file
 
 
 def make_test_ram_root(testcase: unittest.TestCase, name: str = "bench-ram") -> pathlib.Path:
-    """Create a temporary RAM root inside a real tmpfs so every test runs the real tmpfs gate."""
-    if WRITABLE_TMPFS is None:
-        testcase.skipTest("requires a writable tmpfs (e.g. /dev/shm on Linux)")
-    tmp = tempfile.TemporaryDirectory(dir=str(WRITABLE_TMPFS), prefix="campaign-toolkit-qc-")
-    testcase.addCleanup(tmp.cleanup)
-    ram_root = pathlib.Path(tmp.name) / name
-    ram_root.mkdir()
+    """Create a temp RAM root under `testcase.root` and mount it as `tmpfs` in `testcase.mounts_file`."""
+    ram_root = testcase.root / name
+    ram_root.mkdir(parents=True, exist_ok=True)
+    escaped = str(ram_root.resolve()).replace(" ", r"\040")
+    with testcase.mounts_file.open("a") as handle:
+        handle.write(f"tmpfs {escaped} tmpfs rw,size=8G 0 0\n")
     return ram_root
 
 
@@ -138,6 +164,7 @@ class QuietCellUnitTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
+        install_fake_mounts(self)
         self.ram_root = make_test_ram_root(self)
 
     def test_no_hardcoded_bench_ram_outside_profile(self):
@@ -229,34 +256,36 @@ class QuietCellUnitTest(unittest.TestCase):
             )
 
     def test_ram_budget_verifies_tmpfs_and_fails_closed_on_plain_dir_or_unknown_fs(self):
+        self.assertEqual(ORIG_DEFAULT_MOUNTS_FILE, "/proc/mounts")
+
         # 1. Plain directory on non-tmpfs filesystem fails closed via check_ram_budget and CLI.
         plain_dir = self.root / "plain-not-tmpfs"
         plain_dir.mkdir()
         plain_fs = quiet_cell.filesystem_type(plain_dir)
-        if plain_fs != "tmpfs":
-            with self.assertRaises(quiet_cell.RamBudgetError) as ctx:
-                quiet_cell.check_ram_budget(plain_dir, max_bytes=4096)
-            self.assertIn("not tmpfs", str(ctx.exception))
-            self.assertIn(plain_fs, str(ctx.exception))
+        self.assertEqual(plain_fs, "ext4")
+        with self.assertRaises(quiet_cell.RamBudgetError) as ctx:
+            quiet_cell.check_ram_budget(plain_dir, max_bytes=4096)
+        self.assertIn("not tmpfs", str(ctx.exception))
+        self.assertIn("ext4", str(ctx.exception))
 
-            cli = subprocess.run(
-                [
-                    sys.executable, "-m", "campaign_toolkit.quiet_cell", "check-budget",
-                    "--ram-root", str(plain_dir),
-                    "--max-bytes", "4096",
-                ],
-                capture_output=True, text=True,
-                env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
-            )
-            self.assertEqual(cli.returncode, 2)
-            self.assertIn("not tmpfs", cli.stderr)
+        cli = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "check-budget",
+                "--ram-root", str(plain_dir),
+                "--max-bytes", "4096",
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
+        )
+        self.assertEqual(cli.returncode, 2)
+        self.assertIn("not tmpfs", cli.stderr)
 
-            # Symlink inside tmpfs pointing to a non-tmpfs directory must also fail closed.
-            sneaky_link = self.ram_root / "link-to-disk"
-            sneaky_link.symlink_to(plain_dir)
-            with self.assertRaises(quiet_cell.RamBudgetError) as link_ctx:
-                quiet_cell.check_ram_budget(sneaky_link, max_bytes=4096)
-            self.assertIn("not tmpfs", str(link_ctx.exception))
+        # Symlink inside tmpfs pointing to a non-tmpfs directory must also fail closed.
+        sneaky_link = self.ram_root / "link-to-disk"
+        sneaky_link.symlink_to(plain_dir)
+        with self.assertRaises(quiet_cell.RamBudgetError) as link_ctx:
+            quiet_cell.check_ram_budget(sneaky_link, max_bytes=4096)
+        self.assertIn("not tmpfs", str(link_ctx.exception))
 
         # 2. Synthetic /proc/mounts parsing: ext4 fails, tmpfs passes, stacked mounts take last,
         # prefix boundary (/ram2 vs /ram) is respected, octal escapes work, and unreadable/empty
@@ -372,29 +401,38 @@ class QuietCellUnitTest(unittest.TestCase):
                 env={"CAMPAIGN_BENCH_RAM_ROOT": str(self.ram_root)},
             )
         # Unwritable non-tmpfs mountpoint still reports the clear "not tmpfs" root cause.
-        if os.geteuid() != 0 and plain_fs != "tmpfs":
-            ro_plain = self.root / "ro-plain-mountpoint"
-            ro_plain.mkdir()
-            ro_plain.chmod(0o555)
-            self.addCleanup(lambda: ro_plain.chmod(0o755) if ro_plain.exists() else None)
+        ro_plain = self.root / "ro-plain-mountpoint"
+        ro_plain.mkdir()
+        ro_plain.chmod(0o555)
+        self.addCleanup(lambda: ro_plain.chmod(0o755) if ro_plain.exists() else None)
+        with mock.patch.object(os, "access", return_value=False):
             with self.assertRaises(quiet_cell.RamBudgetError) as ro_ctx:
                 quiet_cell.check_ram_budget(ro_plain, max_bytes=4096)
-            self.assertIn("not tmpfs", str(ro_ctx.exception))
-            ro_plain.chmod(0o755)
+        self.assertIn("not tmpfs", str(ro_ctx.exception))
+        ro_plain.chmod(0o755)
         with self.assertRaises(quiet_cell.RamBudgetError):
             quiet_cell.check_ram_budget(self.ram_root, max_bytes=4096, required_free_bytes=-1)
 
         # 4. Unreadable subdirectory inside stage_dir must fail closed rather than undercounting 0.
+        unreadable_stage = self.ram_root / "unreadable-stage"
+        secret = unreadable_stage / "locked"
+        secret.mkdir(parents=True)
+        (secret / "big.bin").write_bytes(b"x" * 1024)
         if os.geteuid() != 0:
-            unreadable_stage = self.ram_root / "unreadable-stage"
-            secret = unreadable_stage / "locked"
-            secret.mkdir(parents=True)
-            (secret / "big.bin").write_bytes(b"x" * 1024)
             secret.chmod(0o000)
             self.addCleanup(lambda: secret.chmod(0o700) if secret.exists() else None)
             with self.assertRaises(quiet_cell.RamBudgetError):
                 quiet_cell.check_ram_budget(self.ram_root, unreadable_stage, max_bytes=4096)
             secret.chmod(0o700)
+        else:
+            def _fail_walk(_root, followlinks=False, onerror=None):
+                if onerror is not None:
+                    onerror(PermissionError(13, "Permission denied", str(secret)))
+                return iter(())
+
+            with mock.patch.object(os, "walk", side_effect=_fail_walk):
+                with self.assertRaises(quiet_cell.RamBudgetError):
+                    quiet_cell.check_ram_budget(self.ram_root, unreadable_stage, max_bytes=4096)
 
     def test_copy_stage_and_guarded_cleanup(self):
         stage = self.ram_root / "job7"
@@ -567,11 +605,19 @@ class QuietCellUnitTest(unittest.TestCase):
 
     def test_includes_16t_helper_and_exit_classification(self):
         self.assertTrue(quiet_cell.includes_16t("1,4,8,16"))
+        self.assertTrue(quiet_cell.includes_16t("1, 4, 8, 16"))
+        self.assertTrue(quiet_cell.includes_16t("1 4 8 16"))
         self.assertTrue(quiet_cell.includes_16t("16"))
         self.assertTrue(quiet_cell.includes_16t([1, 4, 8, 16]))
         self.assertFalse(quiet_cell.includes_16t("1,4,8"))
         self.assertFalse(quiet_cell.includes_16t([1, 4, 8]))
         self.assertFalse(quiet_cell.includes_16t(None))
+
+        for bad in ("", "   ", "abc", "1,foo,16", "1,,16", ",16", "16,", ",", "0", "-16", "+16", "1.5", [True], [0], [-4]):
+            with self.assertRaises(ValueError, msg=f"accepted malformed threads {bad!r}"):
+                quiet_cell.parse_threads_spec(bad)
+            with self.assertRaises(ValueError, msg=f"includes_16t accepted malformed threads {bad!r}"):
+                quiet_cell.includes_16t(bad)
 
         self.assertEqual(quiet_cell.classify_cell_exit(0), (0, "accepted"))
         self.assertEqual(quiet_cell.classify_cell_exit(1), (1, "failed"))
@@ -694,7 +740,7 @@ class QuietCellUnitTest(unittest.TestCase):
                 "--json",
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(ok.returncode, 0, ok.stderr)
         data = json.loads(ok.stdout)
@@ -713,7 +759,7 @@ class QuietCellUnitTest(unittest.TestCase):
                 "--json",
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(bad_stage.returncode, 1)
         self.assertFalse(json.loads(bad_stage.stdout)["stage_absent"])
@@ -735,7 +781,7 @@ class QuietCellUnitTest(unittest.TestCase):
                 "--json",
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(bad_unit.returncode, 1)
         self.assertTrue(any("docker.service" in p for p in json.loads(bad_unit.stdout)["problems"]))
@@ -753,7 +799,7 @@ class QuietCellUnitTest(unittest.TestCase):
                 "--systemctl", str(ctl_bin),
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(bad_rec.returncode, 1)
         self.assertIn("restored_ok is false", bad_rec.stderr)
@@ -773,7 +819,7 @@ class QuietCellUnitTest(unittest.TestCase):
                 "--systemctl", str(ctl_bin),
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(bad_outcome.returncode, 1)
         self.assertIn("cell_outcome", bad_outcome.stderr)
@@ -789,7 +835,78 @@ class QuietCellUnitTest(unittest.TestCase):
                 "CAMPAIGN_QUIET_PROFILE",
             )
         }
-        clean_env["PYTHONPATH"] = str(TOOLKIT)
+        clean_env["PYTHONPATH"] = self.pythonpath
+
+        # 0. Omitting every RAM-stage target (no --stage-dir, --job-id, --ram-root, --quiet-json)
+        # MUST fail closed both via API and CLI, with or without a profile.
+        res_omitted = quiet_cell.verify_restored_state(
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_omitted["ok"])
+        self.assertIsNone(res_omitted["stage_dir"])
+        self.assertIsNone(res_omitted["stage_absent"])
+        self.assertTrue(
+            any("stage target is omitted" in p for p in res_omitted["problems"]),
+            res_omitted["problems"],
+        )
+
+        omitted_prof = self.root / "omitted-prof.yaml"
+        omitted_prof.write_text(yaml.safe_dump({
+            "name": "omitted-host",
+            "cpu": "Fake CPU",
+            "logical_cpus": 16,
+            "quiet_cell": {
+                "ram_root": str(self.ram_root),
+                "max_bytes": 4096,
+                "user_units": ["kache.service", "docker.service"],
+            },
+        }))
+        res_omitted_prof = quiet_cell.verify_restored_state(
+            profile=omitted_prof,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_omitted_prof["ok"])
+        self.assertTrue(
+            any("stage target is omitted" in p for p in res_omitted_prof["problems"]),
+            res_omitted_prof["problems"],
+        )
+
+        cli_omitted = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--systemctl", str(ctl_bin),
+                "--json",
+            ],
+            capture_output=True, text=True, env=clean_env,
+        )
+        self.assertEqual(cli_omitted.returncode, 1, cli_omitted.stdout + cli_omitted.stderr)
+        self.assertFalse(json.loads(cli_omitted.stdout)["ok"])
+
+        # A valid quiet.json that explicitly disabled RAM staging (enabled: false) is allowed.
+        disabled_ram_qjson = self.root / "disabled-ram-quiet.json"
+        disabled_ram_qjson.write_text(json.dumps({
+            "job_id": None,
+            "ram_stage": {
+                "enabled": False,
+                "ram_root": None,
+                "stage_dir": None,
+                "max_bytes": 4096,
+                "peak_bytes": 0,
+                "copied_to": None,
+                "cleaned": True,
+            },
+            "services_requested": False,
+            "restored_ok": True,
+            "services": [],
+        }))
+        res_disabled_ram = quiet_cell.verify_restored_state(
+            quiet_json=disabled_ram_qjson,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertTrue(res_disabled_ram["ok"], res_disabled_ram["problems"])
 
         # 1. verify --job-id <id> with neither --ram-root nor --profile MUST fail (exit 1),
         # never silently skipping the stage check while <ram_root>/<job_id> still exists.
@@ -878,10 +995,10 @@ class QuietCellUnitTest(unittest.TestCase):
         self.assertFalse(res_broken["stage_absent"])
         broken_stage.unlink()
 
+        locked_parent = self.ram_root / "locked-parent"
+        locked_parent.mkdir()
+        (locked_parent / "job1").mkdir()
         if os.geteuid() != 0:
-            locked_parent = self.ram_root / "locked-parent"
-            locked_parent.mkdir()
-            (locked_parent / "job1").mkdir()
             locked_parent.chmod(0o000)
             self.addCleanup(lambda: locked_parent.chmod(0o700) if locked_parent.exists() else None)
             res_perm = quiet_cell.verify_restored_state(
@@ -890,13 +1007,21 @@ class QuietCellUnitTest(unittest.TestCase):
                 systemctl=str(ctl_bin),
                 env={},
             )
-            self.assertFalse(res_perm["ok"])
-            self.assertIsNone(res_perm["stage_absent"])
-            self.assertTrue(
-                any("cannot determine whether RAM stage directory exists" in p for p in res_perm["problems"]),
-                res_perm["problems"],
-            )
             locked_parent.chmod(0o700)
+        else:
+            with mock.patch.object(os, "lstat", side_effect=PermissionError(13, "Permission denied")):
+                res_perm = quiet_cell.verify_restored_state(
+                    ram_root=locked_parent,
+                    job_id="job1",
+                    systemctl=str(ctl_bin),
+                    env={},
+                )
+        self.assertFalse(res_perm["ok"])
+        self.assertIsNone(res_perm["stage_absent"])
+        self.assertTrue(
+            any("cannot determine whether RAM stage directory exists" in p for p in res_perm["problems"]),
+            res_perm["problems"],
+        )
 
         # 6. query_user_unit_active must NOT treat exit-0 with empty stdout as active.
         empty_runner = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")  # noqa: E731
@@ -947,6 +1072,20 @@ class QuietCellUnitTest(unittest.TestCase):
                 "services_requested": False,
                 "restored_ok": True,
                 "services": [],
+            })),
+            ("enabled-ram-with-root-but-missing-stage-dir.json", json.dumps({
+                "job_id": "x4b",
+                "ram_stage": {"enabled": True, "ram_root": str(self.ram_root), "stage_dir": None, "cleaned": True},
+                "services_requested": False,
+                "restored_ok": True,
+                "services": [],
+            })),
+            ("verified-without-active-post-state.json", json.dumps({
+                "job_id": "x5",
+                "ram_stage": {"enabled": False, "cleaned": True},
+                "services_requested": True,
+                "restored_ok": True,
+                "services": [{"unit": "kache.service", "restore_status": "restored", "restore_verified": True, "post_state": None}],
             })),
             ("missing-ram-stage-and-services.json", json.dumps({
                 "restored_ok": True,
@@ -1073,6 +1212,7 @@ class BenchRamShellTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
+        install_fake_mounts(self)
         self.ram_root = make_test_ram_root(self)
         self.dest = self.root / "data/results/cell1"
         self.ctl_bin, self.ctl_log = make_fake_systemctl(self.root)
@@ -1113,17 +1253,17 @@ class BenchRamShellTest(unittest.TestCase):
         # Plain non-tmpfs directory must fail closed in bench_ram.sh (child never runs).
         plain_ram = self.root / "plain-ram"
         plain_ram.mkdir()
-        if quiet_cell.filesystem_type(plain_ram) != "tmpfs":
-            sentinel = self.root / "plain-child-ran"
-            non_tmpfs = self._run_wrapper(
-                ["--ram-root", str(plain_ram), "--job-id", "plain1", "--quiet-services"],
-                [sys.executable, "-c", f"import pathlib; pathlib.Path({str(sentinel)!r}).touch()"],
-                include_ram_root=False,
-            )
-            self.assertEqual(non_tmpfs.returncode, 2)
-            self.assertIn("not tmpfs", non_tmpfs.stderr)
-            self.assertFalse(sentinel.exists())
-            self.assertEqual(read_systemctl_log(self.ctl_log), [])
+        self.assertEqual(quiet_cell.filesystem_type(plain_ram), "ext4")
+        sentinel = self.root / "plain-child-ran"
+        non_tmpfs = self._run_wrapper(
+            ["--ram-root", str(plain_ram), "--job-id", "plain1", "--quiet-services"],
+            [sys.executable, "-c", f"import pathlib; pathlib.Path({str(sentinel)!r}).touch()"],
+            include_ram_root=False,
+        )
+        self.assertEqual(non_tmpfs.returncode, 2)
+        self.assertIn("not tmpfs", non_tmpfs.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(read_systemctl_log(self.ctl_log), [])
 
         # Profile YAML supplies quiet_cell.ram_root, max_bytes, and user_units.
         prof_ram = make_test_ram_root(self, "profile-ram")
@@ -1272,7 +1412,7 @@ class BenchRamShellTest(unittest.TestCase):
                 "os.kill(os.getpid(), signal.SIGKILL)",
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(py_r.returncode, 137, py_r.stderr)
         self.assertFalse((self.ram_root / "pykill9").exists())
@@ -1329,7 +1469,7 @@ class BenchRamShellTest(unittest.TestCase):
                 "sys.exit(74)",
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(py_r.returncode, 74, py_r.stderr)
         self.assertFalse((self.ram_root / "pyref74").exists())
@@ -1390,7 +1530,7 @@ class BenchRamShellTest(unittest.TestCase):
                 "import os, pathlib; (pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'a.csv').write_text('1\\n')",
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(py_r.returncode, 3, py_r.stderr)
         self.assertFalse(self.dest.exists())
@@ -1550,7 +1690,7 @@ class BenchRamShellTest(unittest.TestCase):
                                    "--systemctl", str(ctl), "--quiet-services", "--dest", str(dest),
                                    "--quiet-json", str(qjson), "--", sys.executable, "-c", child],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                        env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+                        env={**os.environ, "PYTHONPATH": self.pythonpath},
                     )
                     try:
                         deadline = time.monotonic() + 5
@@ -1629,7 +1769,7 @@ class BenchRamShellTest(unittest.TestCase):
                                "--systemctl", str(ctl), "--quiet-services", "--dest", str(dest),
                                "--quiet-json", str(qjson), "--", sys.executable, "-c", child],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+                    env={**os.environ, "PYTHONPATH": self.pythonpath},
                 )
                 try:
                     deadline = time.monotonic() + 5
@@ -1696,6 +1836,51 @@ class BenchRamShellTest(unittest.TestCase):
         self.assertEqual(sidecar["services"], [])
         self.assertTrue(sidecar["restored_ok"])
         self.assertTrue(sidecar["accepted"])
+
+    def test_malformed_threads_fails_closed_without_skipping_quieting(self):
+        sentinel = self.root / "child-should-not-run"
+        for idx, bad_threads in enumerate(("abc", "1,foo,16", "1,,16", ",16", "16,", "", "   ", "0", "-16")):
+            with self.subTest(bad_threads=bad_threads):
+                r = self._run_wrapper(
+                    ["--job-id", f"badt{idx}", "--threads", bad_threads, "--dest", str(self.dest)],
+                    [sys.executable, "-c", f"import pathlib; pathlib.Path({str(sentinel)!r}).touch()"],
+                )
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("invalid --threads", r.stderr)
+                self.assertFalse(sentinel.exists(), f"child ran despite malformed --threads {bad_threads!r}")
+                self.assertFalse(self.dest.exists())
+                self.assertEqual(read_systemctl_log(self.ctl_log), [])
+
+        # Even with --quiet-services also set, malformed --threads must still fail closed.
+        r_both = self._run_wrapper(
+            ["--job-id", "badtboth", "--quiet-services", "--threads", "1,bad,16"],
+            [sys.executable, "-c", f"import pathlib; pathlib.Path({str(sentinel)!r}).touch()"],
+        )
+        self.assertEqual(r_both.returncode, 2, r_both.stdout + r_both.stderr)
+        self.assertIn("invalid --threads", r_both.stderr)
+        self.assertFalse(sentinel.exists())
+        self.assertEqual(read_systemctl_log(self.ctl_log), [])
+
+        # Python CLI `quiet_cell run --threads` must also reject malformed thread lists.
+        for extra in ([], ["--quiet-services"]):
+            py_r = subprocess.run(
+                [
+                    sys.executable, "-m", "campaign_toolkit.quiet_cell", "run",
+                    "--job-id", "pybadt",
+                    "--ram-root", str(self.ram_root),
+                    "--systemctl", str(self.ctl_bin),
+                    *extra,
+                    "--threads", "1,foo,16",
+                    "--",
+                    sys.executable, "-c", f"import pathlib; pathlib.Path({str(sentinel)!r}).touch()",
+                ],
+                capture_output=True, text=True,
+                env={**os.environ, "PYTHONPATH": self.pythonpath},
+            )
+            self.assertEqual(py_r.returncode, 2, py_r.stdout + py_r.stderr)
+            self.assertIn("invalid thread count", py_r.stderr)
+            self.assertFalse(sentinel.exists())
+            self.assertEqual(read_systemctl_log(self.ctl_log), [])
 
     def test_forbidden_system_unit_is_rejected_by_wrapper(self):
         r = self._run_wrapper(
@@ -1767,7 +1952,7 @@ class BenchRamShellTest(unittest.TestCase):
                 f"import pathlib; pathlib.Path({str(sentinel)!r}).touch()",
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("kache.service: fake failure", r.stderr)
@@ -1797,7 +1982,7 @@ class BenchRamShellTest(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse((self.ram_root / "pyrun1").exists())
@@ -1808,7 +1993,7 @@ class BenchRamShellTest(unittest.TestCase):
             [sys.executable, "-m", "campaign_toolkit.quiet_cell", "format-line", str(self.dest)],
             capture_output=True,
             text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(fmt.returncode, 0, fmt.stderr)
         self.assertTrue(fmt.stdout.strip().startswith("- quiet cell: RAM stage `"))
@@ -1825,7 +2010,7 @@ class BenchRamShellTest(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(bad.returncode, 2)
         self.assertIn("refusing to fall back to disk", bad.stderr)
@@ -1852,7 +2037,7 @@ class BenchRamShellTest(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         deadline = time.monotonic() + 10.0
         while not ready_file.exists() and time.monotonic() < deadline:
@@ -2011,7 +2196,7 @@ class BenchRamShellTest(unittest.TestCase):
                 "--systemctl", str(self.ctl_bin),
             ],
             capture_output=True, text=True,
-            env={**env, "PYTHONPATH": str(TOOLKIT)},
+            env={**env, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(ver.returncode, 0, ver.stderr)
 
@@ -2053,7 +2238,7 @@ class BenchRamShellTest(unittest.TestCase):
                 "--systemctl", str(self.ctl_bin),
             ],
             capture_output=True, text=True,
-            env={**env, "PYTHONPATH": str(TOOLKIT)},
+            env={**env, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(ver2.returncode, 0, ver2.stderr)
 
@@ -2063,6 +2248,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
+        install_fake_mounts(self)
 
     def test_schema_and_validator_enforce_quiet_cell_invariants(self):
         for name in ("benchmark-run.schema.json", "profile.schema.json"):
@@ -2168,6 +2354,62 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         bad_restore_accepted["quiet_cell"]["restored_ok"] = False
         bad_restore_accepted["quiet_cell"]["accepted"] = True
         self.assertTrue(validate_run.quiet_cell_errors(bad_restore_accepted))
+
+        # Omitted RAM-stage target (ram_root / stage_dir) when enabled=true must fail closed.
+        for field in ("ram_root", "stage_dir"):
+            for bad_val in (None, "", "   "):
+                omitted_target = json.loads(json.dumps(base_manifest))
+                omitted_target["quiet_cell"]["ram_stage"][field] = bad_val
+                errs = validate_run.quiet_cell_errors(omitted_target)
+                self.assertTrue(any(field in e for e in errs), f"{field}={bad_val!r}: {errs}")
+
+        # Omitted restored_ok or omitted restore_verified must fail both schema and validator.
+        missing_restored_ok = json.loads(json.dumps(base_manifest))
+        missing_restored_ok["quiet_cell"].pop("restored_ok")
+        with self.assertRaises(jsonschema_lite.ValidationError):
+            jsonschema_lite.validate(missing_restored_ok["quiet_cell"], schema["properties"]["quiet_cell"])
+        self.assertTrue(
+            any("restored_ok" in e for e in validate_run.quiet_cell_errors(missing_restored_ok))
+        )
+
+        missing_restore_verified = json.loads(json.dumps(base_manifest))
+        missing_restore_verified["quiet_cell"]["services"][0].pop("restore_verified")
+        with self.assertRaises(jsonschema_lite.ValidationError):
+            jsonschema_lite.validate(missing_restore_verified["quiet_cell"], schema["properties"]["quiet_cell"])
+        self.assertTrue(
+            any("restore_verified" in e for e in validate_run.quiet_cell_errors(missing_restore_verified))
+        )
+
+        # restore_verified=true with post_state=None must fail closed.
+        missing_post_state = json.loads(json.dumps(base_manifest))
+        missing_post_state["quiet_cell"]["services"][0]["post_state"] = None
+        self.assertTrue(
+            any("post_state" in e for e in validate_run.quiet_cell_errors(missing_post_state))
+        )
+
+        # Sidecar validation in quiet_cell_errors(manifest, run_dir): missing, corrupt, or mismatched fails.
+        sidecar_dir = self.root / "sidecar-check"
+        sidecar_dir.mkdir()
+        self.assertTrue(
+            any("missing quiet.json" in e for e in validate_run.quiet_cell_errors(base_manifest, sidecar_dir))
+        )
+        quiet_cell.write_sidecar(sidecar_dir, base_manifest["quiet_cell"])
+        self.assertEqual(validate_run.quiet_cell_errors(base_manifest, sidecar_dir), [])
+        (sidecar_dir / "quiet.json").write_text("{not-json")
+        self.assertTrue(
+            any("quiet.json" in e for e in validate_run.quiet_cell_errors(base_manifest, sidecar_dir))
+        )
+        self.assertTrue(
+            any("quiet.json" in e for e in validate_run.quiet_cell_errors({}, sidecar_dir))
+        )
+        (sidecar_dir / "quiet.json").write_text("{}\n")
+        self.assertTrue(validate_run.quiet_cell_errors({}, sidecar_dir))
+        drifted = json.loads(json.dumps(base_manifest["quiet_cell"]))
+        drifted["job_id"] = "other"
+        quiet_cell.write_sidecar(sidecar_dir, drifted)
+        self.assertTrue(
+            any("disagrees" in e for e in validate_run.quiet_cell_errors(base_manifest, sidecar_dir))
+        )
 
     def test_report_run_renders_quiet_cell_line_from_manifest_or_sidecar(self):
         run_dir = self.root / "run"
@@ -2651,7 +2893,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
                 sys.executable, str(runner_py), str(camp), str(lib),
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertFalse((ram_root / "outer1").exists())
@@ -2679,7 +2921,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
                 "--systemctl", str(ctl_bin),
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(ver.returncode, 0, ver.stderr)
 
@@ -2719,7 +2961,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
                 sys.executable, str(runner_py), str(camp), str(lib),
             ],
             capture_output=True, text=True,
-            env={**os.environ, "PYTHONPATH": str(TOOLKIT)},
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(bad.returncode, 3, bad.stderr)
         self.assertFalse((ram_root / "outer2").exists())
@@ -2734,6 +2976,131 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx2:
             publish_report.publish(runs2[0])
         self.assertIn("quiet_cell", str(ctx2.exception))
+
+    def test_validate_and_publish_fail_closed_on_incomplete_quiet_cell_and_sidecar(self):
+        ram_root = make_test_ram_root(self)
+        ctl_bin, _ctl_log = make_fake_systemctl(self.root)
+        camp, lib = self._build_fake_16t_campaign(
+            self.root / "campaign/data/results",
+            profile_quiet_cell={
+                "ram_root": str(ram_root),
+                "max_bytes": 10 * 1024 * 1024,
+                "user_units": ["kache.service", "docker.service"],
+            },
+        )
+        env_patch = {
+            "SLURM_JOB_ID": "9123",
+            "CAMPAIGN_QUIET_CELL": "1",
+            "CAMPAIGN_QUIET_SYSTEMCTL": str(ctl_bin),
+        }
+        with mock.patch.dict(os.environ, env_patch, clear=False), \
+             mock.patch.object(record_run, "online_cpus", return_value=set(range(16))), \
+             mock.patch.object(record_run, "l3_domain", side_effect=lambda c: set(range(8)) if c < 8 else set(range(8, 16))), \
+             mock.patch.object(record_run, "require_boost_disabled", return_value=None):
+            os.environ.pop("CAMPAIGN_BENCH_RAM_ROOT", None)
+            rc = record_run.main(
+                ["evo2-fake-16c", "tiny", "--checkout", str(lib), "--allow-local-commits", "--no-publish", "--label", "failclosed"],
+                root=camp,
+            )
+        self.assertEqual(rc, 0)
+        run_dir = next((camp / "data/results/evo2-fake-16c/tiny").iterdir())
+        orig_manifest = yaml.safe_load((run_dir / "run.yaml").read_text())
+        orig_manifest.pop("local_commits_allowed", None)
+        orig_qc = json.loads(json.dumps(orig_manifest["quiet_cell"]))
+
+        def reset():
+            (run_dir / "run.yaml").write_text(yaml.safe_dump(orig_manifest, sort_keys=False))
+            quiet_cell.write_sidecar(run_dir, orig_qc)
+
+        reset()
+        descriptor.set_root(camp)
+        self.assertEqual(validate_run.validate(run_dir / "run.yaml", check_git=False), [])
+
+        # 1. Omitted RAM-stage target (ram_root / stage_dir) fails both validate_run and publish_report.
+        for field in ("ram_root", "stage_dir"):
+            reset()
+            m = json.loads(json.dumps(orig_manifest))
+            m["quiet_cell"]["ram_stage"][field] = None
+            (run_dir / "run.yaml").write_text(yaml.safe_dump(m, sort_keys=False))
+            quiet_cell.write_sidecar(run_dir, m["quiet_cell"])
+            self.assertTrue(validate_run.validate(run_dir / "run.yaml", check_git=False))
+            with self.assertRaises(SystemExit) as ctx:
+                publish_report.publish(run_dir)
+            self.assertIn("omitted RAM-stage", str(ctx.exception))
+
+        # 2. Omitted restored_ok or restore_verified fails both validate_run and publish_report.
+        reset()
+        m = json.loads(json.dumps(orig_manifest))
+        m["quiet_cell"].pop("restored_ok")
+        (run_dir / "run.yaml").write_text(yaml.safe_dump(m, sort_keys=False))
+        quiet_cell.write_sidecar(run_dir, m["quiet_cell"])
+        self.assertTrue(validate_run.validate(run_dir / "run.yaml", check_git=False))
+        with self.assertRaises(SystemExit) as ctx:
+            publish_report.publish(run_dir)
+        self.assertIn("restored_ok", str(ctx.exception))
+
+        reset()
+        m = json.loads(json.dumps(orig_manifest))
+        m["quiet_cell"]["services"][0].pop("restore_verified")
+        (run_dir / "run.yaml").write_text(yaml.safe_dump(m, sort_keys=False))
+        quiet_cell.write_sidecar(run_dir, m["quiet_cell"])
+        self.assertTrue(validate_run.validate(run_dir / "run.yaml", check_git=False))
+        with self.assertRaises(SystemExit) as ctx:
+            publish_report.publish(run_dir)
+        self.assertIn("unverified quiet-cell", str(ctx.exception))
+
+        # 3. Omitted accepted / cell_exit_code / cell_outcome fails publish_report.
+        for key in ("accepted", "cell_exit_code", "cell_outcome"):
+            reset()
+            m = json.loads(json.dumps(orig_manifest))
+            m["quiet_cell"].pop(key)
+            (run_dir / "run.yaml").write_text(yaml.safe_dump(m, sort_keys=False))
+            quiet_cell.write_sidecar(run_dir, m["quiet_cell"])
+            with self.assertRaises(SystemExit) as ctx:
+                publish_report.publish(run_dir)
+            self.assertIn("non-accepted quiet_cell", str(ctx.exception))
+
+        # 4. Missing quiet.json sidecar when run.yaml has quiet_cell fails both validate and publish.
+        reset()
+        (run_dir / "quiet.json").unlink()
+        self.assertTrue(
+            any("missing quiet.json" in e for e in validate_run.validate(run_dir / "run.yaml", check_git=False))
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            publish_report.publish(run_dir)
+        self.assertIn("quiet.json is missing", str(ctx.exception))
+
+        # 5. Sidecar-only incomplete/empty/corrupt quiet.json fails both validate and publish.
+        for label, payload in (
+            ("empty-object", "{}\n"),
+            ("non-object", "[]\n"),
+            ("missing-restored-ok", json.dumps({k: v for k, v in orig_qc.items() if k != "restored_ok"})),
+            ("missing-stage-dir", json.dumps({
+                **orig_qc,
+                "ram_stage": {**orig_qc["ram_stage"], "stage_dir": ""},
+            })),
+        ):
+            with self.subTest(sidecar_case=label):
+                reset()
+                m = json.loads(json.dumps(orig_manifest))
+                m.pop("quiet_cell")
+                (run_dir / "run.yaml").write_text(yaml.safe_dump(m, sort_keys=False))
+                (run_dir / "quiet.json").write_text(payload)
+                self.assertTrue(validate_run.validate(run_dir / "run.yaml", check_git=False))
+                with self.assertRaises(SystemExit):
+                    publish_report.publish(run_dir)
+
+        # 6. Mismatched quiet.json vs run.yaml quiet_cell fails both validate and publish.
+        reset()
+        mismatched = json.loads(json.dumps(orig_qc))
+        mismatched["job_id"] = "different-job"
+        quiet_cell.write_sidecar(run_dir, mismatched)
+        self.assertTrue(
+            any("disagrees" in e for e in validate_run.validate(run_dir / "run.yaml", check_git=False))
+        )
+        with self.assertRaises(SystemExit) as ctx:
+            publish_report.publish(run_dir)
+        self.assertIn("disagrees", str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ REFUSAL_EXIT_CODES = frozenset({74, 75})
 QUIET_SIDECAR_NAME = "quiet.json"
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MOUNT_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
+DEFAULT_MOUNTS_FILE = "/proc/mounts"
 
 
 class QuietCellError(RuntimeError):
@@ -308,13 +309,14 @@ def _unescape_mount_field(raw: str) -> str:
 def filesystem_type(
     path: str | pathlib.Path,
     *,
-    mounts_file: str | pathlib.Path = "/proc/mounts",
+    mounts_file: str | pathlib.Path | None = None,
 ) -> str:
     """Resolve the mounted filesystem type (e.g. `tmpfs`, `ext4`) for `path` via `/proc/mounts`.
 
     Fails closed with `RamBudgetError` whenever the path cannot be resolved, the mount
     table cannot be read, or no mount entry covers `path`.
     """
+    mounts = DEFAULT_MOUNTS_FILE if mounts_file is None else mounts_file
     path_text = str(path).strip()
     if not path_text:
         raise RamBudgetError("RAM stage path must not be empty; refusing to fall back to disk")
@@ -325,10 +327,10 @@ def filesystem_type(
             f"cannot resolve RAM stage path {path}: {exc}; refusing to fall back to disk"
         ) from exc
     try:
-        text = pathlib.Path(mounts_file).read_text(encoding="utf-8", errors="replace")
+        text = pathlib.Path(mounts).read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise RamBudgetError(
-            f"cannot determine filesystem type of {path} from {mounts_file}: {exc}; "
+            f"cannot determine filesystem type of {path} from {mounts}: {exc}; "
             f"refusing to fall back to disk"
         ) from exc
 
@@ -351,7 +353,7 @@ def filesystem_type(
 
     if not best_fstype:
         raise RamBudgetError(
-            f"cannot determine filesystem type of {path}: no matching mount in {mounts_file}; "
+            f"cannot determine filesystem type of {path}: no matching mount in {mounts}; "
             f"refusing to fall back to disk"
         )
     return best_fstype
@@ -617,13 +619,40 @@ def cleanup_stage_dir(
 
 
 def parse_threads_spec(spec: str | list[int] | tuple[int, ...] | None) -> list[int]:
-    """Parse a comma- or whitespace-separated thread budget list into integers."""
+    """Parse a comma- or whitespace-separated thread budget list into positive integers."""
     if spec is None:
         return []
     if isinstance(spec, (list, tuple, set)):
-        return [int(t) for t in spec]
-    tokens = [tok for tok in re.split(r"[\s,]+", str(spec).strip()) if tok]
-    return [int(tok) for tok in tokens]
+        values: list[int] = []
+        for item in spec:
+            if isinstance(item, bool):
+                raise ValueError(f"invalid thread count {item!r}: expected positive integer")
+            try:
+                val = int(item)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"invalid thread count {item!r}: expected positive integer") from exc
+            if val <= 0:
+                raise ValueError(f"invalid thread count {item!r}: expected positive integer")
+            values.append(val)
+        return values
+    text = str(spec).strip()
+    if not text:
+        raise ValueError("thread list must not be empty")
+    if "," in text:
+        raw_tokens = [part.strip() for part in text.split(",")]
+        if any(not tok for tok in raw_tokens):
+            raise ValueError(f"malformed thread list {spec!r}: empty entry")
+    else:
+        raw_tokens = text.split()
+    values = []
+    for tok in raw_tokens:
+        if not re.fullmatch(r"[0-9]+", tok):
+            raise ValueError(f"invalid thread count {tok!r} in {spec!r}: expected positive integer")
+        val = int(tok)
+        if val <= 0:
+            raise ValueError(f"invalid thread count {tok!r} in {spec!r}: expected positive integer")
+        values.append(val)
+    return values
 
 
 def includes_16t(threads: str | list[int] | tuple[int, ...] | None) -> bool:
@@ -873,6 +902,18 @@ def verify_restored_state(
                         f"recorded ram_stage.enabled is missing or not a boolean "
                         f"(got {ram.get('enabled')!r})"
                     )
+                if not isinstance(ram.get("cleaned"), bool):
+                    problems.append(
+                        f"recorded ram_stage.cleaned is missing or not a boolean "
+                        f"(got {ram.get('cleaned')!r})"
+                    )
+                if ram.get("enabled") is True:
+                    rec_ram_root = ram.get("ram_root")
+                    if not isinstance(rec_ram_root, str) or not rec_ram_root.strip():
+                        problems.append("recorded ram_stage.ram_root is missing or empty")
+                    rec_stage = ram.get("stage_dir")
+                    if not isinstance(rec_stage, str) or not rec_stage.strip():
+                        problems.append("recorded ram_stage.stage_dir is missing or empty")
             if ram.get("enabled") is True and ram.get("cleaned") is not True:
                 problems.append("recorded ram_stage.cleaned is false")
             restored_ok_val = record.get("restored_ok")
@@ -941,6 +982,11 @@ def verify_restored_state(
                         f"recorded unit {unit_name} restore_verified is not true "
                         f"(got {rv!r}, post_state={entry.get('post_state')!r})"
                     )
+                elif entry.get("post_state") != "active":
+                    problems.append(
+                        f"recorded unit {unit_name} restore_verified is true with "
+                        f"post_state={entry.get('post_state')!r}"
+                    )
 
     stage_path: pathlib.Path | None = None
     record_ram = (
@@ -1008,6 +1054,11 @@ def verify_restored_state(
             )
         except QuietCellError as exc:
             problems.append(f"cannot verify RAM stage absence: {exc}")
+    elif not (isinstance(record, dict) and record_ram.get("enabled") is False):
+        problems.append(
+            "RAM stage target is omitted: pass --stage-dir, --job-id with --ram-root/--profile, "
+            "or --quiet-json"
+        )
 
     stage_absent: bool | None = None
     if stage_path is not None:
@@ -1405,9 +1456,18 @@ def read_sidecar(run_dir: str | pathlib.Path | None) -> dict | None:
     if run_dir is None:
         return None
     path = pathlib.Path(run_dir) / QUIET_SIDECAR_NAME
-    if not path.is_file():
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
         return None
-    return json.loads(path.read_text())
+    if stat.S_ISLNK(st.st_mode) and not path.exists():
+        raise ValueError(f"{path} is a broken symlink")
+    if not path.is_file():
+        raise ValueError(f"{path} is not a regular file")
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must hold a JSON object, got {type(data).__name__}")
+    return data
 
 
 def _service_fragment(entry: dict) -> str:
@@ -1616,7 +1676,7 @@ def _cmd_verify(args) -> int:
             stage_text = (
                 f"stage {result['stage_dir']} absent"
                 if result["stage_dir"] is not None
-                else "no stage dir specified"
+                else "RAM stage disabled"
             )
             print(f"quiet-cell verify ok: {stage_text}; user units: {units_text}")
         else:
@@ -1634,7 +1694,8 @@ def _cmd_run(args) -> int:
         print("ERROR: quiet_cell run requires a command after --", file=sys.stderr)
         return 2
     try:
-        manage_services = bool(args.quiet_services) or includes_16t(args.threads)
+        threads_include_16t = includes_16t(args.threads)
+        manage_services = bool(args.quiet_services) or threads_include_16t
         prof = load_profile(args.profile)
         units = resolve_units(args.unit or None, profile=prof)
     except (QuietCellError, ValueError) as exc:

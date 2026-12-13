@@ -42,6 +42,7 @@ DEST_DIR=""
 QUIET_JSON=""
 QUIET_SERVICES=0
 THREADS_SPEC=""
+THREADS_SET=0
 declare -a UNITS=()
 
 while [[ $# -gt 0 ]]; do
@@ -53,7 +54,15 @@ while [[ $# -gt 0 ]]; do
         --dest) DEST_DIR=${2:?--dest requires a value}; shift 2 ;;
         --quiet-json) QUIET_JSON=${2:?--quiet-json requires a value}; shift 2 ;;
         --quiet-services) QUIET_SERVICES=1; shift ;;
-        --threads) THREADS_SPEC=${2:?--threads requires a value}; shift 2 ;;
+        --threads)
+            if [[ $# -lt 2 ]]; then
+                echo "ERROR: bench_ram.sh: --threads requires a value" >&2
+                exit 2
+            fi
+            THREADS_SPEC=$2
+            THREADS_SET=1
+            shift 2
+            ;;
         --unit) UNITS+=("${2:?--unit requires a value}"); shift 2 ;;
         --systemctl) SYSTEMCTL_BIN=${2:?--systemctl requires a value}; shift 2 ;;
         --python) PYTHON_BIN=${2:?--python requires a value}; shift 2 ;;
@@ -104,9 +113,24 @@ done < <("$PYTHON_BIN" -c 'import json, sys
 for u in json.loads(sys.argv[1])["units"]:
     print(u)' "$CONFIG_JSON")
 
-if [[ "$QUIET_SERVICES" -eq 0 && -n "$THREADS_SPEC" ]]; then
-    if "$PYTHON_BIN" -c 'import sys; from campaign_toolkit.quiet_cell import includes_16t; sys.exit(0 if includes_16t(sys.argv[1]) else 1)' "$THREADS_SPEC"; then
+if [[ "$THREADS_SET" -eq 1 ]]; then
+    threads_has_16t=""
+    if ! threads_has_16t=$("$PYTHON_BIN" -c '
+import sys
+from campaign_toolkit.quiet_cell import includes_16t
+try:
+    print("1" if includes_16t(sys.argv[1]) else "0")
+except ValueError as exc:
+    print(f"ERROR: bench_ram.sh: invalid --threads {sys.argv[1]!r}: {exc}", file=sys.stderr)
+    sys.exit(2)
+' "$THREADS_SPEC"); then
+        exit 2
+    fi
+    if [[ "$threads_has_16t" == "1" ]]; then
         QUIET_SERVICES=1
+    elif [[ "$threads_has_16t" != "0" ]]; then
+        echo "ERROR: bench_ram.sh: unexpected --threads parse result '$threads_has_16t'" >&2
+        exit 2
     fi
 fi
 

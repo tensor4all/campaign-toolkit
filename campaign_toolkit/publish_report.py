@@ -13,7 +13,7 @@ import argparse
 import pathlib
 import sys
 
-from . import descriptor, quiet_cell
+from . import descriptor, quiet_cell, validate_run
 from .campaign import coverage_of, find_suite, load, page_relative, page_source
 
 
@@ -73,34 +73,97 @@ def publish(run_dir):
         detail = ("\n  " + "\n  ".join(failed)) if failed else ""
         sys.exit(f"ERROR: {run_dir}/run.yaml failed cross-implementation verification "
                  f"(verification.ok is false). Nothing published{':' + detail if detail else ''}")
-    qc = manifest.get("quiet_cell")
-    if qc is None:
-        try:
-            qc = quiet_cell.read_sidecar(run_dir)
-        except (OSError, ValueError) as exc:
-            sys.exit(f"ERROR: {run_dir}/{quiet_cell.QUIET_SIDECAR_NAME} is unreadable ({exc}). "
+    has_manifest_qc = "quiet_cell" in manifest
+    sidecar_qc = None
+    try:
+        sidecar_qc = quiet_cell.read_sidecar(run_dir)
+    except (OSError, ValueError) as exc:
+        sys.exit(f"ERROR: {run_dir}/{quiet_cell.QUIET_SIDECAR_NAME} is unreadable ({exc}). "
+                 f"Nothing published")
+    qc = None
+    if has_manifest_qc:
+        qc = manifest.get("quiet_cell")
+        if not isinstance(qc, dict) or not qc:
+            sys.exit(f"ERROR: {run_dir}/run.yaml records invalid or empty quiet_cell block. "
                      f"Nothing published")
-    if isinstance(qc, dict):
+        if sidecar_qc is None:
+            sys.exit(f"ERROR: {run_dir}/{quiet_cell.QUIET_SIDECAR_NAME} is missing for a "
+                     f"quiet_cell run. Nothing published")
+    elif sidecar_qc is not None:
+        qc = sidecar_qc
+
+    if qc is not None:
+        if not isinstance(qc, dict) or not qc:
+            sys.exit(f"ERROR: {run_dir}/{quiet_cell.QUIET_SIDECAR_NAME} is empty or invalid. "
+                     f"Nothing published")
         qc_exit = qc.get("cell_exit_code")
         qc_outcome = qc.get("cell_outcome")
-        if qc.get("accepted") is False or qc_exit not in (None, 0) or qc_outcome not in (None, "accepted"):
+        if (qc.get("accepted") is not True
+                or isinstance(qc_exit, bool)
+                or qc_exit != 0
+                or qc_outcome != "accepted"):
             sys.exit(f"ERROR: {run_dir}/run.yaml records non-accepted quiet_cell state "
                      f"(accepted={qc.get('accepted')!r}, outcome={qc_outcome!r}, exit={qc_exit!r}). "
                      f"Nothing published")
-        qc_ram = qc.get("ram_stage") or {}
-        if qc_ram.get("enabled") and not qc_ram.get("cleaned"):
-            sys.exit(f"ERROR: {run_dir}/run.yaml records uncleaned quiet_cell RAM stage "
-                     f"(ram_stage.cleaned is false). Nothing published")
-        if qc.get("restored_ok") is False:
+        qc_ram = qc.get("ram_stage")
+        if not isinstance(qc_ram, dict):
+            sys.exit(f"ERROR: {run_dir}/run.yaml records incomplete quiet_cell state "
+                     f"(ram_stage is missing or not a mapping). Nothing published")
+        if not isinstance(qc_ram.get("enabled"), bool) or not isinstance(qc_ram.get("cleaned"), bool):
+            sys.exit(f"ERROR: {run_dir}/run.yaml records incomplete quiet_cell ram_stage "
+                     f"(enabled={qc_ram.get('enabled')!r}, cleaned={qc_ram.get('cleaned')!r}). "
+                     f"Nothing published")
+        if qc_ram["enabled"]:
+            if (not isinstance(qc_ram.get("ram_root"), str) or not qc_ram["ram_root"].strip()
+                    or not isinstance(qc_ram.get("stage_dir"), str) or not qc_ram["stage_dir"].strip()):
+                sys.exit(f"ERROR: {run_dir}/run.yaml records quiet_cell with omitted RAM-stage "
+                         f"target (ram_root={qc_ram.get('ram_root')!r}, "
+                         f"stage_dir={qc_ram.get('stage_dir')!r}). Nothing published")
+            if qc_ram["cleaned"] is not True:
+                sys.exit(f"ERROR: {run_dir}/run.yaml records uncleaned quiet_cell RAM stage "
+                         f"(ram_stage.cleaned is false). Nothing published")
+        qc_services_req = qc.get("services_requested")
+        qc_services = qc.get("services")
+        if not isinstance(qc_services_req, bool) or not isinstance(qc_services, list):
+            sys.exit(f"ERROR: {run_dir}/run.yaml records incomplete quiet_cell service metadata "
+                     f"(services_requested={qc_services_req!r}, services={type(qc_services).__name__}). "
+                     f"Nothing published")
+        if qc.get("restored_ok") is not True:
             bad_units = [
                 f"{s.get('unit')}: restore={s.get('restore_status')}, state={s.get('post_state')}"
-                for s in qc.get("services") or []
-                if s.get("restore_status") != "restored" or s.get("restore_verified") is False
+                for s in qc_services
+                if isinstance(s, dict)
+                and (s.get("restore_status") != "restored" or s.get("restore_verified") is not True)
             ]
             detail = ("\n  " + "\n  ".join(bad_units)) if bad_units else ""
             sys.exit(f"ERROR: {run_dir}/run.yaml records unverified quiet-cell service restoration "
-                     f"(quiet_cell.restored_ok is false). Nothing published"
+                     f"(quiet_cell.restored_ok={qc.get('restored_ok')!r}). Nothing published"
                      f"{':' + detail if detail else ''}")
+        if qc_services_req and not qc_services:
+            sys.exit(f"ERROR: {run_dir}/run.yaml records quiet_cell with services_requested=true "
+                     f"but no recorded services. Nothing published")
+        bad_service_entries = []
+        for s in qc_services:
+            if not isinstance(s, dict):
+                bad_service_entries.append(f"invalid entry {s!r}")
+                continue
+            if (s.get("restore_status") != "restored"
+                    or s.get("restore_verified") is not True
+                    or s.get("post_state") != "active"):
+                bad_service_entries.append(
+                    f"{s.get('unit')}: restore={s.get('restore_status')}, "
+                    f"verified={s.get('restore_verified')!r}, state={s.get('post_state')!r}"
+                )
+        if bad_service_entries:
+            sys.exit(f"ERROR: {run_dir}/run.yaml records unverified quiet-cell service restoration. "
+                     f"Nothing published:\n  " + "\n  ".join(bad_service_entries))
+        if has_manifest_qc and sidecar_qc != qc:
+            sys.exit(f"ERROR: {run_dir}/{quiet_cell.QUIET_SIDECAR_NAME} disagrees with "
+                     f"{run_dir}/run.yaml quiet_cell. Nothing published")
+        qc_errs = validate_run.quiet_cell_errors({"quiet_cell": qc})
+        if qc_errs:
+            sys.exit(f"ERROR: {run_dir}/run.yaml has invalid quiet_cell record; nothing published:\n  "
+                     + "\n  ".join(qc_errs))
     # The recorder validates before it publishes, but a hand-run publication has to meet the same
     # bar: publishing is what makes a number citable, so it is not a step that may skip the gate.
     check = descriptor.run_module("validate_run", [str(run_dir / "run.yaml")],
