@@ -1369,8 +1369,13 @@ def main(argv=None, root=None):
     if is_pinned:
         try:
             pinned_identity = frequency.script_identity(pinned)
-        except (OSError, ValueError) as exc:
-            sys.exit(f"ERROR: {pinned.resolve()}: required boundary protocol b1: {exc}")
+        except ValueError as exc:
+            detail = str(exc)
+            prefix = f"{pinned.resolve()}: "
+            sys.exit(f"ERROR: {detail}" if detail.startswith(prefix) else f"ERROR: {prefix}{detail}")
+        except OSError as exc:
+            sys.exit(f"ERROR: {pinned.resolve()}: cannot read pinned script for boundary protocol "
+                     f"{frequency.BOUNDARY_PROTOCOL}: {exc}")
 
     # The thread budget is the measurement's, not the environment's. The vendor
     # library is set from the row's budget by the harness and read back, so an
@@ -1590,6 +1595,9 @@ def main(argv=None, root=None):
                 except RuntimeError as exc:
                     sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
                              "boundary evidence is invalid, run aborted without publication")
+                except OSError as exc:
+                    sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
+                             "run aborted without publication")
                 cell_frequency = frequency.summarise(sampler.samples) if sampler else None
                 sample_file = run_dir / f"{stem}.freq.csv"
                 if sampler:

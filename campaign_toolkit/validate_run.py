@@ -317,8 +317,11 @@ def frequency_errors(manifest, run_dir=None):
     be beside the cells. The `cells == 0` rule is newer than some archived manifests: a run
     recorded before it can carry a row the recorder of the day called `unmeasured` with
     `cells == 0`, and re-validating that run now reports it (the current recorder cannot write
-    that row). Whether the guard failed is the recorder's and `publish_report`'s business, not a
-    malformed manifest.
+    that row). Rows without `cell_measurements` (pre-b1 manifests) keep the `sample_count >= cells`
+    rule; per-cell `cell_measurements` validation (which allows zero-sample `unmeasured` cells) is
+    newer than archived pre-b1 manifests, so archived manifests without `cell_measurements`
+    continue to be checked under the row-level `sample_count < cells` rule. Whether the guard
+    failed is the recorder's and `publish_report`'s business, not a malformed manifest.
     """
     threads = manifest["threads"]
     record = threads.get("frequency")
@@ -369,6 +372,8 @@ def frequency_errors(manifest, run_dir=None):
         if row["sample_count"] == 0 and freq is not None:
             errors.append(f"threads.frequency.rows[{key}] claims frequency from zero samples")
         cells = row.get("cell_measurements")
+        if cells is None and row["sample_count"] < row["cells"]:
+            errors.append(f"threads.frequency.rows[{key}] has fewer samples than cells")
         if (cells is None) != (row.get("pinned_script") is None):
             errors.append(f"threads.frequency.rows[{key}] needs both cell_measurements and pinned_script")
         if cells is not None:

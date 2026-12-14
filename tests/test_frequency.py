@@ -240,6 +240,25 @@ class FrequencyTest(unittest.TestCase):
         errors = validate_run.frequency_errors(missing_freq)
         self.assertTrue(any("is not unmeasured" in e for e in errors), errors)
 
+    def test_frequency_errors_keeps_sample_count_below_cells_rule_for_pre_b1_manifests(self):
+        pre_b1_short = self._frequency_manifest(
+            cells=2,
+            samples=["run0-small-1t.freq.csv", "run1-small-1t.freq.csv"],
+            sample_count=1,
+        )
+        errors = validate_run.frequency_errors(pre_b1_short)
+        self.assertTrue(any("fewer samples than cells" in e for e in errors), errors)
+        pre_b1_ok = self._frequency_manifest(
+            cells=2,
+            samples=["run0-small-1t.freq.csv", "run1-small-1t.freq.csv"],
+            sample_count=2,
+        )
+        self.assertEqual(validate_run.frequency_errors(pre_b1_ok), [])
+        doc = validate_run.frequency_errors.__doc__ or ""
+        self.assertIn("cell_measurements", doc)
+        self.assertIn("sample_count", doc)
+        self.assertIn("archived", doc)
+
     def test_campaign_declared_columns_are_appended_to_an_existing_csv(self):
         path = self.root / "cell.csv"
         path.write_text("row,total_ms,note\nmul,1.5,\n")

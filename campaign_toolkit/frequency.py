@@ -192,6 +192,8 @@ def run_pinned(args, *, sampler, env, **kwargs):
                         break
                     marker = message.decode().strip()
                     if marker == "start" and state == "idle":
+                        verdict_received = False
+                        accepted = False
                         sampler.samples.clear()
                         state = "running"
                     elif marker == "stop" and state == "running":
@@ -207,7 +209,10 @@ def run_pinned(args, *, sampler, env, **kwargs):
                     parent.sendall(b"ok\n")
         except Exception as exc:
             error = exc
-            parent.shutdown(socket.SHUT_RDWR)
+            try:
+                parent.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         finally:
             if not accepted:
                 sampler.samples.clear()
@@ -220,18 +225,22 @@ def run_pinned(args, *, sampler, env, **kwargs):
                                 pass_fds=(child.fileno(),), **kwargs)
     finally:
         child.close()
-        parent.shutdown(socket.SHUT_RDWR)
+        try:
+            parent.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         sampler.stop()
         parent.close()
-        if worker.is_alive():
-            raise RuntimeError("frequency sampler did not stop; no measurement accepted")
+    if worker.is_alive():
+        raise RuntimeError("frequency sampler did not stop; no measurement accepted")
     if error is not None:
         raise RuntimeError(f"frequency boundary protocol failed: {error}") from error
     if result.returncode != 0:
         sampler.samples.clear()
-        if result.returncode == 74 or not verdict_received:
-            raise RuntimeError(f"frequency boundary protocol b1 failed: exit {result.returncode}"
-                               + (" without accept/discard record" if not verdict_received else ""))
+        if not verdict_received:
+            raise RuntimeError(
+                f"frequency boundary protocol b1 failed: exit {result.returncode} without accept/discard record"
+            )
     elif not accepted:
         raise RuntimeError("frequency boundary protocol b1: successful command supplied no accepted window")
     return result

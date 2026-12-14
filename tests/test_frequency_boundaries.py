@@ -172,6 +172,35 @@ class BoundaryTests(unittest.TestCase):
             sampler._thread.join(2)
         self.assertEqual(sampler.samples, [])
 
+    def test_subprocess_oserror_and_keyboard_interrupt_are_not_masked_by_stalled_sampler(self):
+        for exc_type in (OSError, KeyboardInterrupt):
+            with self.subTest(exc_type=exc_type.__name__):
+                entered, release = threading.Event(), threading.Event()
+
+                def sample(root, cpus, now):
+                    entered.set()
+                    release.wait(5)
+                    return frequency.sample_once(root, cpus, now)
+
+                sampler = frequency.Sampler({0}, root=self.root, interval=0.001, sample=sample)
+
+                def process(args, *, pass_fds, **kwargs):
+                    with socket.socket(fileno=os.dup(pass_fds[0])) as channel:
+                        channel.settimeout(2)
+                        channel.sendall(b'start\n')
+                        self.assertEqual(channel.recv(100), b'ok\n')
+                        self.assertTrue(entered.wait(2))
+                    raise exc_type('subprocess interrupted')
+
+                try:
+                    with mock.patch.object(frequency.subprocess, 'run', side_effect=process):
+                        with self.assertRaises(exc_type):
+                            frequency.run_pinned(['fixture'], sampler=sampler, env={})
+                finally:
+                    release.set()
+                    sampler._thread.join(2)
+                self.assertEqual(sampler.samples, [])
+
     def test_selected_legacy_script_is_refused_and_identity_is_exact(self):
         script = self.root / 'pinned.sh'
         script.write_text('#!/bin/sh\nexit 0\n')
@@ -222,11 +251,13 @@ sleep 0.2
         self.assertIn(2400000, reads)
         self.assertNotIn(2000000, reads)
         self.assertEqual(frequency.summarise(sampler.samples)['freq_khz']['min'], 2954000)
-        failed = frequency.Sampler({0}, root=self.root, interval=0.01)
-        result = frequency.run_pinned([str(script), '0', '--', 'bash', '-c', 'exit 9'],
-                                      sampler=failed, env=env, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 9)
-        self.assertEqual(failed.samples, [])
+        for exit_code in (9, 74):
+            with self.subTest(exit_code=exit_code):
+                failed = frequency.Sampler({0}, root=self.root, interval=0.01)
+                result = frequency.run_pinned([str(script), '0', '--', 'bash', '-c', f'exit {exit_code}'],
+                                              sampler=failed, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, exit_code)
+                self.assertEqual(failed.samples, [])
 
     def manifest(self, counts):
         cells = []
