@@ -1743,17 +1743,23 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                     if sampler and getattr(sampler, "used_aperf_mperf", False):
                         used_aperf_mperf = True
                     status, problems = frequency.guard(row["min_freq_khz"], cell_frequency, cells=1)
+                    cell_below_count = frequency.below_floor_count(sampler.samples, row["min_freq_khz"])
+                    cell_below_flag = status == "below_min_freq"
                     row["cell_measurements"].append({"sample_file": sample_file.name,
                                                      "cell": stem,
                                                      "round": rep,
                                                      **cell_frequency,
+                                                     "frequency_below_floor": cell_below_flag,
+                                                     "below_floor_count": cell_below_count,
                                                      "status": status, "problems": problems})
-                    if status == "below_min_freq" and cell_frequency and cell_frequency.get("freq_khz") is not None:
+                    if cell_below_flag and cell_frequency and cell_frequency.get("freq_khz") is not None:
                         below_floor_cells.append({
                             "cell": stem,
                             "round": rep,
                             "threads": t,
                             "min_freq_khz": row["min_freq_khz"],
+                            "below_floor_count": cell_below_count,
+                            "sample_count": cell_frequency["sample_count"],
                             "freq_khz": dict(cell_frequency["freq_khz"]),
                         })
                     cell_csv = run_dir / f"{stem}.csv"
@@ -1818,16 +1824,19 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             cells = row["cell_measurements"]
             row["status"], row["problems"] = frequency.cell_verdict(cells)
             row["frequency_below_floor"] = frequency.row_has_below_floor(row)
+            row["below_floor_count"] = sum(cell.get("below_floor_count", 0) for cell in cells)
             rows[key] = row
         overall_stats = frequency.summarise(all_frequency_samples)
         has_unmeasured = any(frequency.row_has_unmeasured(row) for row in rows.values())
         has_below_floor = bool(below_floor_cells)
+        total_below_floor_count = sum(entry["below_floor_count"] for entry in below_floor_cells)
         sampling_source = frequency.SOURCE_APERF_MPERF if used_aperf_mperf else frequency.SOURCE
         frequency_record = {
             "interval_s": sampling_interval,
             "source": sampling_source,
             "ok": not has_unmeasured,
             "frequency_below_floor": has_below_floor,
+            "below_floor_count": total_below_floor_count,
             "min_freq_khz": profile.get("min_freq_khz"),
             "freq_khz": overall_stats["freq_khz"],
             "below_floor_cells": below_floor_cells,
@@ -1835,6 +1844,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         }
         quiet_frequency = {
             "frequency_below_floor": has_below_floor,
+            "below_floor_count": total_below_floor_count,
             "min_freq_khz": profile.get("min_freq_khz"),
             "freq_khz": overall_stats["freq_khz"],
             "source": sampling_source,
@@ -1856,11 +1866,14 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         if has_below_floor:
             overall_freq = overall_stats["freq_khz"] or {}
             offending = ", ".join(
-                f"{entry['cell']} (round {entry['round']}: min {entry['freq_khz']['min']} kHz)"
+                f"{entry['cell']} (round {entry['round']}: "
+                f"{entry['below_floor_count']}/{entry['sample_count']} below, "
+                f"min {entry['freq_khz']['min']} kHz)"
                 for entry in below_floor_cells
             )
             print(
                 f"WARNING: sampled CPU frequency fell below floor {profile.get('min_freq_khz')} kHz "
+                f"{total_below_floor_count} time(s) "
                 f"(min={overall_freq.get('min')} kHz, median={overall_freq.get('median')} kHz; "
                 f"offending: {offending}); recorded without failing the run",
                 file=sys.stderr,

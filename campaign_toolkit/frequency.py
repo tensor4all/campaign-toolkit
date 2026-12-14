@@ -308,6 +308,20 @@ def summarise(samples) -> dict:
     }
 
 
+def below_floor_count(samples, min_freq_khz) -> int:
+    """Count how many in-computation samples had at least one measured CPU below `min_freq_khz`."""
+    if min_freq_khz is None:
+        return 0
+    return sum(
+        1
+        for sample in samples
+        if any(
+            value is not None and value < min_freq_khz
+            for value in (sample.get("freq_khz") or {}).values()
+        )
+    )
+
+
 def guard(min_freq_khz, stats, *, cells) -> tuple[str, list[str]]:
     """The row's status and problems against a profile's optional `min_freq_khz`.
 

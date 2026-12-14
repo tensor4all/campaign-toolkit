@@ -583,6 +583,7 @@ class FrequencyTest(unittest.TestCase):
         freq = manifest["threads"]["frequency"]
         self.assertIs(freq["ok"], True)
         self.assertIs(freq["frequency_below_floor"], True)
+        self.assertEqual(freq["below_floor_count"], 1)
         self.assertEqual(freq["min_freq_khz"], 2_850_000)
         # All 6 samples sorted: [2000000, 2980000, 2990000, 2995000, 3000000, 3000000] -> median 2992500.0
         self.assertEqual(freq["freq_khz"]["min"], 2_000_000)
@@ -593,10 +594,17 @@ class FrequencyTest(unittest.TestCase):
         self.assertEqual(offender["round"], 0)
         self.assertEqual(offender["threads"], 1)
         self.assertEqual(offender["min_freq_khz"], 2_850_000)
+        self.assertEqual(offender["below_floor_count"], 1)
+        self.assertEqual(offender["sample_count"], 3)
         self.assertEqual(offender["freq_khz"]["min"], 2_000_000)
         self.assertEqual(offender["freq_khz"]["median"], 2_980_000.0)
+        row_cells = freq["rows"]["1"]["cell_measurements"]
+        self.assertEqual(freq["rows"]["1"]["below_floor_count"], 1)
+        self.assertEqual([c["frequency_below_floor"] for c in row_cells], [True, False])
+        self.assertEqual([c["below_floor_count"] for c in row_cells], [1, 0])
 
-        # quiet.json records accepted=True, copied_to, frequency_below_floor=True, min/median, floor, cell/round.
+        # quiet.json records accepted=True, copied_to, frequency_below_floor=True, below_floor_count,
+        # min/median, floor, cell/round.
         qjson = json.loads((run_dir / "quiet.json").read_text())
         self.assertEqual(qjson, manifest["quiet_cell"])
         self.assertIs(qjson["accepted"], True)
@@ -605,11 +613,14 @@ class FrequencyTest(unittest.TestCase):
         self.assertTrue(qjson["ram_stage"]["copied_to"])
         self.assertIs(qjson["ram_stage"]["cleaned"], True)
         self.assertIs(qjson["frequency_below_floor"], True)
+        self.assertEqual(qjson["frequency"]["below_floor_count"], 1)
         self.assertEqual(qjson["frequency"]["min_freq_khz"], 2_850_000)
         self.assertEqual(qjson["frequency"]["freq_khz"]["min"], 2_000_000)
         self.assertEqual(qjson["frequency"]["freq_khz"]["median"], 2_992_500.0)
         self.assertEqual(qjson["frequency"]["below_floor_cells"][0]["cell"], "run0-small-1t")
         self.assertEqual(qjson["frequency"]["below_floor_cells"][0]["round"], 0)
+        self.assertEqual(qjson["frequency"]["below_floor_cells"][0]["below_floor_count"], 1)
+        self.assertEqual(qjson["frequency"]["below_floor_cells"][0]["sample_count"], 3)
 
         # Validation passes and publish_report accepts the run (once local_commits_allowed is cleared).
         prev_descriptor = descriptor._current
@@ -657,6 +668,235 @@ class FrequencyTest(unittest.TestCase):
         self.assertEqual(dest_quiet["frequency"]["freq_khz"]["median"], 2_992_500.0)
         self.assertEqual(dest_quiet["frequency"]["below_floor_cells"][0]["cell"], "run0-small-1t")
         self.assertEqual(dest_quiet["frequency"]["below_floor_cells"][0]["round"], 0)
+
+    def test_below_floor_counts_per_cell_flag_and_nested_quiet_cell_propagation(self):
+        # #157 follow-up to #153: fixed-input offline test covering multi-dip sample counts,
+        # per-cell frequency_below_floor flags, validation consistency checks, quiet-cell
+        # verification, and nested run.yaml propagation under --dest.
+        self.assertEqual(frequency.below_floor_count([], 2_850_000), 0)
+        self.assertEqual(frequency.below_floor_count([{"freq_khz": {"1": 2_000_000}}], None), 0)
+        self.assertEqual(
+            frequency.below_floor_count(
+                [
+                    {"freq_khz": {"1": 2_850_000, "2": 2_900_000}},  # exact floor is NOT below
+                    {"freq_khz": {"1": 2_849_999, "2": 2_900_000}},  # one CPU below -> 1
+                    {"freq_khz": {"1": 2_000_000, "2": 2_100_000}},  # both CPUs below -> 1 sample
+                    {"freq_khz": {"1": None, "2": None}},
+                ],
+                2_850_000,
+            ),
+            2,
+        )
+
+        camp = self.root / "campaign-multi"
+        shutil.copytree(TOOLKIT / "tests/fixture", camp)
+        subprocess.run(["git", "-C", str(camp), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(camp), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(camp), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(camp), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(camp), "commit", "-q", "-m", "fixture"], check=True)
+
+        ram_root = self.root / "fake-tmpfs-multi"
+        ram_root.mkdir()
+        fake_mounts = self.root / "proc-mounts-multi"
+        fake_mounts.write_text(f"tmpfs {ram_root.resolve()} tmpfs rw,nosuid,nodev 0 0\n")
+        profiles_path = camp / "benchmarks/profiles.yaml"
+        profiles = yaml.safe_load(profiles_path.read_text())
+        profiles["profiles"][0]["thread_rows"] = [
+            {"threads": 1, "measured": "1", "observer": "8-15"},
+        ]
+        profiles["profiles"][0]["min_freq_khz"] = 2_850_000
+        profiles["profiles"][0]["quiet_cell"] = {
+            "ram_root": str(ram_root),
+            "max_bytes": 10 * 1024 * 1024,
+            "user_units": ["kache.service", "docker.service"],
+        }
+        profiles_path.write_text(yaml.safe_dump(profiles, sort_keys=False))
+        suite_path = camp / "benchmarks/suites/fixture-kernels.yaml"
+        suite = yaml.safe_load(suite_path.read_text())
+        suite["runs"][0]["cpu_sets"] = ["1"]
+        suite["runs"][0]["threads"] = [1]
+        suite_path.write_text(yaml.safe_dump(suite, sort_keys=False))
+
+        run_a_dir = camp / "data/results/fixture-cpu/fixture-kernels/20260101T000000Z"
+        orig_manifest = yaml.safe_load((run_a_dir / "run.yaml").read_text())
+        source_csv = run_a_dir / orig_manifest["result_files"][0]
+
+        checkout = self.root / "lib-multi"
+        checkout.mkdir()
+        subprocess.run(["git", "-C", str(checkout), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(checkout), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(checkout), "config", "user.name", "Test"], check=True)
+        (checkout / "benchmarks/scripts").mkdir(parents=True)
+        shutil.copyfile(TOOLKIT / "benchmarks/scripts/pinned.sh", checkout / "benchmarks/scripts/pinned.sh")
+        (checkout / "benchmarks/scripts/idle_cpus.py").write_text("# fake\n")
+        subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(checkout), "commit", "-q", "-m", "lib"], check=True)
+        lib_rev = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        pin = {
+            "FIXTURE_REV": lib_rev,
+            "FIXTURE_DIRTY": "false",
+            "FIXTURE_DIR": str(checkout),
+            "BUILD_FEATURES": "",
+            "BIN_DIR": str(camp),
+        }
+
+        # Round 0 dips twice (2/3); Round 1 stays above floor (0/3); Round 2 dips once (1/3).
+        round_samples = {
+            "run0-small-1t.csv": [3_000_000, 2_000_000, 2_700_000],
+            "run1-small-1t.csv": [2_990_000, 3_000_000, 2_995_000],
+            "run2-small-1t.csv": [2_980_000, 2_849_999, 2_990_000],
+        }
+        fake_clock = iter([100.0, 101.0, 102.0, 200.0, 201.0, 202.0, 300.0, 301.0, 302.0])
+        sysfs = fake_sysfs(self.root / "sysfs-multi", {1: 3_000_000}, (55.0,))
+
+        def fake_run_pinned(args, *, sampler, env, **kwargs):
+            csv_path = pathlib.Path(args[args.index("--csv") + 1])
+            shutil.copyfile(source_csv, csv_path)
+            if sampler is not None:
+                sampler.root = sysfs
+                sampler.clock = lambda: next(fake_clock)
+                sampler.reset_window()
+                for khz in round_samples[csv_path.name]:
+                    fake_sysfs(sysfs, {1: khz}, (55.0,))
+                    sampler.take()
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        real_subprocess_run = subprocess.run
+
+        def fake_subprocess_run(args, **kwargs):
+            if any(str(a) == "verify" for a in args):
+                return subprocess.CompletedProcess(args, 0, stdout="all comparisons within tolerance\n", stderr="")
+            return real_subprocess_run(args, **kwargs)
+
+        env_patch = {"SLURM_JOB_ID": "15701", "CAMPAIGN_QUIET_CELL": "1"}
+        with contextlib.ExitStack() as stack, contextlib.redirect_stderr(io.StringIO()) as err:
+            stack.enter_context(mock.patch.dict(os.environ, env_patch, clear=False))
+            os.environ.pop("CAMPAIGN_BENCH_RAM_ROOT", None)
+            stack.enter_context(mock.patch.object(quiet_cell, "DEFAULT_MOUNTS_FILE", str(fake_mounts)))
+            stack.enter_context(mock.patch.object(record_run, "can_pin", return_value=True))
+            stack.enter_context(mock.patch.object(record_run.os, "sched_getaffinity", return_value={8}, create=True))
+            stack.enter_context(mock.patch.object(record_run, "online_cpus", return_value=set(range(16))))
+            stack.enter_context(mock.patch.object(record_run, "l3_domain", return_value=set(range(8))))
+            stack.enter_context(mock.patch.object(record_run, "require_quiet_observing_side", return_value=None))
+            stack.enter_context(mock.patch.object(record_run, "require_boost_disabled", return_value=None))
+            stack.enter_context(mock.patch.object(record_run, "build", return_value=pin))
+            stack.enter_context(mock.patch.object(record_run, "vendor_identity", return_value={"vendor.name": "openblas", "vendor.linkage": "shared"}))
+            stack.enter_context(mock.patch.object(record_run, "ancestor_processes", return_value=[]))
+            stack.enter_context(mock.patch.object(record_run.subprocess, "run", side_effect=fake_subprocess_run))
+            stack.enter_context(mock.patch.object(frequency, "run_pinned", side_effect=fake_run_pinned))
+            code = record_run.main(
+                [
+                    "fixture-cpu", "fixture-kernels",
+                    "--checkout", str(checkout),
+                    "--threads", "1",
+                    "--aa", "3",
+                    "--label", "multi157",
+                    "--allow-local-commits",
+                    "--no-publish",
+                ],
+                root=camp,
+            )
+
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertFalse((ram_root / "15701").exists())
+
+        stderr_text = err.getvalue()
+        warn_lines = [line for line in stderr_text.splitlines()
+                      if line.startswith("WARNING: sampled CPU frequency fell below floor")]
+        self.assertEqual(len(warn_lines), 1, stderr_text)
+        self.assertIn("3 time(s)", warn_lines[0])
+        self.assertIn("2850000", warn_lines[0])
+        self.assertIn("run0-small-1t (round 0: 2/3 below", warn_lines[0])
+        self.assertIn("run2-small-1t (round 2: 1/3 below", warn_lines[0])
+        self.assertNotIn("ERROR:", stderr_text)
+
+        run_dir = sorted((camp / "data/results/fixture-cpu/fixture-kernels").glob("*-multi157"))[-1]
+        manifest = yaml.safe_load((run_dir / "run.yaml").read_text())
+        freq = manifest["threads"]["frequency"]
+        # 9 samples sorted: [2000000, 2700000, 2849999, 2980000, 2990000, 2990000, 2995000, 3000000, 3000000]
+        self.assertIs(freq["ok"], True)
+        self.assertIs(freq["frequency_below_floor"], True)
+        self.assertEqual(freq["below_floor_count"], 3)
+        self.assertEqual(freq["min_freq_khz"], 2_850_000)
+        self.assertEqual(freq["freq_khz"]["min"], 2_000_000)
+        self.assertEqual(freq["freq_khz"]["median"], 2_990_000.0)
+        self.assertEqual(
+            [(e["cell"], e["round"], e["below_floor_count"], e["sample_count"]) for e in freq["below_floor_cells"]],
+            [("run0-small-1t", 0, 2, 3), ("run2-small-1t", 2, 1, 3)],
+        )
+        row = freq["rows"]["1"]
+        self.assertEqual(row["below_floor_count"], 3)
+        self.assertEqual([c["frequency_below_floor"] for c in row["cell_measurements"]], [True, False, True])
+        self.assertEqual([c["below_floor_count"] for c in row["cell_measurements"]], [2, 0, 1])
+
+        qjson = json.loads((run_dir / "quiet.json").read_text())
+        self.assertEqual(qjson, manifest["quiet_cell"])
+        self.assertIs(qjson["accepted"], True)
+        self.assertEqual(qjson["cell_exit_code"], 0)
+        self.assertIs(qjson["frequency_below_floor"], True)
+        self.assertEqual(qjson["frequency"]["below_floor_count"], 3)
+        self.assertEqual(qjson["frequency"]["min_freq_khz"], 2_850_000)
+        self.assertEqual(qjson["frequency"]["freq_khz"]["min"], 2_000_000)
+        self.assertEqual(qjson["frequency"]["freq_khz"]["median"], 2_990_000.0)
+
+        # Both validate_run and quiet_cell.verify_restored_state accept the below-floor run.
+        prev_descriptor = descriptor._current
+        self.addCleanup(setattr, descriptor, "_current", prev_descriptor)
+        descriptor.set_root(camp)
+        self.assertEqual(validate_run.validate(str(run_dir / "run.yaml"), check_git=False), [])
+        ver = quiet_cell.verify_restored_state(quiet_json=run_dir, env={})
+        self.assertTrue(ver["ok"], ver["problems"])
+
+        # Validator catches count and per-cell flag mismatches.
+        bad_manifest = yaml.safe_load((run_dir / "run.yaml").read_text())
+        bad_manifest["threads"]["frequency"]["below_floor_count"] = 2
+        self.assertTrue(any("below_floor_count does not sum" in e
+                            for e in validate_run.frequency_errors(bad_manifest)))
+        bad_cell = yaml.safe_load((run_dir / "run.yaml").read_text())
+        bad_cell["threads"]["frequency"]["rows"]["1"]["cell_measurements"][0]["frequency_below_floor"] = False
+        self.assertTrue(any("frequency_below_floor disagrees" in e
+                            for e in validate_run.frequency_errors(bad_cell)))
+
+        # Standalone `campaign-quiet-cell run --dest <dest>` propagates frequency_below_floor
+        # and below_floor_count even when the wrapped command writes into a nested run directory.
+        dest_nested = self.root / "dest-nested"
+        nested_manifest = yaml.safe_dump(manifest, sort_keys=False)
+        nested_script = (
+            "import os, pathlib; "
+            "sub = pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'nested-run'; "
+            "sub.mkdir(parents=True, exist_ok=True); "
+            "(sub / 'run0-small-1t.csv').write_text('row,ms\\nfork,1.0\\n'); "
+            "(sub / 'run.yaml').write_text(os.environ['NESTED_MANIFEST'])"
+        )
+        with (
+            mock.patch.object(quiet_cell, "DEFAULT_MOUNTS_FILE", str(fake_mounts)),
+            mock.patch.dict(os.environ, {"NESTED_MANIFEST": nested_manifest}, clear=False),
+        ):
+            rc = quiet_cell.main([
+                "run",
+                "--ram-root", str(ram_root),
+                "--job-id", "15702",
+                "--dest", str(dest_nested),
+                "--",
+                sys.executable, "-c", nested_script,
+            ])
+        self.assertEqual(rc, 0)
+        self.assertTrue((dest_nested / "nested-run/run0-small-1t.csv").is_file())
+        self.assertTrue((dest_nested / "nested-run/run.yaml").is_file())
+        nested_qjson = json.loads((dest_nested / "quiet.json").read_text())
+        self.assertIs(nested_qjson["accepted"], True)
+        self.assertEqual(nested_qjson["cell_exit_code"], 0)
+        self.assertEqual(nested_qjson["ram_stage"]["copied_to"], str(dest_nested))
+        self.assertIs(nested_qjson["frequency_below_floor"], True)
+        self.assertEqual(nested_qjson["frequency"]["below_floor_count"], 3)
+        self.assertEqual(nested_qjson["frequency"]["min_freq_khz"], 2_850_000)
+        self.assertEqual(nested_qjson["frequency"]["freq_khz"]["min"], 2_000_000)
+        self.assertEqual(nested_qjson["frequency"]["freq_khz"]["median"], 2_990_000.0)
+        self.assertEqual(len(nested_qjson["frequency"]["below_floor_cells"]), 2)
 
 
 if __name__ == "__main__":
