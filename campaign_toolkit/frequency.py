@@ -12,17 +12,20 @@ macOS, where it reports almost nothing. The samples are retained beside the cell
 manifest. A profile may declare `min_freq_khz`; a row below it carries a problem, the recorder
 exits non-zero and the run is not published -- the same mechanics a bad CPU allocation uses.
 
-The first sample is taken before `pinned.sh` runs its idle gate. On a host that scales the clock
-down at idle that idle value is part of the row's `min`, so a cell that held the floor while it was
-measured can still trip a declared `min_freq_khz`. The guard is opt-in; this is stated, not
-corrected here.
+The recorder uses acknowledged b1 boundaries from the selected `pinned.sh`: no reads occur
+in idle gates or retry waits, and rejected attempts contribute no samples. The first periodic
+read is one interval after start; a short cell may honestly produce no samples.
 """
 from __future__ import annotations
 
 import csv
+import hashlib
 import os
 import pathlib
+import select
+import socket
 import statistics
+import subprocess
 import threading
 import time
 
@@ -109,7 +112,8 @@ def summarise(samples) -> dict:
 def guard(min_freq_khz, stats, *, cells) -> tuple[str, list[str]]:
     """The row's status and problems against a profile's optional `min_freq_khz`.
 
-    Absent (`None`) is no guard: the row is `ok` even when nothing was readable, because the
+    Zero samples in a successful cell is always `unmeasured`. Otherwise absent (`None`) is
+    no floor guard: the row is `ok` even when nothing was readable, because the
     manifest and the sidecar say the value is null rather than a number. A row whose cells all
     failed (`cells == 0`) has no measured cell to evaluate against `min_freq_khz` (the failure is
     already recorded in `failed_cells`), so it is `ok` here rather than `unmeasured`. Otherwise a
@@ -120,6 +124,8 @@ def guard(min_freq_khz, stats, *, cells) -> tuple[str, list[str]]:
     the old `unmeasured` for a row that measured nothing, so this is a deliberate break for
     out-of-tree callers of the public `frequency.guard` - pass `cells=row["cells"]`.
     """
+    if cells and stats.get("sample_count") == 0:
+        return "unmeasured", ["no measurement produced: no in-cell frequency samples"]
     if min_freq_khz is None or cells == 0:
         return "ok", []
     freq = stats.get("freq_khz")
@@ -130,6 +136,114 @@ def guard(min_freq_khz, stats, *, cells) -> tuple[str, list[str]]:
         return "below_min_freq", [f"the measured CPUs fell to {freq['min']} kHz, below the "
                                   f"profile's min_freq_khz {min_freq_khz}"]
     return "ok", []
+
+
+def cell_verdict(cells):
+    """A sampled cell cannot hide another cell's missing evidence or real clock dip."""
+    statuses = {cell["status"] for cell in cells}
+    status = ("below_min_freq" if "below_min_freq" in statuses else
+              "unmeasured" if "unmeasured" in statuses else "ok")
+    return status, [f"{cell['sample_file']}: {problem}"
+                    for cell in cells for problem in cell["problems"]]
+
+
+BOUNDARY_PROTOCOL = "b1"
+
+
+def script_identity(path) -> dict:
+    """Check the selected copy, never substitute the toolkit's copy for a legacy script."""
+    path = pathlib.Path(path).resolve()
+    content = path.read_bytes()
+    if b"# boundary-protocol: b1" not in content.splitlines():
+        raise ValueError(f"{path}: requires boundary protocol {BOUNDARY_PROTOCOL}; "
+                         "update this script in its owning repository before measuring")
+    return {"path": str(path), "sha256": hashlib.sha256(content).hexdigest(),
+            "protocol": BOUNDARY_PROTOCOL}
+
+
+def run_pinned(args, *, sampler, env, **kwargs):
+    """Run b1 with a private, acknowledged channel, independent of captured stdout/stderr.
+
+    One observer thread both consumes boundaries and reads sysfs. STOP is acknowledged only
+    after reads have ceased; the shell cannot enter its post-idle gate before that ACK.
+    Only ACCEPT retains evidence. The command itself does not inherit the control descriptor.
+    """
+    if sampler is None:
+        return subprocess.run(args, env=env, **kwargs)
+    error = None
+    accepted = False
+    verdict_received = False
+    parent, child = socket.socketpair()
+
+    def observe():
+        nonlocal accepted, verdict_received, error
+        state = "idle"
+        try:
+            sampler._pin_thread()
+            with parent.makefile("rb") as incoming:
+                while not sampler._stop.is_set():
+                    ready, _, _ = select.select([parent], [], [],
+                                                sampler.interval if state == "running" else None)
+                    if not ready:
+                        sampler.take()
+                        continue
+                    message = incoming.readline()
+                    if not message:
+                        break
+                    marker = message.decode().strip()
+                    if marker == "start" and state == "idle":
+                        verdict_received = False
+                        accepted = False
+                        sampler.samples.clear()
+                        state = "running"
+                    elif marker == "stop" and state == "running":
+                        state = "stopped"
+                    elif marker in ("accept", "discard") and state == "stopped":
+                        verdict_received = True
+                        accepted = marker == "accept"
+                        if not accepted:
+                            sampler.samples.clear()
+                        state = "accepted" if accepted else "idle"
+                    else:
+                        raise ValueError(f"invalid b1 boundary {marker!r} in {state}")
+                    parent.sendall(b"ok\n")
+        except Exception as exc:
+            error = exc
+            try:
+                parent.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        finally:
+            if not accepted:
+                sampler.samples.clear()
+
+    worker = threading.Thread(target=observe, name="campaign-frequency", daemon=True)
+    sampler._thread = worker
+    try:
+        worker.start()
+        result = subprocess.run(args, env={**env, "PINNED_BOUNDARY_FD": str(child.fileno())},
+                                pass_fds=(child.fileno(),), **kwargs)
+    finally:
+        child.close()
+        try:
+            parent.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        sampler.stop()
+        parent.close()
+    if worker.is_alive():
+        raise RuntimeError("frequency sampler did not stop; no measurement accepted")
+    if error is not None:
+        raise RuntimeError(f"frequency boundary protocol failed: {error}") from error
+    if result.returncode != 0:
+        sampler.samples.clear()
+        if not verdict_received:
+            raise RuntimeError(
+                f"frequency boundary protocol b1 failed: exit {result.returncode} without accept/discard record"
+            )
+    elif not accepted:
+        raise RuntimeError("frequency boundary protocol b1: successful command supplied no accepted window")
+    return result
 
 
 def write_samples(path, samples) -> None:
@@ -224,7 +338,6 @@ class Sampler:
         self.samples: list[dict] = []
         self.pin_error: str | None = None
         self._stop = threading.Event()
-        self._ready = threading.Event()
         self._lock = threading.Lock()
         self._closed = False
         self._thread: threading.Thread | None = None
@@ -249,38 +362,13 @@ class Sampler:
             # manifest's observer field says where they were meant to be taken from.
             self.pin_error = str(exc)
 
-    def _run(self) -> None:
-        self._pin_thread()
-        self._ready.set()
-        while True:
-            self.take()
-            if self._stop.wait(self.interval):
-                return
-
-    def start(self) -> "Sampler":
-        if self.cpus and self._thread is None:
-            self._thread = threading.Thread(target=self._run, name="campaign-frequency",
-                                            daemon=True)
-            self._thread.start()
-            # Wait until the sampling thread has taken its affinity (or failed to) before the
-            # measured process starts, so the first sample is taken from the intended CPUs.
-            self._ready.wait(timeout=5.0)
-        return self
-
     def stop(self) -> "Sampler":
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=max(1.0, min(self.interval, 30.0)))
-            # Keep the handle when the bounded join did not finish: the thread is still alive and
-            # a later `start()` must not start a second one. `_closed` still stops it appending.
+            # Keep the handle if the bounded join did not finish; `_closed` stops late appends.
             if not self._thread.is_alive():
                 self._thread = None
         with self._lock:
             self._closed = True
         return self
-
-    def __enter__(self) -> "Sampler":
-        return self.start()
-
-    def __exit__(self, *exc) -> None:
-        self.stop()

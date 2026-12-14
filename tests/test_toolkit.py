@@ -32,6 +32,9 @@ from campaign_toolkit import (  # noqa: E402
     jsonschema_lite, pin_recorded, publish_report, record_run, report_run, union_index, validate_run,
 )
 
+REAL_RUN_PINNED = frequency.run_pinned
+REAL_SCRIPT_IDENTITY = frequency.script_identity
+
 FIXTURE = TOOLKIT / "tests/fixture"
 SUITE_REL = "benchmarks/suites/fixture-kernels.yaml"
 RUN_A_REL = "data/results/fixture-cpu/fixture-kernels/20260101T000000Z"
@@ -61,6 +64,8 @@ def _walk(node):
 
 class FixtureCampaignTest(unittest.TestCase):
     def setUp(self):
+        from tests.frequency_fixture import patch_frequency
+        patch_frequency(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.tmp.name) / "campaign"
         shutil.copytree(FIXTURE, self.root)
@@ -286,6 +291,169 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertIn('observer `1-7`', report)
         self.assertIn('min 3000000 kHz, mean 3000000.0 kHz', report)
         self.assertIn('max 47.5 °C', report)
+
+    def test_legacy_protocol_is_refused_before_any_cell(self):
+        with mock.patch.object(frequency, 'script_identity', side_effect=ValueError('requires boundary protocol b1')):
+            with self.assertRaisesRegex(SystemExit, r'^ERROR: /.*profiles\.yaml: requires boundary protocol b1$'):
+                self._record_with_frequency('legacy')
+        frequency.run_pinned.assert_not_called()
+        with mock.patch.object(frequency, 'script_identity', side_effect=REAL_SCRIPT_IDENTITY):
+            with self.assertRaises(SystemExit) as raised:
+                self._record_with_frequency('legacy-real')
+        message = str(raised.exception)
+        self.assertEqual(message.count('boundary protocol b1'), 1, message)
+        self.assertEqual(message.count('profiles.yaml'), 1, message)
+
+    def test_boundary_failure_aborts_with_a_cell_named_error(self):
+        with mock.patch.object(frequency, 'run_pinned', side_effect=RuntimeError('no accepted window')):
+            with self.assertRaisesRegex(SystemExit, r'ERROR: cell run0-small-1t, /.*no accepted window'):
+                self._record_with_frequency('bad-boundary')
+
+    def test_exec_oserror_exits_cleanly_through_record_run_error_path(self):
+        real_run = subprocess.run
+        missing = self.root / 'missing-pinned.sh'
+
+        def run(args, *, sampler, env, **kwargs):
+            with mock.patch.object(frequency.subprocess, 'run', real_run):
+                return REAL_RUN_PINNED([str(missing)], sampler=sampler, env=env, **kwargs)
+
+        with mock.patch.object(frequency, 'run_pinned', side_effect=run):
+            with self.assertRaisesRegex(
+                SystemExit, r'ERROR: cell run0-small-1t, /.*run aborted without publication'
+            ):
+                self._record_with_frequency('exec-oserror')
+
+    def test_shell_protocol_failure_aborts_without_archiving_cells(self):
+        real_run = subprocess.run
+        script = self.root / 'broken-pinned.sh'
+        cases = (
+            (74, ()),
+            (74, ('start', 'stop')),
+            (74, ('start', 'stop', 'discard', 'start', 'stop')),
+            (9, ()),
+        )
+        for index, (status, markers) in enumerate(cases):
+            with self.subTest(status=status, markers=markers):
+                script.write_text('#!/bin/bash\n# boundary-protocol: b1\n'
+                                  + ''.join(f'printf "{marker}\\n" >&$PINNED_BOUNDARY_FD\n'
+                                            'read -r ack <&$PINNED_BOUNDARY_FD\n'
+                                            for marker in markers)
+                                  + f'exit {status}\n')
+                script.chmod(0o755)
+
+                def run(args, *, sampler, env, **kwargs):
+                    with mock.patch.object(frequency.subprocess, 'run', real_run):
+                        return REAL_RUN_PINNED([str(script)], sampler=sampler, env=env, **kwargs)
+
+                label = f'protocol-exit-{status}-{index}'
+                with mock.patch.object(frequency, 'run_pinned', side_effect=run):
+                    with mock.patch.object(record_run, 'failed_cell') as archive:
+                        with self.assertRaisesRegex(
+                            SystemExit,
+                            rf'cell run0-small-1t, .*protocol b1 failed: exit {status} without accept/discard record',
+                        ):
+                            self._record_with_frequency(label)
+                        archive.assert_not_called()
+                runs = list((self.root / RUN_A_REL).parent.glob(f'*-{label}'))
+                self.assertTrue(runs)
+                for run_dir in runs:
+                    self.assertFalse((run_dir / 'run.yaml').exists())
+                    self.assertEqual(list(run_dir.glob('*.freq.csv')), [])
+
+    def test_measured_command_nonzero_exit_archives_failed_cell_instead_of_aborting(self):
+        real_run = subprocess.run
+        original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
+        source_csv = self.root / RUN_A_REL / original['result_files'][0]
+        script = self.root / 'fake-pinned-exit9.sh'
+        script.write_text(f'''#!/bin/bash
+# boundary-protocol: b1
+printf "start\\n" >&$PINNED_BOUNDARY_FD
+read -r ack <&$PINNED_BOUNDARY_FD
+if [[ "$(basename "$PINNED_CSV")" == "run0-small-1t.csv" ]]; then
+    printf "stop\\n" >&$PINNED_BOUNDARY_FD
+    read -r ack <&$PINNED_BOUNDARY_FD
+    printf "discard\\n" >&$PINNED_BOUNDARY_FD
+    read -r ack <&$PINNED_BOUNDARY_FD
+    echo "harness cell error" >&2
+    exit 9
+fi
+sleep 0.08
+cp "{source_csv}" "$PINNED_CSV"
+printf "stop\\n" >&$PINNED_BOUNDARY_FD
+read -r ack <&$PINNED_BOUNDARY_FD
+printf "accept\\n" >&$PINNED_BOUNDARY_FD
+read -r ack <&$PINNED_BOUNDARY_FD
+exit 0
+''')
+        script.chmod(0o755)
+
+        def run(args, *, sampler, env, **kwargs):
+            sampler.interval = 0.02
+            with mock.patch.object(frequency.subprocess, 'run', real_run):
+                return REAL_RUN_PINNED([str(script)], sampler=sampler, env=env, **kwargs)
+
+        with mock.patch.object(frequency, 'run_pinned', side_effect=run):
+            code, run_dir = self._record_with_frequency('cmd-exit-9', min_freq=2_500_000, aa=2)
+        self.assertEqual(code, 0)
+        manifest = campaign.load(run_dir / 'run.yaml')
+        self.assertEqual(manifest['result_files'], ['run1-small-1t.csv'])
+        (cell,) = manifest['failed_cells']
+        self.assertEqual((cell['cell'], cell['repeat'], cell['threads'], cell['status'], cell['kind']),
+                         ('run0-small-1t', 0, 1, 9, 'exit'))
+        self.assertEqual(validate_run.validate(str(run_dir / 'run.yaml')), [])
+
+    def test_measured_command_exit_74_refuses_run_as_guard_verdict_not_protocol_failure(self):
+        real_run = subprocess.run
+        script = self.root / 'fake-pinned-exit74.sh'
+        script.write_text('''#!/bin/bash
+# boundary-protocol: b1
+printf "start\\n" >&$PINNED_BOUNDARY_FD
+read -r ack <&$PINNED_BOUNDARY_FD
+printf "stop\\n" >&$PINNED_BOUNDARY_FD
+read -r ack <&$PINNED_BOUNDARY_FD
+printf "discard\\n" >&$PINNED_BOUNDARY_FD
+read -r ack <&$PINNED_BOUNDARY_FD
+echo "harness io error" >&2
+exit 74
+''')
+        script.chmod(0o755)
+
+        def run(args, *, sampler, env, **kwargs):
+            sampler.interval = 0.02
+            with mock.patch.object(frequency.subprocess, 'run', real_run):
+                return REAL_RUN_PINNED([str(script)], sampler=sampler, env=env, **kwargs)
+
+        with mock.patch.object(frequency, 'run_pinned', side_effect=run):
+            with mock.patch.object(record_run, 'failed_cell') as archive:
+                with self.assertRaises(SystemExit) as ctx:
+                    self._record_with_frequency('cmd-exit-74', min_freq=2_500_000, aa=2)
+                archive.assert_not_called()
+        msg = str(ctx.exception)
+        self.assertIn('ERROR: run refused (exit 74)', msg)
+        self.assertNotIn('protocol b1 failed', msg)
+        self.assertNotIn('boundary evidence is invalid', msg)
+
+    def test_zero_sample_cells_are_recorded_unmeasured_and_not_published(self):
+        def no_samples(args, *, sampler, env, **kwargs):
+            return subprocess.run(args, env=env, **kwargs)
+
+        with mock.patch.object(frequency, 'run_pinned', side_effect=no_samples):
+            code, run = self._record_with_frequency('zero-samples', min_freq=2_900_000)
+        self.assertEqual(code, 1)
+        manifest = campaign.load(run / 'run.yaml')
+        row = manifest['threads']['frequency']['rows']['1']
+        self.assertEqual(row['status'], 'unmeasured')
+        self.assertEqual(row['sample_count'], 0)
+        self.assertEqual(row['cell_measurements'][0]['status'], 'unmeasured')
+        self.assertEqual(row['pinned_script']['protocol'], 'b1')
+        self.assertTrue(pathlib.Path(row['pinned_script']['path']).is_absolute())
+        self.assertEqual(len(row['pinned_script']['sha256']), 64)
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        self.assertIn('no measurement produced', '\n'.join(report_run.frequency_lines(manifest)))
+        manifest.pop('local_commits_allowed', None)
+        (run / 'run.yaml').write_text(yaml.safe_dump(manifest, sort_keys=False))
+        with self.assertRaisesRegex(SystemExit, 'min_freq_khz'):
+            publish_report.main([str(run)], root=self.root)
 
     def test_a_row_below_the_declared_min_freq_is_not_published(self):
         code, run = self._record_with_frequency('slow', min_freq=3_100_000)

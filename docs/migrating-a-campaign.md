@@ -42,6 +42,34 @@ and the harness's v2 surface (`tcbench verify`/`run`), and only then a real run 
 Its harness lives in the measured repository, so the v2 CLI has to be extended there first; that is
 the same shape the guide's last section describes for `tlbench`.
 
+## Frequency boundary protocol b1
+
+The selected `pinned.sh` must carry the exact line `# boundary-protocol: b1` and implement the
+protocol in this repository's `benchmarks/scripts/pinned.sh`. Update it in its owning repository,
+keeping its attribution. Each frequency row records the selected absolute path, SHA-256 and `b1`.
+
+The recorder supplies `PINNED_BOUNDARY_FD`, a private duplex descriptor. The shell sends newline
+terminated `start` immediately before the measured command, `stop` immediately afterwards (also
+on command failure), then `accept` after a successful post-idle gate or `discard` otherwise.
+Each marker requires an `ok` acknowledgement. The shell closes this descriptor in the measured
+child. Without the descriptor, standalone and verification invocations keep their normal behavior.
+A requested boundary channel cannot silently fall back to unpinned execution.
+
+The observer thread waits for `start`, reads periodically only while that window is active, and
+acknowledges `stop` only after sampling has ceased. Neither idle gate nor retry waits are sampled;
+only accepted attempts are retained. This channel keeps sysfs reading, observer affinity and
+sidecar/manifest ownership in Python instead of duplicating that machinery in the shell. It also
+avoids parsing delayed or interleaved diagnostic output as control messages. Direct sampler callers
+must use `frequency.run_pinned(..., sampler=..., env=...)`; the ungated `Sampler.start()` and
+context-manager entry points have been removed so there is only one background sampling loop.
+
+There is no forced initial/final sample: the first read is one sampling interval after `start`.
+A cell shorter than the interval can have zero samples. Such a cell is `unmeasured` with a reason,
+even without a floor; another cell's statistics cannot make it pass. Every new row includes
+`cell_measurements` alongside its aggregate statistics. If every cell has zero samples, the report
+says **no measurement produced** and publication is refused. `min_freq_khz` remains strict for
+all collected in-cell readings, including startup dips; no warm-up exclusion or grace band applies.
+
 ## Steps per campaign
 
 1. **Descriptor** `benchmarks/campaign.yaml` (model: `colmat-benchmark`): `measured` (name, url, pin file,
@@ -53,7 +81,9 @@ the same shape the guide's last section describes for `tlbench`.
 2. **Shims**: replace each copied script with a three-line shim over the toolkit, as
    `colmat-benchmark/scripts/*.py` does (`from campaign_toolkit.record_run import main`), and keep the
    campaign's own `benchmarks/scripts/{pinned.sh,idle_cpus.py}` (the toolkit looks for the protocol in
-   the measured checkout or the campaign through `descriptor.measured.protocol`).
+   the measured checkout or the campaign through `descriptor.measured.protocol`). For pinned
+   recording, update that selected copy to boundary protocol **b1** (see below); the recorder
+   refuses a legacy copy before any cell and never substitutes the toolkit's script.
 3. **Pin** the toolkit in `requirements.txt`
    (`-e git+https://github.com/tensor4all/campaign-toolkit@<commit>#egg=campaign-toolkit`).
 4. **Admission and measurement**: the toolkit already derives the measured CPU sets from sysfs, refuses

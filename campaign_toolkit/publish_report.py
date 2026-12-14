@@ -62,9 +62,9 @@ def publish(run_dir):
                      f"{key}T: {p}" for key, row in allocation["rows"].items() for p in row["problems"]))
     frequency = (manifest["threads"] or {}).get("frequency")
     if frequency and not frequency["ok"]:
-        sys.exit(f"ERROR: {run_dir}/run.yaml records a row that cannot show it held the "
-                 f"profile's min_freq_khz (threads.frequency.ok is false); the cells were measured "
-                 f"under a clock dip or with no readable clock. Nothing published:\n  " + "\n  ".join(
+        sys.exit(f"ERROR: {run_dir}/run.yaml records missing frequency evidence or a row that "
+                 f"cannot show it held the profile's min_freq_khz (threads.frequency.ok is false). "
+                 f"Nothing published:\n  " + "\n  ".join(
                      f"{key}T: {p}" for key, row in frequency["rows"].items() for p in row["problems"]))
     verification = manifest.get("verification") or {}
     if verification.get("ok") is False or verification.get("status") == "failed":

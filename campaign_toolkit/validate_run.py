@@ -13,7 +13,7 @@ import pathlib
 import subprocess
 import sys
 
-from . import descriptor, diagnostics, jsonschema_lite, quiet_cell
+from . import descriptor, diagnostics, frequency, jsonschema_lite, quiet_cell
 from .campaign import (canonical_engines, collector_engines, collector_of_engines, engines_for_arm,
                        find_suite, load, populations, same_populations, threads_for,
                        vendor_engines, vendor_of_engines)
@@ -317,8 +317,11 @@ def frequency_errors(manifest, run_dir=None):
     be beside the cells. The `cells == 0` rule is newer than some archived manifests: a run
     recorded before it can carry a row the recorder of the day called `unmeasured` with
     `cells == 0`, and re-validating that run now reports it (the current recorder cannot write
-    that row). Whether the guard failed is the recorder's and `publish_report`'s business, not a
-    malformed manifest.
+    that row). Rows without `cell_measurements` (pre-b1 manifests) keep the `sample_count >= cells`
+    rule; per-cell `cell_measurements` validation (which allows zero-sample `unmeasured` cells) is
+    newer than archived pre-b1 manifests, so archived manifests without `cell_measurements`
+    continue to be checked under the row-level `sample_count < cells` rule. Whether the guard
+    failed is the recorder's and `publish_report`'s business, not a malformed manifest.
     """
     threads = manifest["threads"]
     record = threads.get("frequency")
@@ -344,14 +347,14 @@ def frequency_errors(manifest, run_dir=None):
         if status in ("below_min_freq", "unmeasured"):
             if not row["problems"]:
                 errors.append(f"threads.frequency.rows[{key}] is {status} and lists no problem")
-            if floor is None:
+            if floor is None and (status == "below_min_freq" or "cell_measurements" not in row):
                 errors.append(f"threads.frequency.rows[{key}] is {status} without a declared min_freq_khz")
         elif row["problems"]:
             errors.append(f"threads.frequency.rows[{key}] is ok but lists a problem")
         if status == "below_min_freq" and (freq is None or floor is None or freq["min"] >= floor):
             errors.append(f"threads.frequency.rows[{key}] says below_min_freq but its samples do not "
                           f"show a frequency below {floor}")
-        if status == "unmeasured" and freq is not None:
+        if status == "unmeasured" and freq is not None and "cell_measurements" not in row:
             errors.append(f"threads.frequency.rows[{key}] says unmeasured but records a frequency")
         if row["cells"] == 0 and status != "ok":
             errors.append(f"threads.frequency.rows[{key}] has cells == 0 (no measured cell) and "
@@ -366,8 +369,35 @@ def frequency_errors(manifest, run_dir=None):
         if row["cells"] != len(row["samples"]):
             errors.append(f"threads.frequency.rows[{key}] names {len(row['samples'])} sample file(s) "
                           f"for {row['cells']} cell(s)")
-        if row["sample_count"] < row["cells"]:
+        if row["sample_count"] == 0 and freq is not None:
+            errors.append(f"threads.frequency.rows[{key}] claims frequency from zero samples")
+        cells = row.get("cell_measurements")
+        if cells is None and row["sample_count"] < row["cells"]:
             errors.append(f"threads.frequency.rows[{key}] has fewer samples than cells")
+        if (cells is None) != (row.get("pinned_script") is None):
+            errors.append(f"threads.frequency.rows[{key}] needs both cell_measurements and pinned_script")
+        if cells is not None:
+            if [cell["sample_file"] for cell in cells] != row["samples"]:
+                errors.append(f"threads.frequency.rows[{key}] cell evidence disagrees with samples")
+            if sum(cell["sample_count"] for cell in cells) != row["sample_count"]:
+                errors.append(f"threads.frequency.rows[{key}] cell sample counts do not sum to the row")
+            for cell in cells:
+                label = f"threads.frequency.rows[{key}] cell {cell['sample_file']}"
+                expected_status, expected_problems = frequency.guard(floor, cell, cells=1)
+                if cell["status"] != expected_status or cell["problems"] != expected_problems:
+                    errors.append(f"{label} status/problems disagree with its in-cell samples")
+                if cell["sample_count"] == 0 and (cell["freq_khz"] is not None or cell["temp_max_c"] is not None):
+                    errors.append(f"{label} claims statistics from zero samples")
+                if run_dir is not None and pathlib.PurePosixPath(cell["sample_file"]).name == cell["sample_file"]:
+                    path = pathlib.Path(run_dir) / cell["sample_file"]
+                    if path.is_file():
+                        with path.open(newline="") as handle:
+                            count = len({entry.get("sample") for entry in csv.DictReader(handle)})
+                        if count != cell["sample_count"]:
+                            errors.append(f"{label} sample_count disagrees with its raw sidecar")
+            expected_status, expected_problems = frequency.cell_verdict(cells)
+            if status != expected_status or row["problems"] != expected_problems:
+                errors.append(f"threads.frequency.rows[{key}] verdict disagrees with its cells")
         if row["sample_count"] == 0 and row["temp_max_c"] is not None:
             errors.append(f"threads.frequency.rows[{key}] records a temperature from no samples")
         if run_dir is not None:

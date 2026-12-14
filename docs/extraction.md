@@ -53,7 +53,7 @@ harness (as `faer-benchmark` does) has them.
 
 | file here | source | note |
 |---|---|---|
-| `benchmarks/scripts/pinned.sh` | `benchmarks/scripts/pinned.sh` | copied verbatim, including its in-file attribution |
+| `benchmarks/scripts/pinned.sh` | `benchmarks/scripts/pinned.sh` | originally copied verbatim; now adds acknowledged b1 frequency boundaries, retaining its in-file attribution |
 | `benchmarks/scripts/idle_cpus.py` | `benchmarks/scripts/idle_cpus.py` | copied verbatim, including its in-file attribution |
 
 Both are themselves adapted from `tensor4all/tprims-rs`

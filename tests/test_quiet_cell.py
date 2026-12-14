@@ -2500,6 +2500,8 @@ class BenchRamShellTest(unittest.TestCase):
 
 class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
     def setUp(self):
+        from tests.frequency_fixture import patch_frequency
+        patch_frequency(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
@@ -2881,6 +2883,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         if pinned_exit_code is not None:
             pinned.write_text(
                 "#!/usr/bin/env bash\n"
+                "# boundary-protocol: b1\n"
                 "set -euo pipefail\n"
                 "shift\n"
                 "[[ ${1:-} == -- ]] && shift\n"
@@ -2893,6 +2896,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         else:
             pinned.write_text(
                 "#!/usr/bin/env bash\n"
+                "# boundary-protocol: b1\n"
                 "set -euo pipefail\n"
                 "shift\n"
                 "[[ ${1:-} == -- ]] && shift\n"
@@ -3123,13 +3127,20 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         }))
         runner_py = self.root / "run_record.py"
         runner_py.write_text(
-            "import os, pathlib, sys\n"
+            "import os, pathlib, subprocess, sys\n"
             "from unittest import mock\n"
-            "from campaign_toolkit import record_run\n"
+            "from campaign_toolkit import frequency, record_run\n"
             "camp, lib = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
+            "def _run_pinned(args, *, sampler, env, **kwargs):\n"
+            "    result = subprocess.run(args, env=env, **kwargs)\n"
+            "    if sampler is not None and result.returncode == 0:\n"
+            "        sampler._pin_thread()\n"
+            "        sampler.take()\n"
+            "    return result\n"
             "with mock.patch.object(record_run, 'online_cpus', return_value=set(range(16))), \\\n"
             "     mock.patch.object(record_run, 'l3_domain', side_effect=lambda c: set(range(8)) if c < 8 else set(range(8, 16))), \\\n"
-            "     mock.patch.object(record_run, 'require_boost_disabled', return_value=None):\n"
+            "     mock.patch.object(record_run, 'require_boost_disabled', return_value=None), \\\n"
+            "     mock.patch.object(frequency, 'run_pinned', side_effect=_run_pinned):\n"
             "    rc = record_run.main(['evo2-fake-16c', 'tiny', '--checkout', str(lib), '--allow-local-commits', '--no-publish', '--label', 'outer'], root=camp)\n"
             "sys.exit(rc)\n"
         )

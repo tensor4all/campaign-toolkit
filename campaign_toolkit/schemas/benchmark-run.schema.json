@@ -642,7 +642,7 @@
             "ok",
             "rows"
           ],
-          "description": "Per-row samples of each measured CPU's `cpufreq/scaling_cur_freq` and the highest hwmon temperature, taken during the cells (#119). `ok` is false when a row's measured CPUs fell below the profile's optional `min_freq_khz` (or a declared floor could not be measured on a row with `cells > 0`; a row with `cells == 0`, whose cells all failed, is `ok` here because the failure is recorded in `failed_cells`); such a run is recorded but not published. A row with `cells == 0` must also be `ok` in the manifest itself (`validate_run`): that rule is newer than some archived manifests, so re-validating a run recorded before it can report a row that the recorder of the day wrote as `unmeasured`. Absent from manifests recorded before this field existed.",
+          "description": "Per-row samples of each measured CPU's `cpufreq/scaling_cur_freq` and the highest hwmon temperature, taken during the cells (#119). `ok` is false when a row's measured CPUs fell below the profile's optional `min_freq_khz` (or a declared floor could not be measured on a row with `cells > 0`; a row with `cells == 0`, whose cells all failed, is `ok` here because the failure is recorded in `failed_cells`); such a run is recorded but not published. A row with `cells == 0` must also be `ok` in the manifest itself (`validate_run`): that rule is newer than some archived manifests, so re-validating a run recorded before it can report a row that the recorder of the day wrote as `unmeasured`. Under boundary protocol b1, each cell has its own evidence: zero samples is unmeasured even without a floor, and any such cell prevents publication. The selected script identity is recorded per row; idle gates, retry waits and discarded attempts are excluded. Absent from manifests recorded before this field existed.",
           "properties": {
             "interval_s": {
               "type": "number",
@@ -727,6 +727,41 @@
                       },
                       "mean": {
                         "type": "number"
+                      }
+                    }
+                  },
+                  "pinned_script": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "sha256", "protocol"],
+                    "properties": {
+                      "path": {"type": "string", "pattern": "^/"},
+                      "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                      "protocol": {"enum": ["b1"]}
+                    }
+                  },
+                  "cell_measurements": {
+                    "type": "array",
+                    "description": "Accepted b1 windows only. A zero-sample cell is unmeasured with a reason, never inferred from another cell's statistics. Absent on older records.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["sample_file", "sample_count", "freq_khz", "temp_max_c", "status", "problems"],
+                      "properties": {
+                        "sample_file": {"type": "string"},
+                        "sample_count": {"type": "integer", "minimum": 0},
+                        "freq_khz": {
+                          "type": ["object", "null"],
+                          "additionalProperties": false,
+                          "required": ["min", "mean"],
+                          "properties": {
+                            "min": {"type": "number"},
+                            "mean": {"type": "number"}
+                          }
+                        },
+                        "temp_max_c": {"type": ["number", "null"]},
+                        "status": {"enum": ["ok", "below_min_freq", "unmeasured"]},
+                        "problems": {"type": "array", "items": {"type": "string"}}
                       }
                     }
                   },

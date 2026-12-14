@@ -161,19 +161,6 @@ class FrequencyTest(unittest.TestCase):
         self.assertIn("cells == 0", description)
         self.assertIn("re-validating a run recorded before it", description)
 
-    def test_start_pins_the_sampling_thread_and_records_a_pin_error(self):
-        freqs = fake_sysfs(self.root / "sysfs", {0: 3_000_000}, (45.0,))
-        sampler = frequency.Sampler({0}, observer={1, 2}, root=freqs,
-                                    clock=lambda: 1.0, interval=0.01)
-        with mock.patch.object(frequency.os, "sched_setaffinity",
-                               side_effect=OSError("affinity not permitted")):
-            sampler.start()
-            self.assertEqual(sampler.pin_error, "affinity not permitted")
-            sampler.stop()
-        self.assertIsNone(sampler._thread)
-        self.assertGreaterEqual(len(sampler.samples), 1)
-        self.assertEqual(frequency.summarise(sampler.samples)["freq_khz"]["min"], 3_000_000)
-
     def test_stop_that_outlives_its_bounded_join_keeps_the_thread_and_closes_the_list(self):
         empty = self.root / "empty"
         empty.mkdir()
@@ -252,6 +239,25 @@ class FrequencyTest(unittest.TestCase):
         )
         errors = validate_run.frequency_errors(missing_freq)
         self.assertTrue(any("is not unmeasured" in e for e in errors), errors)
+
+    def test_frequency_errors_keeps_sample_count_below_cells_rule_for_pre_b1_manifests(self):
+        pre_b1_short = self._frequency_manifest(
+            cells=2,
+            samples=["run0-small-1t.freq.csv", "run1-small-1t.freq.csv"],
+            sample_count=1,
+        )
+        errors = validate_run.frequency_errors(pre_b1_short)
+        self.assertTrue(any("fewer samples than cells" in e for e in errors), errors)
+        pre_b1_ok = self._frequency_manifest(
+            cells=2,
+            samples=["run0-small-1t.freq.csv", "run1-small-1t.freq.csv"],
+            sample_count=2,
+        )
+        self.assertEqual(validate_run.frequency_errors(pre_b1_ok), [])
+        doc = validate_run.frequency_errors.__doc__ or ""
+        self.assertIn("cell_measurements", doc)
+        self.assertIn("sample_count", doc)
+        self.assertIn("archived", doc)
 
     def test_campaign_declared_columns_are_appended_to_an_existing_csv(self):
         path = self.root / "cell.csv"

@@ -482,6 +482,8 @@ def frequency_lines(manifest):
         freq = row.get("freq_khz")
         if row.get("cells") == 0:
             reading = "no successful cell"
+        elif row.get("sample_count") == 0:
+            reading = "no measurement produced (all cells unmeasured)"
         else:
             freq_text = (f"min {freq['min']} kHz, mean {freq['mean']} kHz" if freq
                          else "frequency not readable (null)")
@@ -497,8 +499,11 @@ def frequency_lines(manifest):
         out.append(f"  - {key}T: {reading}; {where}{guard} "
                    f"({row['cells']} cell(s), {row['sample_count']} sample(s)){flag}")
     if not record["ok"]:
-        out.append("  - **This run measured a row below its profile's `min_freq_khz`; it is not "
-                   "published.**")
+        if all(row["sample_count"] == 0 for row in record["rows"].values()):
+            out.append("  - **no measurement produced: all cells are unmeasured; not published.**")
+        else:
+            out.append("  - **This run has missing frequency evidence or a row below its profile's "
+                       "`min_freq_khz`; it is not published.**")
     return out
 
 
