@@ -56,6 +56,8 @@ Console entry points (`campaign-record-run`, `campaign-validate-run`,
 
 ## Recording a run
 
+Campaign briefs and measurement reviews follow the [measurement-acceptance rule](docs/measurement-acceptance.md).
+
 A campaign records a run through `record_run` (its `scripts/record_run.py` shim). A suite that
 declares no vendor engine is recorded without a vendor selection, and its manifest omits the
 `vendor` block entirely (absence, not null). A suite that measures an engine whose provider is
