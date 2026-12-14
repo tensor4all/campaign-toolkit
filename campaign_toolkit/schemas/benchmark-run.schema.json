@@ -642,7 +642,7 @@
             "ok",
             "rows"
           ],
-          "description": "Per-row samples of each measured CPU's `cpufreq/scaling_cur_freq` and the highest hwmon temperature, taken during the cells (#119). `ok` is false when a row's measured CPUs fell below the profile's optional `min_freq_khz` (or a declared floor could not be measured on a row with `cells > 0`; a row with `cells == 0`, whose cells all failed, is `ok` here because the failure is recorded in `failed_cells`); such a run is recorded but not published. A row with `cells == 0` must also be `ok` in the manifest itself (`validate_run`): that rule is newer than some archived manifests, so re-validating a run recorded before it can report a row that the recorder of the day wrote as `unmeasured`. Under boundary protocol b1, each cell has its own evidence: zero samples is unmeasured even without a floor, and any such cell prevents publication. The selected script identity is recorded per row; idle gates, retry waits and discarded attempts are excluded. Absent from manifests recorded before this field existed.",
+          "description": "Per-row samples of each measured CPU's effective frequency (APERF/MPERF where exposed, fallback `cpufreq/scaling_cur_freq`) and the highest hwmon temperature, taken during the cells (#119, #153). A sample below the profile's optional `min_freq_khz` is recorded (`status: below_min_freq`, `frequency_below_floor: true`, `below_floor_cells`) without failing the cell or blocking publication (#153). `ok` is false only when a declared floor could not be measured on a row with `cells > 0` or a b1 cell produced zero samples (a row with `cells == 0`, whose cells all failed, is `ok` here because the failure is recorded in `failed_cells`); such an unmeasured run is recorded but not published. A row with `cells == 0` must also be `ok` in the manifest itself (`validate_run`): that rule is newer than some archived manifests, so re-validating a run recorded before it can report a row that the recorder of the day wrote as `unmeasured`. Under boundary protocol b1, each cell has its own evidence: zero samples is unmeasured even without a floor, and any such cell prevents publication. The selected script identity is recorded per row; idle gates, retry waits and discarded attempts are excluded. Absent from manifests recorded before this field existed.",
           "properties": {
             "interval_s": {
               "type": "number",
@@ -654,6 +654,91 @@
             },
             "ok": {
               "type": "boolean"
+            },
+            "frequency_below_floor": {
+              "type": "boolean",
+              "description": "True when any in-cell frequency sample fell below the profile's declared min_freq_khz floor. Recorded without failing the cell or blocking publication (#153)."
+            },
+            "min_freq_khz": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "description": "The profile's declared frequency floor (kHz) used for this run, or null when no floor was declared."
+            },
+            "freq_khz": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "required": [
+                "min",
+                "mean"
+              ],
+              "properties": {
+                "min": {
+                  "type": "number"
+                },
+                "median": {
+                  "type": "number"
+                },
+                "mean": {
+                  "type": "number"
+                }
+              }
+            },
+            "below_floor_cells": {
+              "type": "array",
+              "description": "Cells and rounds where at least one in-cell frequency sample fell below the declared floor.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cell",
+                  "round",
+                  "threads",
+                  "min_freq_khz",
+                  "freq_khz"
+                ],
+                "properties": {
+                  "cell": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "round": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "threads": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "min_freq_khz": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "freq_khz": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "min",
+                      "median"
+                    ],
+                    "properties": {
+                      "min": {
+                        "type": "number"
+                      },
+                      "median": {
+                        "type": "number"
+                      },
+                      "mean": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                }
+              }
             },
             "rows": {
               "type": "object",
@@ -725,10 +810,16 @@
                       "min": {
                         "type": "integer"
                       },
+                      "median": {
+                        "type": "number"
+                      },
                       "mean": {
                         "type": "number"
                       }
                     }
+                  },
+                  "frequency_below_floor": {
+                    "type": "boolean"
                   },
                   "pinned_script": {
                     "type": "object",
@@ -749,6 +840,8 @@
                       "required": ["sample_file", "sample_count", "freq_khz", "temp_max_c", "status", "problems"],
                       "properties": {
                         "sample_file": {"type": "string"},
+                        "cell": {"type": "string", "minLength": 1},
+                        "round": {"type": "integer", "minimum": 0},
                         "sample_count": {"type": "integer", "minimum": 0},
                         "freq_khz": {
                           "type": ["object", "null"],
@@ -756,6 +849,7 @@
                           "required": ["min", "mean"],
                           "properties": {
                             "min": {"type": "number"},
+                            "median": {"type": "number"},
                             "mean": {"type": "number"}
                           }
                         },
@@ -1401,6 +1495,111 @@
               },
               "restore_verified": {
                 "type": "boolean"
+              }
+            }
+          }
+        },
+        "frequency_below_floor": {
+          "type": "boolean",
+          "description": "True when any in-cell frequency sample fell below the declared floor. Recorded without affecting exit code, accepted, or copying to --dest (#153)."
+        },
+        "frequency": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "frequency_below_floor",
+            "min_freq_khz",
+            "freq_khz",
+            "below_floor_cells"
+          ],
+          "properties": {
+            "frequency_below_floor": {
+              "type": "boolean"
+            },
+            "min_freq_khz": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "freq_khz": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": false,
+              "required": [
+                "min",
+                "median"
+              ],
+              "properties": {
+                "min": {
+                  "type": "number"
+                },
+                "median": {
+                  "type": "number"
+                },
+                "mean": {
+                  "type": "number"
+                }
+              }
+            },
+            "source": {
+              "type": "string"
+            },
+            "sample_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "below_floor_cells": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "cell",
+                  "round",
+                  "threads",
+                  "min_freq_khz",
+                  "freq_khz"
+                ],
+                "properties": {
+                  "cell": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "round": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "threads": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "min_freq_khz": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "freq_khz": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "min",
+                      "median"
+                    ],
+                    "properties": {
+                      "min": {
+                        "type": "number"
+                      },
+                      "median": {
+                        "type": "number"
+                      },
+                      "mean": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                }
               }
             }
           }

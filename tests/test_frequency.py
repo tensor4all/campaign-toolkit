@@ -3,18 +3,34 @@
 Nothing here reads the host's real /sys: every test builds a fake tree (and, where a clock is
 needed, a fake clock), so the expected min/mean/max are exact and the test stays small.
 """
+import contextlib
 import csv
+import io
 import json
+import os
 import pathlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest import mock
 
+import yaml
+
 TOOLKIT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOLKIT))
 
-from campaign_toolkit import frequency, jsonschema_lite, record_run, validate_run  # noqa: E402
+from campaign_toolkit import (  # noqa: E402
+    declarations,
+    descriptor,
+    frequency,
+    jsonschema_lite,
+    publish_report,
+    quiet_cell,
+    record_run,
+    validate_run,
+)
 
 
 def fake_sysfs(root, freqs, temps=(45.0,)):
@@ -52,6 +68,7 @@ class FrequencyTest(unittest.TestCase):
         self.assertEqual([s["timestamp"] for s in sampler.samples], [100.0, 110.0, 120.0])
         summary = frequency.summarise(sampler.samples)
         self.assertEqual(summary["freq_khz"]["min"], 2_998_000)
+        self.assertEqual(summary["freq_khz"]["median"], 2_999_500.0)
         self.assertEqual(summary["freq_khz"]["mean"], round(17_995_000 / 6, 3))
         self.assertEqual(summary["temp_max_c"], 47.5)
         self.assertEqual(summary["sample_count"], 3)
@@ -303,6 +320,343 @@ class FrequencyTest(unittest.TestCase):
         sidecar = self.root / "nothing.freq.csv"
         frequency.write_samples(sidecar, [])
         self.assertEqual(sidecar.read_text(), ",".join(frequency.SAMPLE_FIELDS) + "\n")
+
+    def test_aperf_mperf_delta_wraparound_and_fallback_with_fixed_inputs(self):
+        sysfs = fake_sysfs(self.root / "aperf-sysfs", {1: 2_000_000}, (51.0,))
+        cpu1_cpufreq = sysfs / "sys/devices/system/cpu/cpu1/cpufreq"
+        (cpu1_cpufreq / "base_frequency").write_text("3000000\n")
+        self.assertEqual(frequency.base_freq_khz(sysfs, 1), 3_000_000)
+
+        # AMD nominal freq in MHz (< 100,000) and ACPI CPPC nominal_freq in MHz scale to kHz.
+        cpu2_cpufreq = sysfs / "sys/devices/system/cpu/cpu2/cpufreq"
+        cpu2_cpufreq.mkdir(parents=True)
+        (cpu2_cpufreq / "amd_pstate_nominal_freq").write_text("3000\n")
+        self.assertEqual(frequency.base_freq_khz(sysfs, 2), 3_000_000)
+        cpu3_cppc = sysfs / "sys/devices/system/cpu/cpu3/acpi_cppc"
+        cpu3_cppc.mkdir(parents=True)
+        (cpu3_cppc / "nominal_freq").write_text("2950\n")
+        self.assertEqual(frequency.base_freq_khz(sysfs, 3), 2_950_000)
+
+        # 64-bit unsigned wraparound and zero delta_mperf guard.
+        wrap_prev = ((1 << 64) - 1000, (1 << 64) - 1000)
+        wrap_curr = (2000, 2000)
+        self.assertEqual(frequency.aperf_mperf_freq_khz(wrap_prev, wrap_curr, 3_000_000), 3_000_000)
+        self.assertIsNone(frequency.aperf_mperf_freq_khz((100, 500), (200, 500), 3_000_000))
+
+        # Fixed APERF/MPERF sequence during a cell (scaling_cur_freq stays at idle 2,000,000 kHz).
+        counters = iter([
+            (1_000_000, 1_000_000),  # baseline at start
+            (4_000_000, 4_000_000),  # 3,000,000 kHz
+            (6_700_000, 7_000_000),  # 2,700,000 kHz
+            (9_700_000, 10_000_000),  # 3,000,000 kHz
+        ])
+        clock = iter([10.0, 11.0, 12.0])
+        sampler = frequency.Sampler(
+            {1},
+            root=sysfs,
+            clock=lambda: next(clock),
+            aperf_mperf=lambda _root, _cpu: next(counters),
+        )
+        sampler.reset_window()
+        for _ in range(3):
+            sampler.take()
+        self.assertTrue(sampler.used_aperf_mperf)
+        self.assertEqual(sampler.source_description(), frequency.SOURCE_APERF_MPERF)
+        summary = frequency.summarise(sampler.samples)
+        self.assertEqual(summary["sample_count"], 3)
+        self.assertEqual(summary["freq_khz"], {
+            "min": 2_700_000,
+            "median": 3_000_000.0,
+            "mean": 2_900_000.0,
+        })
+
+        # Fallback to scaling_cur_freq when APERF/MPERF is unavailable.
+        fallback = frequency.Sampler(
+            {1},
+            root=sysfs,
+            clock=lambda: 20.0,
+            aperf_mperf=lambda _root, _cpu: None,
+        )
+        fallback.reset_window()
+        fallback.take()
+        self.assertFalse(fallback.used_aperf_mperf)
+        self.assertEqual(fallback.source_description(), frequency.SOURCE)
+        self.assertEqual(frequency.summarise(fallback.samples)["freq_khz"]["min"], 2_000_000)
+
+    def test_evo2_profile_1t_is_not_pinned_to_cpu0_and_validates(self):
+        evo2 = descriptor.shared_profile("evo2-zen5-16c")
+        self.assertEqual(declarations.check_profile(evo2), [])
+        row_1t = next(row for row in evo2["thread_rows"] if row["threads"] == 1)
+        self.assertNotEqual(row_1t["measured"], "0")
+        self.assertNotIn("0", row_1t["measured"].split(","))
+
+    def test_record_only_below_floor_validation_and_unmeasured_precedence(self):
+        # cell_verdict gives unmeasured precedence over below_min_freq.
+        cells = [
+            {"sample_file": "run0.freq.csv", "status": "below_min_freq", "problems": ["dip"]},
+            {"sample_file": "run1.freq.csv", "status": "unmeasured", "problems": ["no samples"]},
+        ]
+        status, problems = frequency.cell_verdict(cells)
+        self.assertEqual(status, "unmeasured")
+        self.assertEqual(len(problems), 2)
+
+        # New #153 manifest with below_min_freq has ok=True and frequency_below_floor=True.
+        manifest = self._frequency_manifest(
+            min_freq_khz=2_850_000,
+            freq_khz={"min": 2_000_000, "median": 2_980_000.0, "mean": 2_660_000.0},
+            status="below_min_freq",
+            problems=["the measured CPUs fell to 2000000 kHz, below the profile's min_freq_khz 2850000"],
+            frequency_below_floor=True,
+        )
+        freq = manifest["threads"]["frequency"]
+        freq["ok"] = True
+        freq["frequency_below_floor"] = True
+        freq["min_freq_khz"] = 2_850_000
+        freq["freq_khz"] = {"min": 2_000_000, "median": 2_980_000.0, "mean": 2_660_000.0}
+        freq["below_floor_cells"] = [{
+            "cell": "run0-small-1t",
+            "round": 0,
+            "threads": 1,
+            "min_freq_khz": 2_850_000,
+            "freq_khz": {"min": 2_000_000, "median": 2_980_000.0, "mean": 2_660_000.0},
+        }]
+        self.assertEqual(validate_run.frequency_errors(manifest), [])
+
+        # Disagreement between frequency_below_floor and below_floor_cells is rejected.
+        freq["below_floor_cells"] = []
+        errors = validate_run.frequency_errors(manifest)
+        self.assertTrue(any("below_floor_cells disagrees" in e for e in errors), errors)
+
+    def test_below_floor_run_exits_zero_copies_to_dest_and_records_manifest_and_quiet_json(self):
+        # #153 end-to-end fixed-input test (no real timing, no sbatch, cross-platform):
+        # Floor is 2,850,000 kHz. Round 0 dips once to 2,000,000 kHz; Round 1 stays above floor.
+        # Verifies exit 0, results copied into --dest / data/results, per-round raw samples kept,
+        # exact min/median, floor, offending cell & round, frequency_below_floor=True in both
+        # manifest (run.yaml) and quiet.json, and exactly one WARNING line on stderr.
+        camp = self.root / "campaign"
+        shutil.copytree(TOOLKIT / "tests/fixture", camp)
+        subprocess.run(["git", "-C", str(camp), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(camp), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(camp), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(camp), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(camp), "commit", "-q", "-m", "fixture"], check=True)
+
+        ram_root = self.root / "fake-tmpfs"
+        ram_root.mkdir()
+        fake_mounts = self.root / "proc-mounts"
+        fake_mounts.write_text(f"tmpfs {ram_root.resolve()} tmpfs rw,nosuid,nodev 0 0\n")
+        profiles_path = camp / "benchmarks/profiles.yaml"
+        profiles = yaml.safe_load(profiles_path.read_text())
+        profiles["profiles"][0]["thread_rows"] = [
+            {"threads": 1, "measured": "1", "observer": "8-15"},
+        ]
+        profiles["profiles"][0]["min_freq_khz"] = 2_850_000
+        profiles["profiles"][0]["quiet_cell"] = {
+            "ram_root": str(ram_root),
+            "max_bytes": 10 * 1024 * 1024,
+            "user_units": ["kache.service", "docker.service"],
+        }
+        profiles_path.write_text(yaml.safe_dump(profiles, sort_keys=False))
+        suite_path = camp / "benchmarks/suites/fixture-kernels.yaml"
+        suite = yaml.safe_load(suite_path.read_text())
+        suite["runs"][0]["cpu_sets"] = ["1"]
+        suite["runs"][0]["threads"] = [1]
+        suite_path.write_text(yaml.safe_dump(suite, sort_keys=False))
+
+        run_a_dir = camp / "data/results/fixture-cpu/fixture-kernels/20260101T000000Z"
+        orig_manifest = yaml.safe_load((run_a_dir / "run.yaml").read_text())
+        source_csv = run_a_dir / orig_manifest["result_files"][0]
+
+        checkout = self.root / "lib"
+        checkout.mkdir()
+        subprocess.run(["git", "-C", str(checkout), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(checkout), "config", "user.email", "test@example.invalid"], check=True)
+        subprocess.run(["git", "-C", str(checkout), "config", "user.name", "Test"], check=True)
+        (checkout / "benchmarks/scripts").mkdir(parents=True)
+        shutil.copyfile(TOOLKIT / "benchmarks/scripts/pinned.sh", checkout / "benchmarks/scripts/pinned.sh")
+        (checkout / "benchmarks/scripts/idle_cpus.py").write_text("# fake\n")
+        subprocess.run(["git", "-C", str(checkout), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(checkout), "commit", "-q", "-m", "lib"], check=True)
+        lib_rev = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+
+        pin = {
+            "FIXTURE_REV": lib_rev,
+            "FIXTURE_DIRTY": "false",
+            "FIXTURE_DIR": str(checkout),
+            "BUILD_FEATURES": "",
+            "BIN_DIR": str(camp),
+        }
+
+        # Fixed per-round computing frequency samples (no real clock, no sleep):
+        # Round 0 dips once to 2,000,000 kHz (< 2,850,000); Round 1 stays above floor.
+        round_samples = {
+            "run0-small-1t.csv": [3_000_000, 2_000_000, 2_980_000],
+            "run1-small-1t.csv": [2_990_000, 3_000_000, 2_995_000],
+        }
+        fake_clock = iter([100.0, 101.0, 102.0, 200.0, 201.0, 202.0])
+        sysfs = fake_sysfs(self.root / "sysfs-below-floor", {1: 3_000_000}, (55.0,))
+
+        def fake_run_pinned(args, *, sampler, env, **kwargs):
+            csv_path = pathlib.Path(args[args.index("--csv") + 1])
+            shutil.copyfile(source_csv, csv_path)
+            if sampler is not None:
+                sampler.root = sysfs
+                sampler.clock = lambda: next(fake_clock)
+                sampler.reset_window()
+                for khz in round_samples[csv_path.name]:
+                    fake_sysfs(sysfs, {1: khz}, (55.0,))
+                    sampler.take()
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        real_subprocess_run = subprocess.run
+
+        def fake_subprocess_run(args, **kwargs):
+            if any(str(a) == "verify" for a in args):
+                return subprocess.CompletedProcess(args, 0, stdout="all comparisons within tolerance\n", stderr="")
+            return real_subprocess_run(args, **kwargs)
+
+        env_patch = {
+            "SLURM_JOB_ID": "15301",
+            "CAMPAIGN_QUIET_CELL": "1",
+        }
+        with contextlib.ExitStack() as stack, contextlib.redirect_stderr(io.StringIO()) as err:
+            stack.enter_context(mock.patch.dict(os.environ, env_patch, clear=False))
+            os.environ.pop("CAMPAIGN_BENCH_RAM_ROOT", None)
+            stack.enter_context(mock.patch.object(quiet_cell, "DEFAULT_MOUNTS_FILE", str(fake_mounts)))
+            stack.enter_context(mock.patch.object(record_run, "can_pin", return_value=True))
+            stack.enter_context(mock.patch.object(record_run.os, "sched_getaffinity", return_value={8}, create=True))
+            stack.enter_context(mock.patch.object(record_run, "online_cpus", return_value=set(range(16))))
+            stack.enter_context(mock.patch.object(record_run, "l3_domain", return_value=set(range(8))))
+            stack.enter_context(mock.patch.object(record_run, "require_quiet_observing_side", return_value=None))
+            stack.enter_context(mock.patch.object(record_run, "require_boost_disabled", return_value=None))
+            stack.enter_context(mock.patch.object(record_run, "build", return_value=pin))
+            stack.enter_context(mock.patch.object(record_run, "vendor_identity", return_value={"vendor.name": "openblas", "vendor.linkage": "shared"}))
+            stack.enter_context(mock.patch.object(record_run, "ancestor_processes", return_value=[]))
+            stack.enter_context(mock.patch.object(record_run.subprocess, "run", side_effect=fake_subprocess_run))
+            stack.enter_context(mock.patch.object(frequency, "run_pinned", side_effect=fake_run_pinned))
+            code = record_run.main(
+                [
+                    "fixture-cpu", "fixture-kernels",
+                    "--checkout", str(checkout),
+                    "--threads", "1",
+                    "--aa", "2",
+                    "--label", "below153",
+                    "--allow-local-commits",
+                    "--no-publish",
+                ],
+                root=camp,
+            )
+
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertFalse((ram_root / "15301").exists())
+
+        # Exactly one WARNING line on stderr for below-floor frequency, and no ERROR line.
+        stderr_text = err.getvalue()
+        warn_lines = [line for line in stderr_text.splitlines()
+                      if line.startswith("WARNING: sampled CPU frequency fell below floor")]
+        self.assertEqual(len(warn_lines), 1, stderr_text)
+        self.assertIn("2850000", warn_lines[0])
+        self.assertIn("run0-small-1t", warn_lines[0])
+        self.assertIn("round 0", warn_lines[0])
+        self.assertNotIn("ERROR:", stderr_text)
+
+        # Results copied from RAM stage into data/results/...
+        run_dir = sorted((camp / "data/results/fixture-cpu/fixture-kernels").glob("*-below153"))[-1]
+        for fname in ("run0-small-1t.csv", "run1-small-1t.csv",
+                      "run0-small-1t.freq.csv", "run1-small-1t.freq.csv",
+                      "run.yaml", "quiet.json", "report.md"):
+            self.assertTrue((run_dir / fname).is_file(), f"missing {fname}")
+
+        # Per-round raw samples are preserved unchanged.
+        with (run_dir / "run0-small-1t.freq.csv").open(newline="") as handle:
+            r0_rows = [int(r["freq_khz"]) for r in csv.DictReader(handle)]
+        with (run_dir / "run1-small-1t.freq.csv").open(newline="") as handle:
+            r1_rows = [int(r["freq_khz"]) for r in csv.DictReader(handle)]
+        self.assertEqual(r0_rows, [3_000_000, 2_000_000, 2_980_000])
+        self.assertEqual(r1_rows, [2_990_000, 3_000_000, 2_995_000])
+
+        # Manifest (run.yaml) records min, median, floor, offending cell/round, and mark.
+        manifest = yaml.safe_load((run_dir / "run.yaml").read_text())
+        freq = manifest["threads"]["frequency"]
+        self.assertIs(freq["ok"], True)
+        self.assertIs(freq["frequency_below_floor"], True)
+        self.assertEqual(freq["min_freq_khz"], 2_850_000)
+        # All 6 samples sorted: [2000000, 2980000, 2990000, 2995000, 3000000, 3000000] -> median 2992500.0
+        self.assertEqual(freq["freq_khz"]["min"], 2_000_000)
+        self.assertEqual(freq["freq_khz"]["median"], 2_992_500.0)
+        self.assertEqual(len(freq["below_floor_cells"]), 1)
+        offender = freq["below_floor_cells"][0]
+        self.assertEqual(offender["cell"], "run0-small-1t")
+        self.assertEqual(offender["round"], 0)
+        self.assertEqual(offender["threads"], 1)
+        self.assertEqual(offender["min_freq_khz"], 2_850_000)
+        self.assertEqual(offender["freq_khz"]["min"], 2_000_000)
+        self.assertEqual(offender["freq_khz"]["median"], 2_980_000.0)
+
+        # quiet.json records accepted=True, copied_to, frequency_below_floor=True, min/median, floor, cell/round.
+        qjson = json.loads((run_dir / "quiet.json").read_text())
+        self.assertEqual(qjson, manifest["quiet_cell"])
+        self.assertIs(qjson["accepted"], True)
+        self.assertEqual(qjson["cell_exit_code"], 0)
+        self.assertEqual(qjson["cell_outcome"], "accepted")
+        self.assertTrue(qjson["ram_stage"]["copied_to"])
+        self.assertIs(qjson["ram_stage"]["cleaned"], True)
+        self.assertIs(qjson["frequency_below_floor"], True)
+        self.assertEqual(qjson["frequency"]["min_freq_khz"], 2_850_000)
+        self.assertEqual(qjson["frequency"]["freq_khz"]["min"], 2_000_000)
+        self.assertEqual(qjson["frequency"]["freq_khz"]["median"], 2_992_500.0)
+        self.assertEqual(qjson["frequency"]["below_floor_cells"][0]["cell"], "run0-small-1t")
+        self.assertEqual(qjson["frequency"]["below_floor_cells"][0]["round"], 0)
+
+        # Validation passes and publish_report accepts the run (once local_commits_allowed is cleared).
+        prev_descriptor = descriptor._current
+        self.addCleanup(setattr, descriptor, "_current", prev_descriptor)
+        descriptor.set_root(camp)
+        self.assertEqual(validate_run.validate(str(run_dir / "run.yaml"), check_git=False), [])
+        manifest.pop("local_commits_allowed", None)
+        (run_dir / "run.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
+        self.assertEqual(publish_report.main([str(run_dir)], root=camp), 0)
+
+        # Also verify standalone `campaign-quiet-cell run --dest <dest>` copies staged outputs
+        # and propagates frequency_below_floor + min/median + offending cell/round into <dest>/quiet.json.
+        dest_dir = self.root / "dest-copy"
+        stage_script = (
+            "import json, os, pathlib; "
+            "out = pathlib.Path(os.environ['BENCH_RAM_OUT']); "
+            "(out / 'result.csv').write_text('row,ms\\nfork,1.0\\n'); "
+            "(out / 'manifest.json').write_text(json.dumps({"
+            "'frequency_below_floor': True, "
+            "'min_freq_khz': 2850000, "
+            "'freq_khz': {'min': 2000000, 'median': 2992500.0, 'mean': 2827500.0}, "
+            "'below_floor_cells': [{'cell': 'run0-small-1t', 'round': 0, 'threads': 1, "
+            "'min_freq_khz': 2850000, 'freq_khz': {'min': 2000000, 'median': 2980000.0, 'mean': 2660000.0}}]"
+            "}))"
+        )
+        with mock.patch.object(quiet_cell, "DEFAULT_MOUNTS_FILE", str(fake_mounts)):
+            rc = quiet_cell.main([
+                "run",
+                "--ram-root", str(ram_root),
+                "--job-id", "15302",
+                "--dest", str(dest_dir),
+                "--",
+                sys.executable, "-c", stage_script,
+            ])
+        self.assertEqual(rc, 0)
+        self.assertTrue((dest_dir / "result.csv").is_file())
+        self.assertTrue((dest_dir / "manifest.json").is_file())
+        dest_quiet = json.loads((dest_dir / "quiet.json").read_text())
+        self.assertIs(dest_quiet["accepted"], True)
+        self.assertEqual(dest_quiet["cell_exit_code"], 0)
+        self.assertEqual(dest_quiet["ram_stage"]["copied_to"], str(dest_dir))
+        self.assertIs(dest_quiet["frequency_below_floor"], True)
+        self.assertEqual(dest_quiet["frequency"]["min_freq_khz"], 2_850_000)
+        self.assertEqual(dest_quiet["frequency"]["freq_khz"]["min"], 2_000_000)
+        self.assertEqual(dest_quiet["frequency"]["freq_khz"]["median"], 2_992_500.0)
+        self.assertEqual(dest_quiet["frequency"]["below_floor_cells"][0]["cell"], "run0-small-1t")
+        self.assertEqual(dest_quiet["frequency"]["below_floor_cells"][0]["round"], 0)
 
 
 if __name__ == "__main__":

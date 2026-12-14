@@ -1649,6 +1649,9 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
 
     frequency_rows = {}
     sampling_interval = None
+    all_frequency_samples = []
+    below_floor_cells = []
+    used_aperf_mperf = False
     row_sample_columns = d.row_sample_columns
     for rep in range(args.aa):
         for population in covered:
@@ -1736,10 +1739,23 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                     row["cells"] += 1
                     row["samples"].append(sample_file.name)
                     row["_samples"].extend(sampler.samples)
+                    all_frequency_samples.extend(sampler.samples)
+                    if sampler and getattr(sampler, "used_aperf_mperf", False):
+                        used_aperf_mperf = True
                     status, problems = frequency.guard(row["min_freq_khz"], cell_frequency, cells=1)
                     row["cell_measurements"].append({"sample_file": sample_file.name,
+                                                     "cell": stem,
+                                                     "round": rep,
                                                      **cell_frequency,
                                                      "status": status, "problems": problems})
+                    if status == "below_min_freq" and cell_frequency and cell_frequency.get("freq_khz") is not None:
+                        below_floor_cells.append({
+                            "cell": stem,
+                            "round": rep,
+                            "threads": t,
+                            "min_freq_khz": row["min_freq_khz"],
+                            "freq_khz": dict(cell_frequency["freq_khz"]),
+                        })
                     cell_csv = run_dir / f"{stem}.csv"
                     # `frequency.wanted_columns` is the same declaration `annotate_csv` reads, so
                     # the two cannot drift. A skip is collected and reported once (below): a
@@ -1785,10 +1801,13 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             print("ERROR: the CPU set the measured processes were given is not the one the rows "
                   "declare; the run is recorded with the finding and will not be published:\n  "
                   + "\n  ".join(allocation.problems_of(allocation_record)), file=sys.stderr)
-    # The per-row clock and temperature record (#119). A row below its profile's optional
-    # `min_freq_khz` is recorded with a problem, exactly like a bad allocation: the page says so,
-    # the run exits non-zero and publish_report refuses it.
+    # The per-row clock and temperature record (#119, #153). A sample below the profile's
+    # optional `min_freq_khz` is recorded (`frequency_below_floor: true`, min/median, offending
+    # cells and rounds, and one stderr WARNING line) without failing the cell, affecting exit
+    # code or `accepted`, or blocking `--dest` copy / publication. Only missing evidence
+    # (`unmeasured`) still fails closed.
     frequency_record = None
+    quiet_frequency = None
     if is_pinned and sampling_interval is not None:
         rows = {}
         for key, row in frequency_rows.items():
@@ -1798,18 +1817,54 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             row.update(stats)
             cells = row["cell_measurements"]
             row["status"], row["problems"] = frequency.cell_verdict(cells)
+            row["frequency_below_floor"] = frequency.row_has_below_floor(row)
             rows[key] = row
-        frequency_record = {"interval_s": sampling_interval,
-                            "source": frequency.SOURCE,
-                            "ok": all(not row["problems"] for row in rows.values()),
-                            "rows": rows}
-        if not frequency_record["ok"]:
-            details = [problem for row in rows.values() for problem in row["problems"]]
+        overall_stats = frequency.summarise(all_frequency_samples)
+        has_unmeasured = any(frequency.row_has_unmeasured(row) for row in rows.values())
+        has_below_floor = bool(below_floor_cells)
+        sampling_source = frequency.SOURCE_APERF_MPERF if used_aperf_mperf else frequency.SOURCE
+        frequency_record = {
+            "interval_s": sampling_interval,
+            "source": sampling_source,
+            "ok": not has_unmeasured,
+            "frequency_below_floor": has_below_floor,
+            "min_freq_khz": profile.get("min_freq_khz"),
+            "freq_khz": overall_stats["freq_khz"],
+            "below_floor_cells": below_floor_cells,
+            "rows": rows,
+        }
+        quiet_frequency = {
+            "frequency_below_floor": has_below_floor,
+            "min_freq_khz": profile.get("min_freq_khz"),
+            "freq_khz": overall_stats["freq_khz"],
+            "source": sampling_source,
+            "sample_count": overall_stats["sample_count"],
+            "below_floor_cells": below_floor_cells,
+        }
+        if has_unmeasured:
+            details = [
+                problem
+                for row in rows.values()
+                if frequency.row_has_unmeasured(row)
+                for problem in row["problems"]
+            ]
             if all(row["sample_count"] == 0 for row in rows.values()):
                 print("ERROR: no measurement produced: every cell is unmeasured", file=sys.stderr)
-            print("ERROR: frequency evidence is missing or below the profile's frequency floor; the run is "
+            print("ERROR: frequency evidence is missing (unmeasured); the run is "
                   "recorded with the finding and will not be published:\n  "
                   + "\n  ".join(details), file=sys.stderr)
+        if has_below_floor:
+            overall_freq = overall_stats["freq_khz"] or {}
+            offending = ", ".join(
+                f"{entry['cell']} (round {entry['round']}: min {entry['freq_khz']['min']} kHz)"
+                for entry in below_floor_cells
+            )
+            print(
+                f"WARNING: sampled CPU frequency fell below floor {profile.get('min_freq_khz')} kHz "
+                f"(min={overall_freq.get('min')} kHz, median={overall_freq.get('median')} kHz; "
+                f"offending: {offending}); recorded without failing the run",
+                file=sys.stderr,
+            )
     skipped = skipped_of(csvs)
     recorded = []
     for population in covered:
@@ -1864,6 +1919,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                 None if outer_services
                 else ("accepted" if quiet_session.restored_ok() else "failed")
             ),
+            frequency=quiet_frequency,
         )
         if not quiet_record["restored_ok"] and not outer_services:
             print("ERROR: quiet-cell user service restoration could not be verified; "

@@ -400,13 +400,26 @@ def frequency_errors(manifest, run_dir=None):
                 errors.append(f"threads.frequency.rows[{key}] verdict disagrees with its cells")
         if row["sample_count"] == 0 and row["temp_max_c"] is not None:
             errors.append(f"threads.frequency.rows[{key}] records a temperature from no samples")
+        if "frequency_below_floor" in row:
+            expected_row_below = frequency.row_has_below_floor(row)
+            if row["frequency_below_floor"] != expected_row_below:
+                errors.append(f"threads.frequency.rows[{key}].frequency_below_floor disagrees with its status/cells")
         if run_dir is not None:
             for name in row["samples"]:
                 if pathlib.PurePosixPath(name).name != name:
                     errors.append(f"threads.frequency.rows[{key}] sample {name!r} is not beside the cells")
                 elif not (pathlib.Path(run_dir) / name).is_file():
                     errors.append(f"threads.frequency.rows[{key}] sample {name!r} is not in the run directory")
-    if record["ok"] != all(not row["problems"] for row in record["rows"].values()):
+    if "frequency_below_floor" in record:
+        expected_ok = not any(frequency.row_has_unmeasured(row) for row in record["rows"].values())
+        expected_below = any(frequency.row_has_below_floor(row) for row in record["rows"].values())
+        if record["frequency_below_floor"] != expected_below:
+            errors.append("threads.frequency.frequency_below_floor disagrees with its rows")
+        if "below_floor_cells" in record and bool(record["below_floor_cells"]) != expected_below:
+            errors.append("threads.frequency.below_floor_cells disagrees with frequency_below_floor")
+    else:
+        expected_ok = all(not row["problems"] for row in record["rows"].values())
+    if record["ok"] != expected_ok:
         errors.append("threads.frequency.ok disagrees with the problems its rows list")
     return errors
 
@@ -673,6 +686,33 @@ def _quiet_cell_record_errors(record, prefix="quiet_cell"):
         errors.append(f"{prefix}.accepted is true despite restored_ok: false")
     if ram.get("enabled") is True and ram.get("cleaned") is False and accepted is True:
         errors.append(f"{prefix}.accepted is true despite ram_stage.cleaned: false")
+    if "frequency_below_floor" in record and not isinstance(record["frequency_below_floor"], bool):
+        errors.append(
+            f"{prefix}.frequency_below_floor must be a boolean (got {record['frequency_below_floor']!r})"
+        )
+    if "frequency" in record:
+        freq_rec = record["frequency"]
+        if not isinstance(freq_rec, dict):
+            errors.append(f"{prefix}.frequency must be a mapping (got {type(freq_rec).__name__})")
+        else:
+            fbf = freq_rec.get("frequency_below_floor")
+            if not isinstance(fbf, bool):
+                errors.append(
+                    f"{prefix}.frequency.frequency_below_floor must be a boolean (got {fbf!r})"
+                )
+            elif "frequency_below_floor" in record and record["frequency_below_floor"] != fbf:
+                errors.append(
+                    f"{prefix}.frequency_below_floor disagrees with {prefix}.frequency.frequency_below_floor"
+                )
+            below = freq_rec.get("below_floor_cells")
+            if not isinstance(below, list):
+                errors.append(
+                    f"{prefix}.frequency.below_floor_cells must be a list (got {type(below).__name__})"
+                )
+            elif isinstance(fbf, bool) and bool(below) != fbf:
+                errors.append(
+                    f"{prefix}.frequency.below_floor_cells disagrees with frequency_below_floor"
+                )
     return errors
 
 

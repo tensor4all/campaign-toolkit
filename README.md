@@ -127,7 +127,7 @@ profile's rows where they were:
 runs:
   - threads: [1, 4, 8]
     profile_threads:
-      evo2-zen5-16c: [1, 4, 8, 16]     # evo2's thread_rows pin 0 / 0-3 / 0-7 / 0-15
+      evo2-zen5-16c: [1, 4, 8, 16]     # evo2's thread_rows pin 1 / 0-3 / 0-7 / 0-15
     cpu_sets:
       zen5-cpu: ["4", "4-7", "4-11"]   # zen5-cpu still measures 1/4/8T here
 ```

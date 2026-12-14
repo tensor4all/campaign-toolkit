@@ -260,14 +260,16 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertEqual(code, 0)
         manifest = campaign.load(run / 'run.yaml')
         record = manifest['threads']['frequency']
-        self.assertEqual(record['interval_s'], 10.0)
+        self.assertEqual(record['interval_s'], frequency.DEFAULT_INTERVAL_S)
         self.assertTrue(record['ok'])
+        self.assertIs(record['frequency_below_floor'], False)
+        self.assertEqual(record['below_floor_cells'], [])
         row = record['rows']['1']
         self.assertEqual(row['cpus'], '0')
         self.assertEqual(row['observer_cpus'], '1-7')
         self.assertIs(row['unobserved'], False)
         self.assertEqual(row['min_freq_khz'], 2_500_000)
-        self.assertEqual(row['freq_khz'], {'min': 3_000_000, 'mean': 3_000_000.0})
+        self.assertEqual(row['freq_khz'], {'min': 3_000_000, 'median': 3_000_000.0, 'mean': 3_000_000.0})
         self.assertEqual(row['temp_max_c'], 47.5)
         self.assertEqual(row['sample_count'], 1)
         self.assertEqual(row['samples'], ['run0-small-1t.freq.csv'])
@@ -287,9 +289,9 @@ class FixtureCampaignTest(unittest.TestCase):
         self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
         self.assertEqual(report_run.main(['--run-dir', str(run)], root=self.root), 0)
         report = (run / 'report.md').read_text()
-        self.assertIn('CPU frequency / temperature: sampled every 10 s', report)
+        self.assertIn(f'CPU frequency / temperature: sampled every {frequency.DEFAULT_INTERVAL_S:g} s', report)
         self.assertIn('observer `1-7`', report)
-        self.assertIn('min 3000000 kHz, mean 3000000.0 kHz', report)
+        self.assertIn('min 3000000 kHz, mean 3000000.0 kHz, median 3000000.0 kHz', report)
         self.assertIn('max 47.5 °C', report)
 
     def test_legacy_protocol_is_refused_before_any_cell(self):
@@ -455,25 +457,45 @@ exit 74
         with self.assertRaisesRegex(SystemExit, 'min_freq_khz'):
             publish_report.main([str(run)], root=self.root)
 
-    def test_a_row_below_the_declared_min_freq_is_not_published(self):
-        code, run = self._record_with_frequency('slow', min_freq=3_100_000)
-        self.assertEqual(code, 1)
+    def test_a_row_below_the_declared_min_freq_is_recorded_and_published(self):
+        # #153: a frequency sample below the floor is recorded (not failed), emits one WARNING
+        # line on stderr, exits 0, validates, and is allowed to publish.
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code, run = self._record_with_frequency('slow', min_freq=3_100_000)
+        self.assertEqual(code, 0)
+        warning_lines = [line for line in err.getvalue().splitlines()
+                         if line.startswith('WARNING: sampled CPU frequency fell below floor')]
+        self.assertEqual(len(warning_lines), 1, err.getvalue())
+        self.assertNotIn('ERROR: frequency evidence', err.getvalue())
         manifest = campaign.load(run / 'run.yaml')
         record = manifest['threads']['frequency']
-        self.assertIs(record['ok'], False)
+        self.assertIs(record['ok'], True)
+        self.assertIs(record['frequency_below_floor'], True)
+        self.assertEqual(record['min_freq_khz'], 3_100_000)
+        self.assertEqual(record['freq_khz'], {'min': 3_000_000, 'median': 3_000_000.0, 'mean': 3_000_000.0})
+        self.assertEqual(record['below_floor_cells'], [{
+            'cell': 'run0-small-1t',
+            'round': 0,
+            'threads': 1,
+            'min_freq_khz': 3_100_000,
+            'freq_khz': {'min': 3_000_000, 'median': 3_000_000.0, 'mean': 3_000_000.0},
+        }])
         row = record['rows']['1']
         self.assertEqual(row['status'], 'below_min_freq')
+        self.assertIs(row['frequency_below_floor'], True)
         self.assertTrue(row['problems'])
         self.assertIn('3100000', row['problems'][0])
         self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
-        # This fixture run is a probe (`--allow-local-commits`), which publish refuses first.
-        # Take that flag off to reach the frequency guard's own refusal.
+        # Removing local_commits_allowed verifies publish_report accepts recorded below_min_freq.
+        self.assertEqual(report_run.main(['--run-dir', str(run)], root=self.root), 0)
+        report = (run / 'report.md').read_text()
+        self.assertIn('recorded; run kept', report)
+        self.assertNotIn('it is not published', report)
         manifest_path = run / 'run.yaml'
         probe = campaign.load(manifest_path)
         probe.pop('local_commits_allowed', None)
         manifest_path.write_text(yaml.safe_dump(probe, sort_keys=False))
-        with self.assertRaisesRegex(SystemExit, 'min_freq_khz'):
-            publish_report.main([str(run)], root=self.root)
+        self.assertEqual(publish_report.main([str(run)], root=self.root), 0)
 
     def test_a_pin_error_is_recorded_once_per_row_not_once_per_cell(self):
         with mock.patch.object(frequency.os, 'sched_setaffinity',
@@ -2453,7 +2475,7 @@ class CpuSetsTest(unittest.TestCase):
         self.assertEqual(campaign.threads_for(suite, "zen5-cpu"), [1, 4, 8])
         self.assertEqual(campaign.threads_for(suite, None), [1, 4, 8])
         got, source = campaign.cpu_sets_for(suite, evo2, [1, 4, 8, 16])
-        self.assertEqual(got, {"1": "0", "4": "0-3", "8": "0-7", "16": "0-15"})
+        self.assertEqual(got, {"1": "1", "4": "0-3", "8": "0-7", "16": "0-15"})
         self.assertEqual(source, "the thread_rows of evo2-zen5-16c")
         got, _ = campaign.cpu_sets_for(suite, zen5, [1, 4, 8])
         self.assertEqual(got, {"1": "4", "4": "4-7", "8": "4-11"})

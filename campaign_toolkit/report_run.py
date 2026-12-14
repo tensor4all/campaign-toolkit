@@ -485,8 +485,12 @@ def frequency_lines(manifest):
         elif row.get("sample_count") == 0:
             reading = "no measurement produced (all cells unmeasured)"
         else:
-            freq_text = (f"min {freq['min']} kHz, mean {freq['mean']} kHz" if freq
-                         else "frequency not readable (null)")
+            if freq:
+                freq_text = f"min {freq['min']} kHz, mean {freq['mean']} kHz"
+                if "median" in freq:
+                    freq_text += f", median {freq['median']} kHz"
+            else:
+                freq_text = "frequency not readable (null)"
             temp_text = (f"max {row['temp_max_c']:g} °C" if row.get("temp_max_c") is not None
                          else "temperature not readable (null)")
             reading = f"{freq_text}; {temp_text}"
@@ -498,12 +502,31 @@ def frequency_lines(manifest):
                 if row.get("problems") else "")
         out.append(f"  - {key}T: {reading}; {where}{guard} "
                    f"({row['cells']} cell(s), {row['sample_count']} sample(s)){flag}")
-    if not record["ok"]:
+    has_unmeasured = any(
+        row.get("status") == "unmeasured"
+        or any(cell.get("status") == "unmeasured" for cell in (row.get("cell_measurements") or ()))
+        for row in record["rows"].values()
+    )
+    has_below_floor = bool(record.get("frequency_below_floor")) or any(
+        row.get("status") == "below_min_freq"
+        or any(cell.get("status") == "below_min_freq" for cell in (row.get("cell_measurements") or ()))
+        for row in record["rows"].values()
+    )
+    if has_unmeasured:
         if all(row["sample_count"] == 0 for row in record["rows"].values()):
             out.append("  - **no measurement produced: all cells are unmeasured; not published.**")
         else:
+            out.append("  - **This run has missing frequency evidence; it is not published.**")
+    elif has_below_floor:
+        if "frequency_below_floor" in record or record.get("ok"):
+            out.append("  - **WARNING: sampled frequency fell below the profile's `min_freq_khz` "
+                       "(recorded; run kept).**")
+        else:
             out.append("  - **This run has missing frequency evidence or a row below its profile's "
                        "`min_freq_khz`; it is not published.**")
+    elif not record["ok"]:
+        out.append("  - **This run has missing frequency evidence or a row below its profile's "
+                   "`min_freq_khz`; it is not published.**")
     return out
 
 
