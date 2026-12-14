@@ -420,7 +420,7 @@ if should_resolve_mkl:
                 "message": f"MKLROOT is unset on target host and nothing matched {pattern!r} (resolved from {source})",
             })
 
-if mkl_resolved_path and not env_map.get("MKLROOT"):
+if mkl_resolved_path and ((mkl_explicit and "MKLROOT" not in resolved_env_overrides) or not env_map.get("MKLROOT")):
     env_map["MKLROOT"] = mkl_resolved_path
 
 # If a selected link-preflight arm declares MKL_THREADING_LIB, resolve it in target env too.
@@ -1066,6 +1066,21 @@ def format_sbatch_line(argv: Sequence[str]) -> str:
     return shlex.join(argv)
 
 
+def _sbatch_exec_argv(sbatch_argv: Sequence[str], export_kv: dict[str, str]) -> list[str]:
+    """Wrap ``sbatch_argv`` with ``env K=V ...`` so ``sbatch`` itself runs with canonical overrides.
+
+    Slurm's ``--export=ALL,K=V`` gives variables already present in the submitting
+    shell precedence over the ``K=V`` entries listed after ``ALL``. Setting the
+    canonical overrides in ``sbatch``'s own execution environment guarantees the
+    submitted job receives the resolved values (preserving parity with link
+    preflight and ``inherit_ld_library_path=False``) even when the submitting
+    shell carries conflicting inherited values.
+    """
+    if not export_kv:
+        return list(sbatch_argv)
+    return ["env", *(f"{k}={v}" for k, v in export_kv.items()), *sbatch_argv]
+
+
 def format_dry_run_report(
     spec: JobSpec,
     entries: Sequence[ResolvedPath],
@@ -1158,16 +1173,17 @@ def run_submit(
             "text": report,
         }
 
+    export_kv = _job_export_env(spec, resolved)
+    sbatch_exec_argv = _sbatch_exec_argv(sbatch_argv, export_kv)
     resolved_workdir = resolved.get("workdir")
     if spec.host:
+        sbatch_exec_line = format_sbatch_line(sbatch_exec_argv)
         remote_cmd = (
-            f"cd {shlex.quote(resolved_workdir)} && {sbatch_line}"
-            if resolved_workdir
-            else sbatch_line
+            f"cd {shlex.quote(resolved_workdir)} && {sbatch_exec_line}" if resolved_workdir else sbatch_exec_line
         )
         cmd = _remote_shell_cmd(spec, remote_cmd)
     else:
-        cmd = list(sbatch_argv)
+        cmd = sbatch_exec_argv
     res = sbatch_runner(cmd)
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()

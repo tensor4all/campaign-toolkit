@@ -11,6 +11,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -829,6 +830,246 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertIn("sbatch submission failed", err.getvalue())
         self.assertIn("Invalid partition name specified", err.getvalue())
         self.assertEqual(len(fake.sbatch_calls), 1)
+
+    @staticmethod
+    def _write_slurm_precedence_fake_sbatch(path: pathlib.Path) -> None:
+        """Write an offline fake sbatch implementing Slurm's --export=ALL,K=V precedence.
+
+        In Slurm, variables already present in sbatch's submitting environment take
+        precedence over K=V assignments listed after ALL.
+        """
+        path.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "export_arg = None\n"
+            "for i, arg in enumerate(sys.argv[1:]):\n"
+            "    if arg.startswith('--export='):\n"
+            "        export_arg = arg.split('=', 1)[1]\n"
+            "    elif arg == '--export' and i + 2 < len(sys.argv):\n"
+            "        export_arg = sys.argv[i + 2]\n"
+            "if export_arg is None:\n"
+            "    job_env = dict(os.environ)\n"
+            "else:\n"
+            "    tokens = export_arg.split(',')\n"
+            "    if tokens[0] == 'ALL':\n"
+            "        job_env = dict(os.environ)\n"
+            "        for item in tokens[1:]:\n"
+            "            if '=' in item:\n"
+            "                k, v = item.split('=', 1)\n"
+            "                job_env.setdefault(k, v)\n"
+            "            elif item in os.environ:\n"
+            "                job_env[item] = os.environ[item]\n"
+            "    elif tokens[0] == 'NONE':\n"
+            "        job_env = {}\n"
+            "        for item in tokens[1:]:\n"
+            "            if '=' in item:\n"
+            "                k, v = item.split('=', 1)\n"
+            "                job_env[k] = v\n"
+            "            elif item in os.environ:\n"
+            "                job_env[item] = os.environ[item]\n"
+            "    else:\n"
+            "        job_env = {}\n"
+            "        for item in tokens:\n"
+            "            if '=' in item:\n"
+            "                k, v = item.split('=', 1)\n"
+            "                job_env[k] = v\n"
+            "            elif item in os.environ:\n"
+            "                job_env[item] = os.environ[item]\n"
+            "with open(os.environ['FAKE_SBATCH_DUMP'], 'w', encoding='utf-8') as fh:\n"
+            "    json.dump({'submit_env': dict(os.environ), 'job_env': job_env, 'argv': sys.argv}, fh)\n"
+            "print('777001')\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+
+    def test_remote_submit_overrides_conflicting_inherited_env_under_slurm_export_all(self):
+        """Offline regression: login shell with conflicting LD_LIBRARY_PATH/MKLROOT/PYTHONPATH
+        must not defeat resolved overrides under Slurm's --export=ALL precedence.
+        """
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="submit-env-remote-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        home = tmp / "fakehome"
+        workdir = home / "work" / "camp"
+        req_toolkit = tmp / "required" / "toolkit"
+        req_mkl = tmp / "required" / "mkl"
+        req_lib = tmp / "required" / "lib"
+        for d in (
+            home,
+            workdir / "bin",
+            workdir / "benchmarks",
+            req_toolkit / "campaign_toolkit",
+            req_mkl / "lib",
+            req_lib,
+        ):
+            d.mkdir(parents=True)
+        (workdir / "bin" / "bench").write_text("")
+        (workdir / "job.sbatch").write_text("#!/bin/sh\n")
+        (workdir / "benchmarks" / "link-preflight.yaml").write_text(
+            yaml.safe_dump({"arms": {"custom": {"loader_paths": [str(req_lib)], "libs": ["m"]}}}),
+            encoding="utf-8",
+        )
+        preflight_dump = tmp / "preflight_env.json"
+        (req_toolkit / "campaign_toolkit" / "__init__.py").write_text("", encoding="utf-8")
+        (req_toolkit / "campaign_toolkit" / "link_preflight.py").write_text(
+            "import json, os\n"
+            "with open(os.environ['FAKE_PREFLIGHT_DUMP'], 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(dict(os.environ), fh)\n"
+            "print('LINK PREFLIGHT OK')\n",
+            encoding="utf-8",
+        )
+        fake_sbatch = tmp / "fake_sbatch"
+        self._write_slurm_precedence_fake_sbatch(fake_sbatch)
+        dump_file = tmp / "sbatch_env.json"
+
+        # Simulate a target login shell exporting conflicting inherited values.
+        (home / ".bash_profile").write_text(
+            "export LD_LIBRARY_PATH=/old/lib\n"
+            "export MKLROOT=/old/mkl\n"
+            "export PYTHONPATH=/old/py\n"
+            "export UNRELATED_LOGIN_VAR=from-login-shell\n",
+            encoding="utf-8",
+        )
+
+        conflicting_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+            "LD_LIBRARY_PATH": "/old/lib",
+            "MKLROOT": "/old/mkl",
+            "PYTHONPATH": "/old/py",
+            "FAKE_PREFLIGHT_DUMP": str(preflight_dump),
+            "FAKE_SBATCH_DUMP": str(dump_file),
+        }
+
+        recorded_sbatch_cmds: list[list[str]] = []
+
+        def local_ssh_emulator(cmd: list[str]) -> submit.CommandResult:
+            self.assertEqual(cmd[:4], ["ssh", "-o", "BatchMode=yes", "synthetic-target"])
+            remote_args = cmd[4:]
+            if len(remote_args) == 3 and remote_args[0] == "test" and remote_args[1] == "-e":
+                path = shlex.split(remote_args[2])[0]
+                return submit.CommandResult(returncode=0 if os.path.exists(path) else 1)
+            self.assertEqual(len(remote_args), 1)
+            self.assertTrue(remote_args[0].startswith("bash -lc "), remote_args[0])
+            argv = shlex.split(remote_args[0])
+            proc = subprocess.run(argv, env=conflicting_env, text=True, capture_output=True)
+            return submit.CommandResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+        def local_sbatch_emulator(cmd: list[str]) -> submit.CommandResult:
+            recorded_sbatch_cmds.append(list(cmd))
+            return local_ssh_emulator(cmd)
+
+        spec = submit.JobSpec(
+            host="synthetic-target",
+            workdir=str(workdir),
+            toolkit_root=str(req_toolkit),
+            python=sys.executable,
+            mkl_root=str(req_mkl),
+            binary="bin/bench",
+            ld_library_path=("$MKLROOT/lib", str(req_lib)),
+            inherit_ld_library_path=False,
+            env=(("CARGO_BUILD_JOBS", "4"),),
+            time="00:15:00",
+            sbatch_bin=str(fake_sbatch),
+            script="job.sbatch",
+        )
+
+        res = submit.run_submit(
+            spec,
+            submit=True,
+            ssh_runner=local_ssh_emulator,
+            sbatch_runner=local_sbatch_emulator,
+        )
+        self.assertTrue(res["submitted"])
+        self.assertEqual(res["job_id"], "777001")
+        self.assertEqual(len(recorded_sbatch_cmds), 1)
+        self.assertTrue(recorded_sbatch_cmds[0][-1].startswith("bash -lc "))
+
+        captured = json.loads(dump_file.read_text(encoding="utf-8"))
+        preflight_env = json.loads(preflight_dump.read_text(encoding="utf-8"))
+        job_env = captured["job_env"]
+        expected_ld = f"{req_mkl / 'lib'}:{req_lib}"
+        self.assertEqual(job_env["LD_LIBRARY_PATH"], expected_ld)
+        self.assertNotIn("/old/lib", job_env["LD_LIBRARY_PATH"])
+        self.assertEqual(job_env["MKLROOT"], str(req_mkl))
+        self.assertEqual(job_env["PYTHONPATH"], str(req_toolkit))
+        self.assertEqual(job_env["CARGO_BUILD_JOBS"], "4")
+        self.assertEqual(job_env["UNRELATED_LOGIN_VAR"], "from-login-shell")
+        for key in ("LD_LIBRARY_PATH", "MKLROOT", "PYTHONPATH", "CARGO_BUILD_JOBS"):
+            self.assertEqual(job_env[key], preflight_env[key], key)
+
+    def test_local_submit_overrides_conflicting_inherited_env_under_slurm_export_all(self):
+        """Offline regression: local submission with conflicting LD_LIBRARY_PATH/MKLROOT/PYTHONPATH
+        also sets canonical overrides in sbatch's execution environment.
+        """
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="submit-env-local-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        home = tmp / "fakehome"
+        workdir = home / "work" / "camp"
+        req_toolkit = tmp / "required" / "toolkit"
+        req_mkl = tmp / "required" / "mkl"
+        req_lib = tmp / "required" / "lib"
+        for d in (home, workdir / "bin", req_toolkit, req_mkl, req_lib):
+            d.mkdir(parents=True)
+        (workdir / "bin" / "bench").write_text("")
+        (workdir / "job.sbatch").write_text("#!/bin/sh\n")
+        fake_sbatch = tmp / "fake_sbatch"
+        self._write_slurm_precedence_fake_sbatch(fake_sbatch)
+        dump_file = tmp / "sbatch_env.json"
+
+        conflicting_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+            "LD_LIBRARY_PATH": "/old/lib",
+            "MKLROOT": "/old/mkl",
+            "PYTHONPATH": "/old/py",
+            "UNRELATED_LOCAL_VAR": "keep-local",
+            "FAKE_SBATCH_DUMP": str(dump_file),
+        }
+
+        recorded_sbatch_cmds: list[list[str]] = []
+
+        def local_runner(cmd: list[str]) -> submit.CommandResult:
+            proc = subprocess.run(cmd, env=conflicting_env, text=True, capture_output=True)
+            return submit.CommandResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+        def local_sbatch_runner(cmd: list[str]) -> submit.CommandResult:
+            recorded_sbatch_cmds.append(list(cmd))
+            return local_runner(cmd)
+
+        spec = submit.JobSpec(
+            host=None,
+            workdir=str(workdir),
+            toolkit_root=str(req_toolkit),
+            python=sys.executable,
+            mkl_root=str(req_mkl),
+            binary="bin/bench",
+            ld_library_path=(str(req_lib),),
+            inherit_ld_library_path=False,
+            env=(("PYTHONPATH", str(tmp / "required" / "extra_py")),),
+            time="00:15:00",
+            sbatch_bin=str(fake_sbatch),
+            script="job.sbatch",
+        )
+
+        res = submit.run_submit(
+            spec,
+            submit=True,
+            ssh_runner=local_runner,
+            sbatch_runner=local_sbatch_runner,
+        )
+        self.assertTrue(res["submitted"])
+        self.assertEqual(res["job_id"], "777001")
+        self.assertEqual(len(recorded_sbatch_cmds), 1)
+        self.assertEqual(recorded_sbatch_cmds[0][0], "env")
+
+        captured = json.loads(dump_file.read_text(encoding="utf-8"))
+        job_env = captured["job_env"]
+        self.assertEqual(job_env["LD_LIBRARY_PATH"], str(req_lib))
+        self.assertNotIn("/old/lib", job_env["LD_LIBRARY_PATH"])
+        self.assertEqual(job_env["MKLROOT"], str(req_mkl))
+        self.assertEqual(job_env["PYTHONPATH"], f"{req_toolkit}:{tmp / 'required' / 'extra_py'}")
+        self.assertNotIn("/old/py", job_env["PYTHONPATH"])
+        self.assertEqual(job_env["UNRELATED_LOCAL_VAR"], "keep-local")
 
 
 if __name__ == "__main__":
