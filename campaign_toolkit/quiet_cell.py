@@ -821,6 +821,7 @@ class ServiceController:
         units=DEFAULT_QUIET_UNITS,
         *,
         systemctl: str = "systemctl",
+        kache: str | None = None,
         runner=subprocess.run,
         env: dict[str, str] | None = None,
         restore_wait_seconds: float | None = None,
@@ -832,6 +833,7 @@ class ServiceController:
         self.systemctl = systemctl
         self.runner = runner
         self.env = env
+        self.kache = self._resolve_kache_bin(kache, systemctl=systemctl, runner=runner, env=env)
         self.restore_wait_seconds = restore_wait_seconds
         self.restore_poll_seconds = restore_poll_seconds
         self.sleep = sleep
@@ -839,6 +841,66 @@ class ServiceController:
         self._records: list[dict] = []
         self._stopped = False
         self._restored = False
+
+    @staticmethod
+    def _resolve_kache_bin(
+        kache: str | None,
+        *,
+        systemctl: str,
+        runner,
+        env: dict[str, str] | None,
+    ) -> str | None:
+        if kache is not None:
+            return kache.strip() or None
+        source_env = os.environ if env is None else env
+        if "CAMPAIGN_QUIET_KACHE_BIN" in source_env:
+            return source_env["CAMPAIGN_QUIET_KACHE_BIN"].strip() or None
+        if systemctl != "systemctl" or runner is not subprocess.run:
+            return None
+        found = shutil.which("kache")
+        if found:
+            return found
+        fallback = pathlib.Path.home() / ".local/bin/kache"
+        if fallback.is_file() and os.access(fallback, os.X_OK):
+            return str(fallback)
+        return None
+
+    def _kache_daemon_running(self) -> bool:
+        if not self.kache:
+            return False
+        run_env = systemd_user_env(self.env)
+        try:
+            proc = self.runner(
+                [self.kache, "daemon", "status", "--json"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=run_env,
+            )
+        except OSError:
+            return False
+        if proc.returncode != 0:
+            return False
+        try:
+            data = json.loads(proc.stdout or "")
+        except ValueError:
+            return False
+        return isinstance(data, dict) and data.get("daemon_running") is True
+
+    def _stop_unmanaged_kache_daemon(self) -> None:
+        if not self.kache:
+            return
+        run_env = systemd_user_env(self.env)
+        try:
+            self.runner(
+                [self.kache, "daemon", "stop"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=run_env,
+            )
+        except OSError:
+            pass
 
     def _init_records(self) -> None:
         if not self._records:
@@ -878,6 +940,8 @@ class ServiceController:
         self._init_records()
         for entry in self._records:
             ok, err = self._run_user_ctl("stop", entry["unit"])
+            if ok and entry["unit"] == "kache.service" and self._kache_daemon_running():
+                self._stop_unmanaged_kache_daemon()
             entry["stop_status"] = "stopped" if ok else "failed"
             entry["stop_error"] = None if ok else err
         self._stopped = True
@@ -890,6 +954,15 @@ class ServiceController:
         self._init_records()
         for entry in self._records:
             unit = entry["unit"]
+            if unit == "kache.service" and self._kache_daemon_running():
+                already_active, _st, _err = query_user_unit_active(
+                    unit,
+                    systemctl=self.systemctl,
+                    runner=self.runner,
+                    env=self.env,
+                )
+                if not already_active:
+                    self._stop_unmanaged_kache_daemon()
             start_ok, start_err = self._run_user_ctl("start", unit)
             if start_ok:
                 active_ok, post_state, active_err = wait_user_unit_active(
@@ -909,6 +982,33 @@ class ServiceController:
                     runner=self.runner,
                     env=self.env,
                 )
+            if (
+                unit == "kache.service"
+                and start_ok
+                and not active_ok
+                and post_state == "inactive"
+                and self._kache_daemon_running()
+            ):
+                self._stop_unmanaged_kache_daemon()
+                start_ok, start_err = self._run_user_ctl("start", unit)
+                if start_ok:
+                    active_ok, post_state, active_err = wait_user_unit_active(
+                        unit,
+                        systemctl=self.systemctl,
+                        runner=self.runner,
+                        env=self.env,
+                        wait_seconds=self.restore_wait_seconds,
+                        poll_seconds=self.restore_poll_seconds,
+                        sleep=self.sleep,
+                        monotonic=self.monotonic,
+                    )
+                else:
+                    active_ok, post_state, active_err = query_user_unit_active(
+                        unit,
+                        systemctl=self.systemctl,
+                        runner=self.runner,
+                        env=self.env,
+                    )
             entry["post_state"] = post_state
             if start_ok and active_ok:
                 entry["restore_status"] = "restored"

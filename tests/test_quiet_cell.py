@@ -3936,6 +3936,254 @@ class QuietCellKacheFalseNegativeRegressionTest(unittest.TestCase):
         self.assertEqual(sidecar["services"][0]["post_state"], "active")
         self.assertTrue(sidecar["services"][0]["restore_verified"])
 
+    def test_bench_ram_genuinely_failed_kache_unit_is_still_failed(self):
+        # Negative regression: a genuinely failed kache.service (rc=3, stdout="failed",
+        # even alongside a stderr warning) must still fail closed and never populate --dest.
+        fail_ctl = self.root / "failed-kache-systemctl"
+        fail_ctl.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "if len(args) == 3 and args[0] == '--user' and args[1] == 'is-active':\n"
+            "    if args[2] == 'kache.service':\n"
+            "        sys.stderr.write('Warning: unit file changed on disk\\n')\n"
+            "        sys.stdout.write('failed\\n')\n"
+            "        sys.exit(3)\n"
+            "    sys.stdout.write('active\\n')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        fail_ctl.chmod(0o755)
+        dest = self.root / "dest-genuinely-failed"
+        qjson = self.root / "genuinely-failed-quiet.json"
+        r = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--job-id", "fail45",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(fail_ctl),
+                "--python", sys.executable,
+                "--quiet-services",
+                "--dest", str(dest),
+                "--quiet-json", str(qjson),
+                "--",
+                sys.executable, "-c",
+                "import os, pathlib; (pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'run0.csv').write_text('ok\\n')",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertFalse(dest.exists(), "genuinely failed unit must never populate --dest")
+        sidecar = json.loads(qjson.read_text())
+        self.assertFalse(sidecar["accepted"])
+        self.assertEqual(sidecar["cell_outcome"], "failed")
+        self.assertFalse(sidecar["restored_ok"])
+        self.assertEqual(sidecar["services"][0]["unit"], "kache.service")
+        self.assertEqual(sidecar["services"][0]["restore_status"], "failed")
+        self.assertEqual(sidecar["services"][0]["post_state"], "failed")
+        self.assertFalse(sidecar["services"][0]["restore_verified"])
+
+    def test_bench_ram_clears_unmanaged_kache_daemon_lock_before_restore(self):
+        # Live evo2 repro (jobs 133/137/138/140/145/146/147): an unmanaged kache-engine
+        # process holds the kache run lock outside kache.service (either pre-existing or
+        # auto-spawned mid-cell). `systemctl --user start kache.service` exits 0 (Type=simple),
+        # `kache daemon run` exits 0 ("another daemon holds the run lock, exiting"), and
+        # `systemctl --user is-active kache.service` returns `inactive` (rc=3).
+        state_file = self.root / "kache-lock-state.json"
+        state_file.write_text(json.dumps({
+            "unit_kache": "inactive",
+            "unit_docker": "active",
+            "unmanaged_kache": True,
+            "kache_stops": 0,
+        }))
+        ctl_bin = self.root / "lock-systemctl"
+        ctl_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"sf = pathlib.Path({str(state_file)!r})\n"
+            "st = json.loads(sf.read_text())\n"
+            "args = sys.argv[1:]\n"
+            "action, unit = args[1], args[2]\n"
+            "if action == 'stop':\n"
+            "    if unit == 'kache.service':\n"
+            "        st['unit_kache'] = 'inactive'\n"
+            "    elif unit == 'docker.service':\n"
+            "        st['unit_docker'] = 'inactive'\n"
+            "    sf.write_text(json.dumps(st))\n"
+            "    sys.exit(0)\n"
+            "if action == 'start':\n"
+            "    if unit == 'kache.service':\n"
+            "        # Real Type=simple behavior: if unmanaged kache holds run lock,\n"
+            "        # start exits 0 but unit immediately drops back to inactive.\n"
+            "        st['unit_kache'] = 'inactive' if st['unmanaged_kache'] else 'active'\n"
+            "    elif unit == 'docker.service':\n"
+            "        st['unit_docker'] = 'active'\n"
+            "    sf.write_text(json.dumps(st))\n"
+            "    sys.exit(0)\n"
+            "if action == 'is-active':\n"
+            "    val = st['unit_kache'] if unit == 'kache.service' else st['unit_docker']\n"
+            "    sys.stdout.write(val + '\\n')\n"
+            "    sys.exit(0 if val == 'active' else 3)\n"
+            "sys.exit(0)\n"
+        )
+        ctl_bin.chmod(0o755)
+        kache_bin = self.root / "fake-kache"
+        kache_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"sf = pathlib.Path({str(state_file)!r})\n"
+            "st = json.loads(sf.read_text())\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['daemon', 'status', '--json']:\n"
+            "    running = bool(st['unmanaged_kache'] or st['unit_kache'] == 'active')\n"
+            "    sys.stdout.write(json.dumps({'daemon_running': running}) + '\\n')\n"
+            "    sys.exit(0)\n"
+            "if args == ['daemon', 'stop']:\n"
+            "    st['unmanaged_kache'] = False\n"
+            "    st['unit_kache'] = 'inactive'\n"
+            "    st['kache_stops'] += 1\n"
+            "    sf.write_text(json.dumps(st))\n"
+            "    sys.stdout.write('daemon stopped\\n')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n"
+        )
+        kache_bin.chmod(0o755)
+
+        # Cell verifies the pre-existing unmanaged kache was stopped during stop phase,
+        # then simulates an external session auto-spawning unmanaged kache mid-cell.
+        cell_py = self.root / "mid_cell_spawn.py"
+        cell_py.write_text(
+            "import json, os, pathlib, sys\n"
+            f"sf = pathlib.Path({str(state_file)!r})\n"
+            "st = json.loads(sf.read_text())\n"
+            "assert st['unmanaged_kache'] is False, f'expected unmanaged kache stopped before cell: {st}'\n"
+            "st['unmanaged_kache'] = True\n"
+            "sf.write_text(json.dumps(st))\n"
+            "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'run0.csv').write_text('ok\\n')\n"
+        )
+        dest = self.root / "dest-lock-fixed"
+        qjson = self.root / "lock-fixed-quiet.json"
+        r = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--job-id", "lock146",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(ctl_bin),
+                "--kache", str(kache_bin),
+                "--python", sys.executable,
+                "--quiet-services",
+                "--dest", str(dest),
+                "--quiet-json", str(qjson),
+                "--",
+                sys.executable, str(cell_py),
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((dest / "run0.csv").is_file())
+        sidecar = json.loads(qjson.read_text())
+        self.assertTrue(sidecar["accepted"])
+        self.assertEqual(sidecar["cell_outcome"], "accepted")
+        self.assertTrue(sidecar["restored_ok"])
+        self.assertEqual(sidecar["services"][0]["unit"], "kache.service")
+        self.assertEqual(sidecar["services"][0]["post_state"], "active")
+        self.assertTrue(sidecar["services"][0]["restore_verified"])
+        final_st = json.loads(state_file.read_text())
+        self.assertEqual(final_st["unit_kache"], "active")
+        self.assertFalse(final_st["unmanaged_kache"])
+        self.assertEqual(final_st["kache_stops"], 2)
+
+        # Negative control: if kache.service stays inactive with daemon_running=false,
+        # bench_ram.sh must still fail closed (rc=3, no --dest).
+        dead_ctl = self.root / "dead-kache-systemctl"
+        dead_ctl.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "if len(args) == 3 and args[1] == 'is-active':\n"
+            "    if args[2] == 'kache.service':\n"
+            "        sys.stdout.write('inactive\\n')\n"
+            "        sys.exit(3)\n"
+            "    sys.stdout.write('active\\n')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        dead_ctl.chmod(0o755)
+        state_file.write_text(json.dumps({
+            "unit_kache": "inactive",
+            "unit_docker": "active",
+            "unmanaged_kache": False,
+            "kache_stops": 0,
+        }))
+        bad_dest = self.root / "dest-dead-kache"
+        bad_qjson = self.root / "dead-kache-quiet.json"
+        r_bad = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--job-id", "lock147",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(dead_ctl),
+                "--kache", str(kache_bin),
+                "--python", sys.executable,
+                "--quiet-services",
+                "--dest", str(bad_dest),
+                "--quiet-json", str(bad_qjson),
+                "--",
+                sys.executable, "-c", "pass",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_bad.returncode, 3, r_bad.stderr)
+        self.assertFalse(bad_dest.exists())
+        bad_sidecar = json.loads(bad_qjson.read_text())
+        self.assertFalse(bad_sidecar["accepted"])
+        self.assertFalse(bad_sidecar["restored_ok"])
+        self.assertEqual(bad_sidecar["services"][0]["post_state"], "inactive")
+
+    def test_service_controller_clears_unmanaged_kache_daemon_lock_on_stop_and_restore(self):
+        state = {"unit_kache": "inactive", "unit_docker": "active", "unmanaged_kache": True, "stops": 0}
+
+        def runner(cmd, **_kwargs):
+            if cmd[0] == "fake-kache":
+                if cmd[1:] == ["daemon", "status", "--json"]:
+                    running = bool(state["unmanaged_kache"] or state["unit_kache"] == "active")
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"daemon_running": running}), stderr="")
+                if cmd[1:] == ["daemon", "stop"]:
+                    state["unmanaged_kache"] = False
+                    state["unit_kache"] = "inactive"
+                    state["stops"] += 1
+                    return subprocess.CompletedProcess(cmd, 0, stdout="daemon stopped\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="bad args")
+            action, unit = cmd[2], cmd[3]
+            if action == "stop":
+                if unit == "kache.service":
+                    state["unit_kache"] = "inactive"
+                else:
+                    state["unit_docker"] = "inactive"
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if action == "start":
+                if unit == "kache.service":
+                    state["unit_kache"] = "inactive" if state["unmanaged_kache"] else "active"
+                else:
+                    state["unit_docker"] = "active"
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if action == "is-active":
+                val = state["unit_kache"] if unit == "kache.service" else state["unit_docker"]
+                return subprocess.CompletedProcess(cmd, 0 if val == "active" else 3, stdout=val + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        ctrl = quiet_cell.ServiceController(kache="fake-kache", runner=runner, env={})
+        ctrl.stop_all()
+        self.assertFalse(state["unmanaged_kache"])
+        # Simulate unmanaged kache daemon auto-spawning mid-cell.
+        state["unmanaged_kache"] = True
+        restored = ctrl.restore_all()
+        self.assertTrue(ctrl.restored_ok())
+        self.assertEqual(restored[0]["unit"], "kache.service")
+        self.assertEqual(restored[0]["post_state"], "active")
+        self.assertTrue(restored[0]["restore_verified"])
+        self.assertEqual(state["stops"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
