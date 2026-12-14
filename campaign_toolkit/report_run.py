@@ -519,8 +519,15 @@ def frequency_lines(manifest):
             out.append("  - **This run has missing frequency evidence; it is not published.**")
     elif has_below_floor:
         if "frequency_below_floor" in record or record.get("ok"):
-            out.append("  - **WARNING: sampled frequency fell below the profile's `min_freq_khz` "
-                       "(recorded; run kept).**")
+            below_cnt = record.get("below_floor_count")
+            below_cells = record.get("below_floor_cells") or []
+            if isinstance(below_cnt, int) and not isinstance(below_cnt, bool) and below_cnt > 0:
+                cell_part = f" across {len(below_cells)} cell(s)" if below_cells else ""
+                out.append(f"  - **WARNING: sampled frequency fell below the profile's `min_freq_khz` "
+                           f"({below_cnt} sample(s){cell_part}; recorded; run kept).**")
+            else:
+                out.append("  - **WARNING: sampled frequency fell below the profile's `min_freq_khz` "
+                           "(recorded; run kept).**")
         else:
             out.append("  - **This run has missing frequency evidence or a row below its profile's "
                        "`min_freq_khz`; it is not published.**")

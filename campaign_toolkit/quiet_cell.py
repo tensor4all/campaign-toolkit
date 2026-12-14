@@ -1724,13 +1724,30 @@ def _normalize_frequency_block(freq_block: dict) -> dict | None:
         return None
     if "below_floor_cells" not in freq_block and "frequency_below_floor" not in freq_block:
         return None
-    below = list(freq_block.get("below_floor_cells") or [])
+    below = [
+        dict(entry) if isinstance(entry, dict) else entry
+        for entry in (freq_block.get("below_floor_cells") or [])
+    ]
+    fbf = bool(freq_block.get("frequency_below_floor", bool(below)))
     summary = {
-        "frequency_below_floor": bool(freq_block.get("frequency_below_floor", bool(below))),
+        "frequency_below_floor": fbf,
         "min_freq_khz": freq_block.get("min_freq_khz"),
         "freq_khz": dict(freq_block["freq_khz"]) if isinstance(freq_block.get("freq_khz"), dict) else None,
         "below_floor_cells": below,
     }
+    raw_count = freq_block.get("below_floor_count")
+    if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count >= 0:
+        summary["below_floor_count"] = raw_count
+    elif not below and not fbf:
+        summary["below_floor_count"] = 0
+    elif below and all(
+        isinstance(entry, dict)
+        and isinstance(entry.get("below_floor_count"), int)
+        and not isinstance(entry.get("below_floor_count"), bool)
+        and entry["below_floor_count"] >= 0
+        for entry in below
+    ):
+        summary["below_floor_count"] = sum(entry["below_floor_count"] for entry in below)
     if isinstance(freq_block.get("source"), str):
         summary["source"] = freq_block["source"]
     if isinstance(freq_block.get("sample_count"), int) and not isinstance(freq_block.get("sample_count"), bool):
@@ -1749,10 +1766,19 @@ def extract_frequency_summary(path: str | pathlib.Path | None) -> dict | None:
     if root.is_file():
         candidates.append(root)
     else:
+        seen: set[pathlib.Path] = set()
         for name in ("manifest.json", "run.yaml", QUIET_SIDECAR_NAME):
             cand = root / name
             if cand.is_file():
                 candidates.append(cand)
+                seen.add(cand)
+        nested: list[pathlib.Path] = []
+        for name in ("manifest.json", "run.yaml", QUIET_SIDECAR_NAME):
+            for cand in sorted(root.rglob(name)):
+                if cand not in seen and cand.is_file():
+                    nested.append(cand)
+                    seen.add(cand)
+        candidates.extend(nested)
     for cand in candidates:
         try:
             data = (
@@ -1795,7 +1821,14 @@ def format_report_line(record: dict) -> str:
         svc_text = "user services requested (none recorded)"
     else:
         svc_text = "user services not stopped (no 16T row)"
-    suffix = "; frequency below floor (recorded)" if record.get("frequency_below_floor") else ""
+    suffix = ""
+    if record.get("frequency_below_floor"):
+        freq = record.get("frequency") if isinstance(record.get("frequency"), dict) else {}
+        count = freq.get("below_floor_count")
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            suffix = f"; frequency below floor ({count} sample(s) recorded)"
+        else:
+            suffix = "; frequency below floor (recorded)"
     return f"- quiet cell: {ram_text}; {svc_text}{suffix}"
 
 

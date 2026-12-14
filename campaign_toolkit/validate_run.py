@@ -388,6 +388,19 @@ def frequency_errors(manifest, run_dir=None):
                     errors.append(f"{label} status/problems disagree with its in-cell samples")
                 if cell["sample_count"] == 0 and (cell["freq_khz"] is not None or cell["temp_max_c"] is not None):
                     errors.append(f"{label} claims statistics from zero samples")
+                if "frequency_below_floor" in cell:
+                    if not isinstance(cell["frequency_below_floor"], bool) or (
+                        cell["frequency_below_floor"] != (cell["status"] == "below_min_freq")
+                    ):
+                        errors.append(f"{label}.frequency_below_floor disagrees with its status")
+                if "below_floor_count" in cell:
+                    cnt = cell["below_floor_count"]
+                    if isinstance(cnt, bool) or not isinstance(cnt, int) or cnt < 0:
+                        errors.append(f"{label}.below_floor_count must be a non-negative integer (got {cnt!r})")
+                    elif cnt > cell["sample_count"]:
+                        errors.append(f"{label}.below_floor_count ({cnt}) exceeds sample_count ({cell['sample_count']})")
+                    elif (cnt > 0) != (cell["status"] == "below_min_freq"):
+                        errors.append(f"{label}.below_floor_count ({cnt}) disagrees with status {cell['status']!r}")
                 if run_dir is not None and pathlib.PurePosixPath(cell["sample_file"]).name == cell["sample_file"]:
                     path = pathlib.Path(run_dir) / cell["sample_file"]
                     if path.is_file():
@@ -404,6 +417,25 @@ def frequency_errors(manifest, run_dir=None):
             expected_row_below = frequency.row_has_below_floor(row)
             if row["frequency_below_floor"] != expected_row_below:
                 errors.append(f"threads.frequency.rows[{key}].frequency_below_floor disagrees with its status/cells")
+        if "below_floor_count" in row:
+            rcnt = row["below_floor_count"]
+            if isinstance(rcnt, bool) or not isinstance(rcnt, int) or rcnt < 0:
+                errors.append(
+                    f"threads.frequency.rows[{key}].below_floor_count must be a non-negative integer (got {rcnt!r})"
+                )
+            else:
+                if (rcnt > 0) != frequency.row_has_below_floor(row):
+                    errors.append(
+                        f"threads.frequency.rows[{key}].below_floor_count ({rcnt}) disagrees with its status/cells"
+                    )
+                if cells is not None and all(
+                    isinstance(c.get("below_floor_count"), int) and not isinstance(c.get("below_floor_count"), bool)
+                    for c in cells
+                ):
+                    if rcnt != sum(c["below_floor_count"] for c in cells):
+                        errors.append(
+                            f"threads.frequency.rows[{key}].below_floor_count ({rcnt}) does not sum its cells"
+                        )
         if run_dir is not None:
             for name in row["samples"]:
                 if pathlib.PurePosixPath(name).name != name:
@@ -415,8 +447,54 @@ def frequency_errors(manifest, run_dir=None):
         expected_below = any(frequency.row_has_below_floor(row) for row in record["rows"].values())
         if record["frequency_below_floor"] != expected_below:
             errors.append("threads.frequency.frequency_below_floor disagrees with its rows")
-        if "below_floor_cells" in record and bool(record["below_floor_cells"]) != expected_below:
-            errors.append("threads.frequency.below_floor_cells disagrees with frequency_below_floor")
+        below_cells = record.get("below_floor_cells")
+        if "below_floor_cells" in record:
+            if bool(below_cells) != expected_below:
+                errors.append("threads.frequency.below_floor_cells disagrees with frequency_below_floor")
+            if isinstance(below_cells, list):
+                for entry in below_cells:
+                    if not isinstance(entry, dict):
+                        continue
+                    ecnt = entry.get("below_floor_count")
+                    scnt = entry.get("sample_count")
+                    if "below_floor_count" in entry and (
+                        isinstance(ecnt, bool) or not isinstance(ecnt, int) or ecnt < 1
+                    ):
+                        errors.append(
+                            f"threads.frequency.below_floor_cells[{entry.get('cell', '?')}].below_floor_count "
+                            f"must be a positive integer (got {ecnt!r})"
+                        )
+                    if "sample_count" in entry and (
+                        isinstance(scnt, bool) or not isinstance(scnt, int) or scnt < 1
+                    ):
+                        errors.append(
+                            f"threads.frequency.below_floor_cells[{entry.get('cell', '?')}].sample_count "
+                            f"must be a positive integer (got {scnt!r})"
+                        )
+                    if (
+                        isinstance(ecnt, int) and not isinstance(ecnt, bool)
+                        and isinstance(scnt, int) and not isinstance(scnt, bool)
+                        and ecnt > scnt
+                    ):
+                        errors.append(
+                            f"threads.frequency.below_floor_cells[{entry.get('cell', '?')}].below_floor_count "
+                            f"({ecnt}) exceeds sample_count ({scnt})"
+                        )
+        if "below_floor_count" in record:
+            tcnt = record["below_floor_count"]
+            if isinstance(tcnt, bool) or not isinstance(tcnt, int) or tcnt < 0:
+                errors.append(f"threads.frequency.below_floor_count must be a non-negative integer (got {tcnt!r})")
+            else:
+                if (tcnt > 0) != expected_below:
+                    errors.append("threads.frequency.below_floor_count disagrees with frequency_below_floor")
+                if isinstance(below_cells, list) and all(
+                    isinstance(entry, dict)
+                    and isinstance(entry.get("below_floor_count"), int)
+                    and not isinstance(entry.get("below_floor_count"), bool)
+                    for entry in below_cells
+                ):
+                    if tcnt != sum(entry["below_floor_count"] for entry in below_cells):
+                        errors.append("threads.frequency.below_floor_count does not sum below_floor_cells")
     else:
         expected_ok = all(not row["problems"] for row in record["rows"].values())
     if record["ok"] != expected_ok:
@@ -713,6 +791,27 @@ def _quiet_cell_record_errors(record, prefix="quiet_cell"):
                 errors.append(
                     f"{prefix}.frequency.below_floor_cells disagrees with frequency_below_floor"
                 )
+            if "below_floor_count" in freq_rec:
+                qcnt = freq_rec["below_floor_count"]
+                if isinstance(qcnt, bool) or not isinstance(qcnt, int) or qcnt < 0:
+                    errors.append(
+                        f"{prefix}.frequency.below_floor_count must be a non-negative integer (got {qcnt!r})"
+                    )
+                else:
+                    if isinstance(fbf, bool) and (qcnt > 0) != fbf:
+                        errors.append(
+                            f"{prefix}.frequency.below_floor_count disagrees with frequency_below_floor"
+                        )
+                    if isinstance(below, list) and all(
+                        isinstance(entry, dict)
+                        and isinstance(entry.get("below_floor_count"), int)
+                        and not isinstance(entry.get("below_floor_count"), bool)
+                        for entry in below
+                    ):
+                        if qcnt != sum(entry["below_floor_count"] for entry in below):
+                            errors.append(
+                                f"{prefix}.frequency.below_floor_count does not sum below_floor_cells"
+                            )
     return errors
 
 

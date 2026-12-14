@@ -471,6 +471,7 @@ exit 74
         record = manifest['threads']['frequency']
         self.assertIs(record['ok'], True)
         self.assertIs(record['frequency_below_floor'], True)
+        self.assertEqual(record['below_floor_count'], 1)
         self.assertEqual(record['min_freq_khz'], 3_100_000)
         self.assertEqual(record['freq_khz'], {'min': 3_000_000, 'median': 3_000_000.0, 'mean': 3_000_000.0})
         self.assertEqual(record['below_floor_cells'], [{
@@ -478,11 +479,16 @@ exit 74
             'round': 0,
             'threads': 1,
             'min_freq_khz': 3_100_000,
+            'below_floor_count': 1,
+            'sample_count': 1,
             'freq_khz': {'min': 3_000_000, 'median': 3_000_000.0, 'mean': 3_000_000.0},
         }])
         row = record['rows']['1']
         self.assertEqual(row['status'], 'below_min_freq')
         self.assertIs(row['frequency_below_floor'], True)
+        self.assertEqual(row['below_floor_count'], 1)
+        self.assertIs(row['cell_measurements'][0]['frequency_below_floor'], True)
+        self.assertEqual(row['cell_measurements'][0]['below_floor_count'], 1)
         self.assertTrue(row['problems'])
         self.assertIn('3100000', row['problems'][0])
         self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])

@@ -659,6 +659,11 @@
               "type": "boolean",
               "description": "True when any in-cell frequency sample fell below the profile's declared min_freq_khz floor. Recorded without failing the cell or blocking publication (#153)."
             },
+            "below_floor_count": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Total number of in-computation frequency samples that fell below the declared floor across all measured cells (#157)."
+            },
             "min_freq_khz": {
               "type": [
                 "integer",
@@ -715,6 +720,14 @@
                     "minimum": 1
                   },
                   "min_freq_khz": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "below_floor_count": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "sample_count": {
                     "type": "integer",
                     "minimum": 1
                   },
@@ -821,6 +834,10 @@
                   "frequency_below_floor": {
                     "type": "boolean"
                   },
+                  "below_floor_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
                   "pinned_script": {
                     "type": "object",
                     "additionalProperties": false,
@@ -854,6 +871,8 @@
                           }
                         },
                         "temp_max_c": {"type": ["number", "null"]},
+                        "frequency_below_floor": {"type": "boolean"},
+                        "below_floor_count": {"type": "integer", "minimum": 0},
                         "status": {"enum": ["ok", "below_min_freq", "unmeasured"]},
                         "problems": {"type": "array", "items": {"type": "string"}}
                       }
@@ -1516,6 +1535,10 @@
             "frequency_below_floor": {
               "type": "boolean"
             },
+            "below_floor_count": {
+              "type": "integer",
+              "minimum": 0
+            },
             "min_freq_khz": {
               "type": [
                 "integer",
@@ -1577,6 +1600,14 @@
                     "minimum": 1
                   },
                   "min_freq_khz": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "below_floor_count": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "sample_count": {
                     "type": "integer",
                     "minimum": 1
                   },
