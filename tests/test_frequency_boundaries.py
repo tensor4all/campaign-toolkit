@@ -27,16 +27,21 @@ class BoundaryTests(unittest.TestCase):
         self.freq.parent.mkdir(parents=True)
         self.freq.write_text('2000000')
 
+    def _write_freq(self, value):
+        tmp = self.freq.with_suffix('.tmp')
+        tmp.write_text(str(value))
+        os.replace(tmp, self.freq)
+
     def run_window(self, values, *, discarded=(), interval=0.01, observer=None):
-        sampled = threading.Event()
-        target = [0]
+        cond = threading.Condition()
         reads = []
 
         def sample(root, cpus, now):
             result = frequency.sample_once(root, cpus, now)
-            reads.append(result['freq_khz']['0'])
-            if len(reads) >= target[0]:
-                sampled.set()
+            val = result['freq_khz']['0']
+            with cond:
+                reads.append(val)
+                cond.notify_all()
             return result
 
         sampler = frequency.Sampler({0}, observer=observer, root=self.root, interval=interval, sample=sample)
@@ -50,27 +55,31 @@ class BoundaryTests(unittest.TestCase):
                     channel.sendall((name + '\n').encode())
                     self.assertEqual(channel.recv(100), b'ok\n')
 
+                def wait_no_sample(label):
+                    with cond:
+                        before = len(reads)
+                        self.assertFalse(cond.wait_for(lambda: len(reads) > before, timeout=0.03), label)
+                        self.assertEqual(len(reads), before)
+
                 def window(sequence, verdict):
                     if sequence:
-                        self.freq.write_text(str(sequence[0]))
+                        self._write_freq(sequence[0])
                     marker('start')
                     for value in sequence:
-                        sampled.clear()
-                        target[0] = len(reads) + 1
-                        self.freq.write_text(str(value))
-                        self.assertTrue(sampled.wait(2), 'sampler did not read inside the window')
+                        with cond:
+                            self._write_freq(value)
+                            min_len = len(reads) + 1
+                            ok = cond.wait_for(lambda: len(reads) >= min_len and reads[-1] == value, timeout=2)
+                            self.assertTrue(ok, 'sampler did not read inside the window')
                     marker('stop')
-                    before = len(reads)
-                    self.freq.write_text('2000000')
-                    sampled.clear()
-                    self.assertFalse(sampled.wait(0.03), 'sample during post-idle gate')
-                    self.assertEqual(len(reads), before)
+                    self._write_freq(2000000)
+                    wait_no_sample('sample during post-idle gate')
                     marker(verdict)
 
-                self.assertFalse(sampled.wait(0.03), 'sample during pre-idle gate')
+                wait_no_sample('sample during pre-idle gate')
                 if discarded:
                     window(discarded, 'discard')
-                    self.assertFalse(sampled.wait(0.03), 'sample during retry wait')
+                    wait_no_sample('sample during retry wait')
                 window(values, 'accept')
             return subprocess.CompletedProcess(args, 0, 'output', 'diagnostics')
 
