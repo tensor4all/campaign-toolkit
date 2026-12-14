@@ -12,7 +12,7 @@ import os
 import pathlib
 import sys
 
-from . import descriptor, jsonschema_lite
+from . import descriptor, jsonschema_lite, quiet_cell
 from .campaign import check_cpu_sets, load
 
 
@@ -57,6 +57,12 @@ def check_profile(profile) -> list:
         if observer & checked:
             problems.append(f"{where}: the observer shares CPUs {sorted(observer & checked)} with the "
                             f"measured cores or their SMT siblings")
+    qc = profile.get("quiet_cell")
+    if isinstance(qc, dict) and qc.get("user_units") is not None:
+        try:
+            quiet_cell.validate_units(qc["user_units"])
+        except ValueError as exc:
+            problems.append(f"profile {name}: quiet_cell.user_units: {exc}")
     return problems
 
 
