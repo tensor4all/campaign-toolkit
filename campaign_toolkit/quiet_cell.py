@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import os
 import pathlib
 import re
@@ -62,6 +63,9 @@ FORBIDDEN_SYSTEM_UNITS = frozenset({
     "tailscaled.service",
 })
 REFUSAL_EXIT_CODES = frozenset({74, 75})
+TRANSIENT_ACTIVE_STATES = frozenset({"activating", "reloading", "refreshing"})
+DEFAULT_RESTORE_WAIT_SECONDS = 10.0
+DEFAULT_RESTORE_POLL_SECONDS = 0.25
 QUIET_SIDECAR_NAME = "quiet.json"
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MOUNT_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
@@ -686,16 +690,49 @@ def validate_units(units) -> tuple[str, ...]:
 
 
 def systemd_user_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Build environment for `systemctl --user`, filling XDG_RUNTIME_DIR in Slurm shells."""
+    """Build environment for `systemctl --user`, filling XDG_RUNTIME_DIR/DBUS in Slurm shells."""
     env = dict(os.environ if base_env is None else base_env)
-    if "XDG_RUNTIME_DIR" not in env and hasattr(os, "getuid"):
-        runtime_dir = pathlib.Path(f"/run/user/{os.getuid()}")
-        if runtime_dir.is_dir():
+    runtime_text = (env.get("XDG_RUNTIME_DIR") or "").strip()
+    runtime_dir: pathlib.Path | None = pathlib.Path(runtime_text) if runtime_text else None
+    if runtime_dir is None and hasattr(os, "getuid"):
+        candidate = pathlib.Path(f"/run/user/{os.getuid()}")
+        if candidate.is_dir():
+            runtime_dir = candidate
             env["XDG_RUNTIME_DIR"] = str(runtime_dir)
-            bus = runtime_dir / "bus"
-            if "DBUS_SESSION_BUS_ADDRESS" not in env and bus.exists():
-                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+    if runtime_dir is not None and not (env.get("DBUS_SESSION_BUS_ADDRESS") or "").strip():
+        bus = runtime_dir / "bus"
+        if bus.exists():
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
     return env
+
+
+def _resolve_restore_timing(
+    wait_seconds: float | None = None,
+    poll_seconds: float | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[float, float]:
+    source_env = os.environ if env is None else env
+    if wait_seconds is None:
+        raw_wait = (source_env.get("CAMPAIGN_QUIET_RESTORE_WAIT_S") or "").strip()
+        try:
+            resolved_wait = float(raw_wait) if raw_wait else DEFAULT_RESTORE_WAIT_SECONDS
+        except ValueError:
+            resolved_wait = DEFAULT_RESTORE_WAIT_SECONDS
+    else:
+        resolved_wait = float(wait_seconds)
+    if not math.isfinite(resolved_wait):
+        resolved_wait = DEFAULT_RESTORE_WAIT_SECONDS
+    if poll_seconds is None:
+        raw_poll = (source_env.get("CAMPAIGN_QUIET_RESTORE_POLL_S") or "").strip()
+        try:
+            resolved_poll = float(raw_poll) if raw_poll else DEFAULT_RESTORE_POLL_SECONDS
+        except ValueError:
+            resolved_poll = DEFAULT_RESTORE_POLL_SECONDS
+    else:
+        resolved_poll = float(poll_seconds)
+    if not math.isfinite(resolved_poll):
+        resolved_poll = DEFAULT_RESTORE_POLL_SECONDS
+    return max(0.0, resolved_wait), max(0.01, resolved_poll)
 
 
 def query_user_unit_active(
@@ -707,7 +744,7 @@ def query_user_unit_active(
 ) -> tuple[bool, str, str | None]:
     """Check whether a user systemd unit is active via `systemctl --user is-active <unit>`."""
     cmd = [systemctl, "--user", "is-active", unit]
-    run_env = env if env is not None else systemd_user_env()
+    run_env = systemd_user_env(env)
     try:
         proc = runner(cmd, capture_output=True, text=True, check=False, env=run_env)
     except OSError as exc:
@@ -724,6 +761,40 @@ def query_user_unit_active(
     state = stdout_lines[0].lower() if stdout_lines else "unknown"
     detail = stderr_text or (stdout_lines[0] if stdout_lines else f"exit {proc.returncode}")
     return False, state, detail
+
+
+def wait_user_unit_active(
+    unit: str,
+    *,
+    systemctl: str = "systemctl",
+    runner=subprocess.run,
+    env: dict[str, str] | None = None,
+    wait_seconds: float | None = None,
+    poll_seconds: float | None = None,
+    sleep=time.sleep,
+    monotonic=time.monotonic,
+) -> tuple[bool, str, str | None]:
+    """Check `systemctl --user is-active`, polling briefly only through transient startup states."""
+    active_ok, state, detail = query_user_unit_active(
+        unit, systemctl=systemctl, runner=runner, env=env
+    )
+    if active_ok or state not in TRANSIENT_ACTIVE_STATES:
+        return active_ok, state, detail
+    timeout, interval = _resolve_restore_timing(wait_seconds, poll_seconds, env=env)
+    if timeout <= 0:
+        return active_ok, state, detail
+    deadline = monotonic() + timeout
+    while state in TRANSIENT_ACTIVE_STATES:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(interval, remaining))
+        active_ok, state, detail = query_user_unit_active(
+            unit, systemctl=systemctl, runner=runner, env=env
+        )
+        if active_ok:
+            return active_ok, state, detail
+    return active_ok, state, detail
 
 
 def services_restored_ok(services: list[dict], *, services_requested: bool) -> bool:
@@ -752,11 +823,19 @@ class ServiceController:
         systemctl: str = "systemctl",
         runner=subprocess.run,
         env: dict[str, str] | None = None,
+        restore_wait_seconds: float | None = None,
+        restore_poll_seconds: float | None = None,
+        sleep=time.sleep,
+        monotonic=time.monotonic,
     ):
         self.units = validate_units(units)
         self.systemctl = systemctl
         self.runner = runner
         self.env = env
+        self.restore_wait_seconds = restore_wait_seconds
+        self.restore_poll_seconds = restore_poll_seconds
+        self.sleep = sleep
+        self.monotonic = monotonic
         self._records: list[dict] = []
         self._stopped = False
         self._restored = False
@@ -779,7 +858,7 @@ class ServiceController:
 
     def _run_user_ctl(self, action: str, unit: str) -> tuple[bool, str | None]:
         cmd = [self.systemctl, "--user", action, unit]
-        run_env = self.env if self.env is not None else systemd_user_env()
+        run_env = systemd_user_env(self.env)
         try:
             proc = self.runner(cmd, capture_output=True, text=True, check=False, env=run_env)
         except OSError as exc:
@@ -812,12 +891,24 @@ class ServiceController:
         for entry in self._records:
             unit = entry["unit"]
             start_ok, start_err = self._run_user_ctl("start", unit)
-            active_ok, post_state, active_err = query_user_unit_active(
-                unit,
-                systemctl=self.systemctl,
-                runner=self.runner,
-                env=self.env,
-            )
+            if start_ok:
+                active_ok, post_state, active_err = wait_user_unit_active(
+                    unit,
+                    systemctl=self.systemctl,
+                    runner=self.runner,
+                    env=self.env,
+                    wait_seconds=self.restore_wait_seconds,
+                    poll_seconds=self.restore_poll_seconds,
+                    sleep=self.sleep,
+                    monotonic=self.monotonic,
+                )
+            else:
+                active_ok, post_state, active_err = query_user_unit_active(
+                    unit,
+                    systemctl=self.systemctl,
+                    runner=self.runner,
+                    env=self.env,
+                )
             entry["post_state"] = post_state
             if start_ok and active_ok:
                 entry["restore_status"] = "restored"
@@ -1127,6 +1218,12 @@ def verify_restored_state(
                     ))
             else:
                 unit_list = resolve_units(None, profile=loaded_profile, env=source_env)
+        elif (
+            record is not None
+            and record.get("services_requested") is False
+            and isinstance(record.get("services"), list)
+        ):
+            unit_list = ()
         else:
             unit_list = resolve_units(None, profile=loaded_profile, env=source_env)
     except ValueError as exc:
@@ -1134,7 +1231,7 @@ def verify_restored_state(
 
     unit_checks: list[dict] = []
     for unit in unit_list:
-        active_ok, state, detail = query_user_unit_active(
+        active_ok, state, detail = wait_user_unit_active(
             unit, systemctl=systemctl, runner=runner, env=source_env
         )
         unit_checks.append({
@@ -1698,7 +1795,7 @@ def _cmd_verify(args) -> int:
         print(json.dumps(result, indent=2))
     else:
         if result["ok"]:
-            units_text = ", ".join(f"{u['unit']}={u['state']}" for u in result["units"])
+            units_text = ", ".join(f"{u['unit']}={u['state']}" for u in result["units"]) or "none requested"
             stage_text = (
                 f"stage {result['stage_dir']} absent"
                 if result["stage_dir"] is not None
