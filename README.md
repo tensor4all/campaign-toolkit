@@ -661,10 +661,18 @@ preflight first and submits only after every check passes):
    the target host via `ssh -o BatchMode=yes` over the configured SSH route (`--host` /
    `--ssh-route`, e.g. `evo2` on LAN or `evo2_vpn` over VPN with `--ssh-identity <key>`). Any
    missing path fails at once (non-zero, no partial OK).
-3. **Link preflight**: runs `campaign_toolkit.link_preflight` on the target host under the
+3. **Boundary-protocol verification (`BatchMode=yes`)**: reads the target checkout's
+   `benchmarks/scripts/pinned.sh` on the target host over the same `BatchMode=yes` route, parses
+   its `# boundary-protocol: b<N>` header, and compares it against the toolkit's own
+   `benchmarks/scripts/pinned.sh` header (`b1`). On a missing file, missing header, or older
+   protocol (e.g. `b0`), this step fails closed before link preflight or `sbatch` assembly with
+   `record_run`'s message, naming both versions and the checkout path:
+   `ERROR: <checkout>/benchmarks/scripts/pinned.sh: requires boundary protocol b1; update this script in its owning repository before measuring (found b0, required b1; checkout <checkout>)`.
+   This check always runs for plain calls, `--dry-run`, and `--submit` alike and cannot be skipped.
+4. **Link preflight**: runs `campaign_toolkit.link_preflight` on the target host under the
    resolved environment, prints its output and `[link] preflight PASS (0 missing)`, and fails
    closed on any missing or wrongly resolved shared library.
-4. **Exact `sbatch` preview**: prints `[would submit] sbatch --time=...` and exits `0` without
+5. **Exact `sbatch` preview**: prints `[would submit] sbatch --time=...` and exits `0` without
    submitting. Time limits of 30 minutes or less (`<= 30m`, default `--time=00:30:00`) omit
    `--partition` (using the default `perf` partition); longer limits include
    `--partition=<partition>` (default `bench`).
@@ -690,7 +698,7 @@ Re-run the same command with `--submit` once the dry run passes to enqueue the j
 | `campaign_toolkit/charts.py`, `figures.py`, `trend.py` | the chart parts, the site's chart hook, and the trend points and chart |
 | `campaign_toolkit/link_preflight.py` | the link preflight: each declared vendor/baseline link line is linked and loaded before a build |
 | `campaign_toolkit/quiet_cell.py` | Slurm job-side `<ram_root>/<job_id>` staging (profile-configured, fail-closed) and user-unit quiet/restore/verify harness |
-| `campaign_toolkit/submit.py` | Slurm submission runner (`campaign-submit`, dry-run by default, explicit `--submit`) with target-host path resolution, `BatchMode` `test -e` verification, printed link preflight, and exact `sbatch` preview |
+| `campaign_toolkit/submit.py` | Slurm submission runner (`campaign-submit`, dry-run by default, explicit `--submit`) with target-host path resolution, `BatchMode` `test -e` verification, target `pinned.sh` boundary-protocol check, printed link preflight, and exact `sbatch` preview |
 | `scripts/submit.py` | thin executable shim invoking `campaign_toolkit.submit:main` |
 | `scripts/bench_ram.sh` | shell Slurm wrapper around `quiet_cell` with `EXIT`/`INT`/`TERM` traps for any benchmark runner |
 | `campaign_toolkit/schemas/` | the packaged copies of the schemas, used at runtime and by an installed wheel |
