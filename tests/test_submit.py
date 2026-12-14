@@ -6,6 +6,7 @@ no ssh, no network, no Slurm, no wall-clock or machine-dependent assertions.
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import json
 import pathlib
@@ -305,7 +306,7 @@ class SubmitDryRunTest(unittest.TestCase):
     def test_dry_run_and_submit_are_mutually_exclusive(self):
         fake = FakeCluster()
         err = io.StringIO()
-        with self.assertRaises(SystemExit) as ctx:
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
             submit.main(
                 ["--dry-run", "--submit", *base_cli_args()],
                 ssh_runner=fake.ssh_runner,
@@ -313,6 +314,7 @@ class SubmitDryRunTest(unittest.TestCase):
                 stderr=err,
             )
         self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("not allowed with argument --dry-run", err.getvalue())
         self.assertEqual(fake.sbatch_calls, [])
 
     def test_long_job_includes_partition_and_never_submits_in_dry_run(self):
@@ -599,6 +601,29 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertIn("[would submit] sbatch --time=00:30:00", proc.stdout)
         self.assertNotIn("--partition", proc.stdout)
         self.assertIn("[dry run] nothing submitted — re-run with --submit to enqueue.", proc.stdout)
+
+    def test_vendor_selects_matching_link_preflight_arms_and_merges_ld_paths(self):
+        payload = make_resolve_payload()
+        payload["selected_arms"] = ["intel_mkl_arm"]
+        payload["ld_library_path"] = [SYNTHETIC_PATHS["ld_dir"], "/target/opt/extra/lib"]
+        payload["env_overrides"] = {"LD_LIBRARY_PATH": "/target/opt/extra/lib", "CARGO_BUILD_JOBS": "4"}
+        fake = FakeCluster(resolve_payload=payload)
+        out, err = io.StringIO(), io.StringIO()
+        args = [a for a in base_cli_args() if a not in ("--arm", "mkl")]
+        code = submit.main(
+            ["--dry-run", *args, "--vendor", "mkl", "--env", "LD_LIBRARY_PATH=/target/opt/extra/lib"],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=fake.sbatch_runner,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 0, err.getvalue())
+        lp_cmd = " ".join(fake.link_preflight_calls[0])
+        self.assertIn("--arm intel_mkl_arm", lp_cmd)
+        self.assertIn(f"{SYNTHETIC_PATHS['ld_dir']}:/target/opt/extra/lib", lp_cmd)
+        would_line = next(line for line in out.getvalue().splitlines() if line.startswith("[would submit] "))
+        self.assertIn(f"LD_LIBRARY_PATH={SYNTHETIC_PATHS['ld_dir']}:/target/opt/extra/lib", would_line)
+        self.assertEqual(fake.sbatch_calls, [])
 
 
 if __name__ == "__main__":

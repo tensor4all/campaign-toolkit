@@ -582,6 +582,7 @@ out = {
     "mkl_root": mkl_resolved_path,
     "ld_library_path": resolved_ld_dirs,
     "link_preflight_config": lp_path,
+    "selected_arms": list(selected_arms.keys()),
     "env_overrides": resolved_env_overrides,
     "resolved": resolved,
     "errors": errors,
@@ -860,11 +861,13 @@ def run_remote_link_preflight(
 
     export_parts: list[str] = []
     for k, v in env_overrides.items():
+        if k == "LD_LIBRARY_PATH" and ld_dirs:
+            continue
         export_parts.append(f"export {k}={shlex.quote(v)}")
     if mkl_root and "MKLROOT" not in env_overrides:
         export_parts.append(f"export MKLROOT={shlex.quote(mkl_root)}")
-    if ld_dirs and "LD_LIBRARY_PATH" not in env_overrides:
-        joined = ":".join(ld_dirs)
+    if ld_dirs:
+        joined = ":".join(dict.fromkeys(ld_dirs))
         export_parts.append(f'export LD_LIBRARY_PATH={shlex.quote(joined)}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"')
     if toolkit_root:
         export_parts.append(f'export PYTHONPATH={shlex.quote(toolkit_root)}"${{PYTHONPATH:+:$PYTHONPATH}}"')
@@ -872,7 +875,8 @@ def run_remote_link_preflight(
     argv = [python_bin, "-m", "campaign_toolkit.link_preflight", "--config", lp_config]
     arms = list(spec.arms)
     if not arms and spec.vendor:
-        arms = [spec.vendor]
+        resolved_arms = resolved.get("selected_arms")
+        arms = list(resolved_arms) if resolved_arms else [spec.vendor]
     for arm in arms:
         argv += ["--arm", arm]
     if spec.profile:
@@ -954,9 +958,12 @@ def build_sbatch_argv(
         export_kv["PYTHONPATH"] = toolkit_root
     if spec.mkl_root and mkl_root and "MKLROOT" not in env_overrides:
         export_kv["MKLROOT"] = mkl_root
-    if ld_dirs and "LD_LIBRARY_PATH" not in env_overrides:
+    if ld_dirs:
         export_kv["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(ld_dirs))
-    export_kv.update(env_overrides)
+    for k, v in env_overrides.items():
+        if k == "LD_LIBRARY_PATH" and ld_dirs:
+            continue
+        export_kv[k] = v
 
     for k, v in export_kv.items():
         if "," in v:
