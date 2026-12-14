@@ -64,7 +64,7 @@ def _walk(node):
 
 class FixtureCampaignTest(unittest.TestCase):
     def setUp(self):
-        from frequency_fixture import patch_frequency
+        from tests.frequency_fixture import patch_frequency
         patch_frequency(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.tmp.name) / "campaign"
@@ -360,11 +360,11 @@ class FixtureCampaignTest(unittest.TestCase):
                     self.assertFalse((run_dir / 'run.yaml').exists())
                     self.assertEqual(list(run_dir.glob('*.freq.csv')), [])
 
-    def test_measured_command_exit_74_archives_failed_cell_instead_of_aborting(self):
+    def test_measured_command_nonzero_exit_archives_failed_cell_instead_of_aborting(self):
         real_run = subprocess.run
         original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
         source_csv = self.root / RUN_A_REL / original['result_files'][0]
-        script = self.root / 'fake-pinned-exit74.sh'
+        script = self.root / 'fake-pinned-exit9.sh'
         script.write_text(f'''#!/bin/bash
 # boundary-protocol: b1
 printf "start\\n" >&$PINNED_BOUNDARY_FD
@@ -374,8 +374,8 @@ if [[ "$(basename "$PINNED_CSV")" == "run0-small-1t.csv" ]]; then
     read -r ack <&$PINNED_BOUNDARY_FD
     printf "discard\\n" >&$PINNED_BOUNDARY_FD
     read -r ack <&$PINNED_BOUNDARY_FD
-    echo "harness io error" >&2
-    exit 74
+    echo "harness cell error" >&2
+    exit 9
 fi
 sleep 0.08
 cp "{source_csv}" "$PINNED_CSV"
@@ -393,14 +393,45 @@ exit 0
                 return REAL_RUN_PINNED([str(script)], sampler=sampler, env=env, **kwargs)
 
         with mock.patch.object(frequency, 'run_pinned', side_effect=run):
-            code, run_dir = self._record_with_frequency('cmd-exit-74', min_freq=2_500_000, aa=2)
+            code, run_dir = self._record_with_frequency('cmd-exit-9', min_freq=2_500_000, aa=2)
         self.assertEqual(code, 0)
         manifest = campaign.load(run_dir / 'run.yaml')
         self.assertEqual(manifest['result_files'], ['run1-small-1t.csv'])
         (cell,) = manifest['failed_cells']
         self.assertEqual((cell['cell'], cell['repeat'], cell['threads'], cell['status'], cell['kind']),
-                         ('run0-small-1t', 0, 1, 74, 'exit'))
+                         ('run0-small-1t', 0, 1, 9, 'exit'))
         self.assertEqual(validate_run.validate(str(run_dir / 'run.yaml')), [])
+
+    def test_measured_command_exit_74_refuses_run_as_guard_verdict_not_protocol_failure(self):
+        real_run = subprocess.run
+        script = self.root / 'fake-pinned-exit74.sh'
+        script.write_text('''#!/bin/bash
+# boundary-protocol: b1
+printf "start\\n" >&$PINNED_BOUNDARY_FD
+read -r ack <&$PINNED_BOUNDARY_FD
+printf "stop\\n" >&$PINNED_BOUNDARY_FD
+read -r ack <&$PINNED_BOUNDARY_FD
+printf "discard\\n" >&$PINNED_BOUNDARY_FD
+read -r ack <&$PINNED_BOUNDARY_FD
+echo "harness io error" >&2
+exit 74
+''')
+        script.chmod(0o755)
+
+        def run(args, *, sampler, env, **kwargs):
+            sampler.interval = 0.02
+            with mock.patch.object(frequency.subprocess, 'run', real_run):
+                return REAL_RUN_PINNED([str(script)], sampler=sampler, env=env, **kwargs)
+
+        with mock.patch.object(frequency, 'run_pinned', side_effect=run):
+            with mock.patch.object(record_run, 'failed_cell') as archive:
+                with self.assertRaises(SystemExit) as ctx:
+                    self._record_with_frequency('cmd-exit-74', min_freq=2_500_000, aa=2)
+                archive.assert_not_called()
+        msg = str(ctx.exception)
+        self.assertIn('ERROR: run refused (exit 74)', msg)
+        self.assertNotIn('protocol b1 failed', msg)
+        self.assertNotIn('boundary evidence is invalid', msg)
 
     def test_zero_sample_cells_are_recorded_unmeasured_and_not_published(self):
         def no_samples(args, *, sampler, env, **kwargs):
