@@ -51,7 +51,8 @@ Console entry points (`campaign-record-run`, `campaign-validate-run`,
 `campaign-report-run`, `campaign-descriptor`,
 `campaign-validate-declarations`, `campaign-union-index`, `campaign-sync-pins`,
 `campaign-stack-status`, `campaign-trend`, `campaign-check-generated`,
-`campaign-check-pin-recorded`, `campaign-link-preflight`, `campaign-quiet-cell`) are declared in
+`campaign-check-pin-recorded`, `campaign-link-preflight`, `campaign-quiet-cell`,
+`campaign-submit`) are declared in
 `pyproject.toml`.
 
 ## Recording a run
@@ -644,6 +645,38 @@ ssh evo2 "cd \$HOME/work/tenferro-evo2 && sbatch --parsable -p bench -N 1 -n 1 -
   --wrap='\$HOME/work/campaign-toolkit/scripts/bench_ram.sh --profile evo2-zen5-16c --threads 16 --quiet-json data/results/evo2-zen5-16c/cpu/quiet-\${SLURM_JOB_ID}.json -- env EVO2_THREADS=16 bash scripts/evo2/run.sbatch small_work'"
 ```
 
+## Slurm submission dry run (`campaign-submit --dry-run`)
+
+`campaign-submit` (`python3 -m campaign_toolkit.submit`) assembles and submits Slurm measurement
+jobs over the configured SSH route (or locally). Passing `--dry-run` on the same CLI entry point
+runs four fail-closed checks before anything is submitted:
+
+1. **Target-host path resolution**: resolves every job path inside the target execution host's
+   environment (not the submit host's) — the Python interpreter, MKL (`MKLROOT` /
+   `MKL_THREADING_LIB`), the benchmark binary, every `LD_LIBRARY_PATH` entry, the hardware profile,
+   the working directory, the batch script, and `link-preflight.yaml`.
+2. **Remote existence verification**: checks each unique resolved path once on the target host
+   via `ssh <host> test -e <path>`. Any missing path stops the dry run immediately, naming both
+   the path and where it was resolved from.
+3. **Link preflight**: runs `campaign_toolkit.link_preflight` on the target host under the
+   resolved environment and fails on any missing or wrongly resolved shared library.
+4. **Exact `sbatch` preview**: prints the resolved paths and the exact `sbatch` command line
+   (including `--time`) and submits nothing. Time limits of 30 minutes or less omit `--partition`
+   (using the default `perf` partition); longer limits include `--partition=<partition>` (default
+   `bench`).
+
+```bash
+campaign-submit --dry-run --host evo2 \
+  --workdir '$HOME/work/my-campaign' \
+  --toolkit-root '$HOME/work/campaign-toolkit' \
+  --profile evo2-zen5-16c \
+  --binary bin/benchbin \
+  --ld-library-path '$MKLROOT/lib' \
+  --arm mkl \
+  --time 00:30:00 \
+  --script scripts/evo2/run.sbatch -- small mkl
+```
+
 ## Layout
 
 | path | what |
@@ -652,6 +685,7 @@ ssh evo2 "cd \$HOME/work/tenferro-evo2 && sbatch --parsable -p bench -N 1 -n 1 -
 | `campaign_toolkit/charts.py`, `figures.py`, `trend.py` | the chart parts, the site's chart hook, and the trend points and chart |
 | `campaign_toolkit/link_preflight.py` | the link preflight: each declared vendor/baseline link line is linked and loaded before a build |
 | `campaign_toolkit/quiet_cell.py` | Slurm job-side `<ram_root>/<job_id>` staging (profile-configured, fail-closed) and user-unit quiet/restore/verify harness |
+| `campaign_toolkit/submit.py` | Slurm submission runner (`campaign-submit`) with target-host `--dry-run` path resolution, `test -e` verification, link preflight, and exact `sbatch` preview |
 | `scripts/bench_ram.sh` | shell Slurm wrapper around `quiet_cell` with `EXIT`/`INT`/`TERM` traps for any benchmark runner |
 | `campaign_toolkit/schemas/` | the packaged copies of the schemas, used at runtime and by an installed wheel |
 | `campaign_toolkit/profiles/` | the shared hardware profile library a campaign opts into by name |
