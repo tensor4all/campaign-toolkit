@@ -1215,6 +1215,136 @@ class QuietCellUnitTest(unittest.TestCase):
         )
         self.assertFalse(res_empty_root["ok"])
 
+    def test_verify_collects_validate_units_value_error_into_problems(self):
+        ctl_dir = self.root / "forbidden-verify-ctl"
+        ctl_dir.mkdir()
+        ctl_bin, ctl_log = make_fake_systemctl(
+            ctl_dir,
+            initial_states={"kache.service": "inactive"},
+        )
+        # 1. Recorded forbidden unit alongside a valid unit: must not raise ValueError;
+        # collects the validation error into problems, skips systemctl on containerd,
+        # and still verifies the remaining valid unit.
+        qjson = self.root / "forbidden-unit-quiet.json"
+        qjson.write_text(json.dumps({
+            "job_id": "v-forbid",
+            "ram_stage": {
+                "enabled": True,
+                "ram_root": str(self.ram_root),
+                "stage_dir": str(self.ram_root / "v-forbid"),
+                "max_bytes": 4096,
+                "peak_bytes": 0,
+                "copied_to": None,
+                "cleaned": True,
+            },
+            "services_requested": True,
+            "restored_ok": True,
+            "services": [
+                {
+                    "unit": "containerd.service",
+                    "scope": "user",
+                    "stop_status": "stopped",
+                    "stop_error": None,
+                    "restore_status": "restored",
+                    "restore_error": None,
+                    "post_state": "active",
+                    "restore_verified": True,
+                },
+                {
+                    "unit": "kache.service",
+                    "scope": "user",
+                    "stop_status": "stopped",
+                    "stop_error": None,
+                    "restore_status": "restored",
+                    "restore_error": None,
+                    "post_state": "active",
+                    "restore_verified": True,
+                },
+            ],
+        }))
+        res = quiet_cell.verify_restored_state(
+            quiet_json=qjson,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res["ok"])
+        self.assertTrue(
+            any("forbidden system unit" in p and "containerd.service" in p for p in res["problems"]),
+            res["problems"],
+        )
+        self.assertTrue(
+            any("kache.service" in p and "not active" in p for p in res["problems"]),
+            res["problems"],
+        )
+        calls = read_systemctl_log(ctl_log)
+        self.assertEqual(calls, [["--user", "is-active", "kache.service"]])
+
+        # CLI verify --json exits 1 with structured problems (not exit 2 / traceback).
+        cli = subprocess.run(
+            [
+                sys.executable, "-m", "campaign_toolkit.quiet_cell", "verify",
+                "--quiet-json", str(qjson),
+                "--systemctl", str(ctl_bin),
+                "--json",
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
+        )
+        self.assertEqual(cli.returncode, 1, cli.stderr)
+        payload = json.loads(cli.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(
+            any("forbidden system unit" in p for p in payload["problems"]),
+            payload["problems"],
+        )
+
+        # 2. Explicit forbidden unit or string units argument also collects into problems.
+        ctl_log.unlink()
+        res_explicit = quiet_cell.verify_restored_state(
+            stage_dir=self.ram_root / "absent-job",
+            units=["tailscaled.service"],
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_explicit["ok"])
+        self.assertTrue(
+            any("tailscaled.service" in p for p in res_explicit["problems"]),
+            res_explicit["problems"],
+        )
+        self.assertEqual(read_systemctl_log(ctl_log), [])
+
+        res_str_units = quiet_cell.verify_restored_state(
+            stage_dir=self.ram_root / "absent-job",
+            units="kache.service",
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_str_units["ok"])
+        self.assertTrue(
+            any("sequence of unit names" in p for p in res_str_units["problems"]),
+            res_str_units["problems"],
+        )
+
+        # 3. Profile declaring a forbidden unit collects into problems without raising.
+        bad_profile = {
+            "id": "bad-units-prof",
+            "quiet_cell": {
+                "ram_root": str(self.ram_root),
+                "user_units": ["tailscaled.service"],
+            },
+        }
+        res_prof = quiet_cell.verify_restored_state(
+            job_id="v-bad-prof",
+            profile=bad_profile,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertFalse(res_prof["ok"])
+        self.assertTrue(
+            any("tailscaled.service" in p for p in res_prof["problems"]),
+            res_prof["problems"],
+        )
+
 
 class BenchRamShellTest(unittest.TestCase):
     def setUp(self):
@@ -2250,6 +2380,122 @@ class BenchRamShellTest(unittest.TestCase):
             env={**env, "PYTHONPATH": self.pythonpath},
         )
         self.assertEqual(ver2.returncode, 0, ver2.stderr)
+
+    def test_bench_ram_fails_loudly_on_empty_or_failed_unit_resolution(self):
+        # 1. Empty resolved unit list must fail closed instead of silently passing with zero units.
+        empty_py = self.root / "fake-python-empty-units.sh"
+        empty_py.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$1\" == \"-m\" && \"$2\" == \"campaign_toolkit.quiet_cell\" && \"$3\" == \"resolve-config\" ]]; then\n"
+            f"  printf '{{\"ram_root\": \"%s\", \"max_bytes\": 67108864, \"units\": []}}\\n' {shlex.quote(str(self.ram_root))}\n"
+            "  exit 0\n"
+            "fi\n"
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n"
+        )
+        empty_py.chmod(0o755)
+        ran_marker = self.root / "child-ran-empty"
+        dest_empty = self.root / "dest-empty"
+        proc_empty = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--job-id", "empty-units-1",
+                "--ram-root", str(self.ram_root),
+                "--dest", str(dest_empty),
+                "--systemctl", str(self.ctl_bin),
+                "--python", str(empty_py),
+                "--quiet-services",
+                "--",
+                sys.executable, "-c",
+                f"import pathlib; pathlib.Path({str(ran_marker)!r}).write_text('ran')",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc_empty.returncode, 2, proc_empty.stderr)
+        self.assertIn("unit list is empty", proc_empty.stderr)
+        self.assertFalse(ran_marker.exists())
+        self.assertFalse(dest_empty.exists())
+
+        # 2. A failure while extracting units from CONFIG_JSON must abort rather than silently emptying UNITS.
+        fail_py = self.root / "fake-python-fail-units.sh"
+        fail_py.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$1\" == \"-c\" && \"$2\" == *'[\"units\"]'* ]]; then\n"
+            "  echo 'simulated unit parse failure' >&2\n"
+            "  exit 1\n"
+            "fi\n"
+            f"exec {shlex.quote(sys.executable)} \"$@\"\n"
+        )
+        fail_py.chmod(0o755)
+        ran_marker2 = self.root / "child-ran-fail"
+        dest_fail = self.root / "dest-fail"
+        proc_fail = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--job-id", "fail-units-1",
+                "--ram-root", str(self.ram_root),
+                "--dest", str(dest_fail),
+                "--systemctl", str(self.ctl_bin),
+                "--python", str(fail_py),
+                "--quiet-services",
+                "--",
+                sys.executable, "-c",
+                f"import pathlib; pathlib.Path({str(ran_marker2)!r}).write_text('ran')",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(proc_fail.returncode, 0, proc_fail.stderr)
+        self.assertFalse(ran_marker2.exists())
+        self.assertFalse(dest_fail.exists())
+
+    def test_bench_ram_finalize_rejects_non_mapping_ram_stage(self):
+        for case_name, target_kind, bad_value in (
+            ("quiet-json-str", "quiet_json", "not-a-mapping"),
+            ("quiet-json-null", "quiet_json", None),
+            ("quiet-json-list", "quiet_json", ["bad"]),
+            ("run-yaml-str", "run_yaml", "not-a-mapping"),
+            ("run-yaml-null", "run_yaml", None),
+        ):
+            with self.subTest(case=case_name):
+                case_dir = self.root / case_name
+                case_dir.mkdir()
+                inner_run_dir = case_dir / "inner-run"
+                inner_run_dir.mkdir()
+                ctl_bin, ctl_log = make_fake_systemctl(case_dir)
+                if target_kind == "quiet_json":
+                    (inner_run_dir / "quiet.json").write_text(
+                        json.dumps({"job_id": f"j-{case_name}", "ram_stage": bad_value})
+                    )
+                else:
+                    (inner_run_dir / "run.yaml").write_text(
+                        yaml.safe_dump(
+                            {"quiet_cell": {"job_id": f"j-{case_name}", "ram_stage": bad_value}},
+                            sort_keys=False,
+                        )
+                    )
+                child = (
+                    "import os, pathlib\n"
+                    "reg = pathlib.Path(os.environ['CAMPAIGN_QUIET_RUN_DIRS_FILE'])\n"
+                    f"reg.write_text({str(inner_run_dir)!r} + '\\n')\n"
+                )
+                proc = subprocess.run(
+                    [
+                        str(BENCH_RAM_SH),
+                        "--job-id", f"badram-{case_name}",
+                        "--ram-root", str(self.ram_root),
+                        "--systemctl", str(ctl_bin),
+                        "--python", sys.executable,
+                        "--quiet-services",
+                        "--",
+                        sys.executable, "-c", child,
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("ram_stage", proc.stderr)
+                self.assertNotIn("TypeError", proc.stderr)
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertFalse((self.ram_root / f"badram-{case_name}").exists())
+                self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
 
 
 class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
