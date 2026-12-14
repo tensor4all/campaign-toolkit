@@ -34,6 +34,7 @@ from campaign_toolkit import (  # noqa: E402
 )
 
 BENCH_RAM_SH = TOOLKIT / "scripts/bench_ram.sh"
+KACHE_REPRO_FIXTURES = TOOLKIT / "tests/fixtures/quiet_cell_kache_false_negative"
 
 
 def make_fake_systemctl(
@@ -3832,6 +3833,108 @@ class QuietCellKacheFalseNegativeRegressionTest(unittest.TestCase):
         )
         self.assertFalse(res_explicit["ok"])
         self.assertTrue(any("kache.service" in p for p in res_explicit["problems"]))
+
+    def test_committed_captured_fixtures_reproduce_and_pass(self):
+        # Fixed-input regression backed by committed records/logs under
+        # tests/fixtures/quiet_cell_kache_false_negative/ (no ssh, no live evo2, no live kache).
+        fixture_16t = KACHE_REPRO_FIXTURES / "quiet_16t.json"
+        fixture_non16t = KACHE_REPRO_FIXTURES / "quiet_non16t.json"
+        warning_log = KACHE_REPRO_FIXTURES / "systemctl_kache_warning.log"
+        for path in (fixture_16t, fixture_non16t, warning_log):
+            self.assertTrue(path.is_file(), f"missing committed fixture: {path}")
+
+        # 1. Both captured records validate cleanly via validate_run.quiet_cell_errors.
+        for path in (fixture_16t, fixture_non16t):
+            rec = json.loads(path.read_text())
+            self.assertEqual(validate_run.quiet_cell_errors({"quiet_cell": rec}), [])
+
+        # 2. Captured 16T record verified in Slurm env (no XDG_RUNTIME_DIR / DBUS):
+        #    fails on pre-fix code ("Failed to connect to bus"), passes with systemd_user_env().
+        fake_runtime = self.root / "fixture-run-user"
+        fake_runtime.mkdir()
+        (fake_runtime / "bus").write_text("")
+        orig_path = quiet_cell.pathlib.Path
+
+        def fake_path(value, *args):
+            if str(value) == f"/run/user/{os.getuid()}" and not args:
+                return fake_runtime
+            return orig_path(value, *args)
+
+        def strict_dbus_runner(cmd, **kwargs):
+            env = kwargs.get("env") or {}
+            if not env.get("XDG_RUNTIME_DIR") or not env.get("DBUS_SESSION_BUS_ADDRESS"):
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="Failed to connect to bus: No medium found\n"
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+
+        with mock.patch.object(quiet_cell.pathlib, "Path", side_effect=fake_path):
+            res_16t = quiet_cell.verify_restored_state(
+                quiet_json=fixture_16t,
+                runner=strict_dbus_runner,
+                env={},
+            )
+        self.assertTrue(res_16t["ok"], res_16t["problems"])
+        self.assertEqual([u["unit"] for u in res_16t["units"]], ["kache.service", "docker.service"])
+
+        # 3. Captured non-16T record verified against evo2-zen5-16c with inactive kache.service:
+        #    fails on pre-fix code (checks profile units despite services_requested=False), passes now.
+        ctl_dir = self.root / "fixture-non16t-ctl"
+        ctl_dir.mkdir()
+        ctl_bin, ctl_log = make_fake_systemctl(
+            ctl_dir,
+            initial_states={"kache.service": "inactive", "docker.service": "active"},
+        )
+        res_non16t = quiet_cell.verify_restored_state(
+            profile="evo2-zen5-16c",
+            quiet_json=fixture_non16t,
+            systemctl=str(ctl_bin),
+            env={},
+        )
+        self.assertTrue(res_non16t["ok"], res_non16t["problems"])
+        self.assertEqual(res_non16t["units"], [])
+        self.assertEqual(read_systemctl_log(ctl_log), [])
+
+        # 4. Captured systemctl stderr warning log alongside `active` on stdout:
+        #    fails on pre-fix bench_ram.sh (2>&1 parsed "warning:"), passes now.
+        warn_ctl = self.root / "fixture-warn-systemctl"
+        warn_ctl.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "if len(args) == 3 and args[0] == '--user' and args[1] == 'is-active':\n"
+            "    if args[2] == 'kache.service':\n"
+            f"        sys.stderr.write(pathlib.Path({str(warning_log)!r}).read_text())\n"
+            "    sys.stdout.write('active\\n')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n"
+        )
+        warn_ctl.chmod(0o755)
+        dest = self.root / "fixture-warn-dest"
+        qjson = self.root / "fixture-warn-quiet.json"
+        r = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--job-id", "fix149",
+                "--ram-root", str(self.ram_root),
+                "--systemctl", str(warn_ctl),
+                "--python", sys.executable,
+                "--quiet-services",
+                "--dest", str(dest),
+                "--quiet-json", str(qjson),
+                "--",
+                sys.executable, "-c",
+                "import os, pathlib; (pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'run0.csv').write_text('ok\\n')",
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sidecar = json.loads(qjson.read_text())
+        self.assertTrue(sidecar["accepted"])
+        self.assertTrue(sidecar["restored_ok"])
+        self.assertEqual(sidecar["services"][0]["unit"], "kache.service")
+        self.assertEqual(sidecar["services"][0]["post_state"], "active")
+        self.assertTrue(sidecar["services"][0]["restore_verified"])
 
 
 if __name__ == "__main__":
