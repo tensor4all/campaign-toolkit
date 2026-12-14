@@ -1,31 +1,32 @@
 #!/usr/bin/env python3
-"""Slurm measurement job submission runner with mandatory-capable ``--dry-run`` preflight.
+"""Slurm measurement job submission runner — dry-run by default, explicit ``--submit``.
 
-    campaign-submit --dry-run --host evo2 --workdir '$HOME/work/bench' \\
-        --profile evo2-zen5-16c --binary bin/benchbin --time 00:30:00 \\
-        --script scripts/evo2/run.sbatch -- small mkl
+    python3 scripts/submit.py --campaign my-campaign --dry-run
+    campaign-submit --campaign my-campaign --binary bin/benchbin --profile evo2-zen5-16c
+    campaign-submit --campaign my-campaign --binary bin/benchbin --profile evo2-zen5-16c --submit
 
-    campaign-submit --config benchmarks/submit.yaml --time 00:30:00 --dry-run
-    campaign-submit --config benchmarks/submit.yaml --time 01:00:00
-
-With ``--dry-run``:
+Every plain invocation (and explicit ``--dry-run``) runs the full preflight on
+the target execution host and submits nothing:
 
 1. Resolves every path the job uses **in the target execution host's environment**
-   (never on the submit host): the Python interpreter, MKL (when applicable),
-   the benchmark binary, every ``LD_LIBRARY_PATH`` entry, the hardware profile,
-   the working directory, the batch script, and the link-preflight declaration.
-2. Verifies each unique resolved path once on the target host via the
-   configured SSH route (``ssh <host> test -e <path>``). A missing path stops
-   the dry run immediately, naming both the path and where it was resolved from.
-3. Runs ``campaign_toolkit.link_preflight`` on the target host with the
-   resolved environment and fails on any missing or wrongly resolved link.
-4. Prints the resolved paths and the exact ``sbatch`` command line that would
-   be submitted (including ``--time``), and submits nothing. Time limits of
-   30 minutes or less omit ``--partition`` (using the default ``perf``);
-   longer limits include ``--partition=<partition>`` (default ``bench``).
+   (never on the submit host): the Python interpreter, MKL (``MKLROOT`` /
+   ``MKL_THREADING_LIB``), the benchmark binary, every ``LD_LIBRARY_PATH`` entry
+   (``library``), the hardware profile, optional ``record`` directory under
+   ``~/work/<campaign>/``, working directory, batch script, and
+   ``link-preflight.yaml``.
+2. Verifies each unique resolved path once on the target host via ``ssh`` with
+   ``-o BatchMode=yes`` over the configured SSH route (e.g. ``evo2`` or
+   ``evo2_vpn`` with an optional identity key). A missing path fails at once
+   (non-zero, no partial OK).
+3. Runs ``campaign_toolkit.link_preflight`` on the target host under the
+   resolved environment and prints its output and verdict.
+4. Prints the exact ``sbatch`` line(s) that would be submitted (always carrying
+   ``--time=``; time limits ``<= 30`` minutes carry no ``--partition`` for the
+   default ``perf`` partition, longer limits include ``--partition=<name>``)
+   and exits 0 without submitting.
 
-Without ``--dry-run``, the same CLI entry point assembles and submits the
-``sbatch`` command through the configured route.
+Submission requires explicit ``--submit`` and runs the exact same dry-run
+preflight first; ``sbatch`` is only invoked after every check passes.
 """
 from __future__ import annotations
 
@@ -44,6 +45,7 @@ from typing import Any, Callable, Sequence
 import yaml
 
 SHORT_JOB_MAX_SECONDS = 30 * 60  # <= 30m omits --partition (default perf)
+DEFAULT_TIME = "00:30:00"
 DEFAULT_LONG_PARTITION = "bench"
 DEFAULT_MKL_GLOB = "/opt/intel/oneapi/mkl/*"
 DEFAULT_LINK_PREFLIGHT_RELPATH = "benchmarks/link-preflight.yaml"
@@ -53,6 +55,13 @@ _TIME_RE = re.compile(
 )
 _MISSING_LINK_RE = re.compile(r"^\s*missing:\s*(.+)$", re.M)
 _FAIL_ARM_RE = re.compile(r"^\s*FAIL\s+(\S+)", re.M)
+
+_ROLE_DISPLAY = {
+    "ld_library_path": "library",
+    "record_dir": "record",
+    "toolkit_root": "toolkit",
+    "link_preflight_config": "preflight",
+}
 
 
 class SubmitError(RuntimeError):
@@ -90,8 +99,10 @@ class ResolvedPath:
 class JobSpec:
     """Configuration for one Slurm measurement job submission."""
 
+    campaign: str | None = None
     host: str | None = None
     ssh_bin: str = "ssh"
+    ssh_identity: str | None = None
     ssh_options: tuple[str, ...] = ()
     workdir: str | None = None
     toolkit_root: str | None = None
@@ -103,13 +114,15 @@ class JobSpec:
     ld_library_path: tuple[str, ...] = ()
     inherit_ld_library_path: bool = False
     profile: str | None = None
+    record_dir: str | None = None
     link_preflight_config: str | None = None
     arms: tuple[str, ...] = ()
     vendor: str | None = None
     require_link_preflight: bool = False
-    time: str = ""
+    time: str = DEFAULT_TIME
     partition: str | None = None
     job_name: str | None = None
+    dependency: str | None = None
     nodes: int | None = None
     ntasks: int | None = None
     cpus_per_task: int | None = None
@@ -117,7 +130,7 @@ class JobSpec:
     exclusive: bool = False
     output: str | None = None
     error: str | None = None
-    parsable: bool = True
+    parsable: bool = False
     export: str | None = None
     env: tuple[tuple[str, str], ...] = ()
     sbatch_bin: str = "sbatch"
@@ -214,17 +227,19 @@ for item in req.get("env") or []:
 cwd = os.getcwd()
 workdir = cwd
 if req.get("workdir"):
-    wd, missing = resolve_path(req["workdir"], cwd, env_map)
+    wd_raw = req["workdir"]
+    wd_src = req.get("workdir_source") or f"--workdir {wd_raw!r}"
+    wd, missing = resolve_path(wd_raw, cwd, env_map)
     if missing:
         errors.append({
             "role": "workdir",
-            "raw": req["workdir"],
-            "source": f"--workdir {req['workdir']!r}",
-            "message": f"unset target environment variable(s) {', '.join(missing)} in --workdir {req['workdir']!r}",
+            "raw": wd_raw,
+            "source": wd_src,
+            "message": f"unset target environment variable(s) {', '.join(missing)} in {wd_src}",
         })
     else:
         workdir = wd
-        resolved.append({"role": "workdir", "path": workdir, "source": f"--workdir {req['workdir']!r}", "raw": req["workdir"]})
+        resolved.append({"role": "workdir", "path": workdir, "source": wd_src, "raw": wd_raw})
 
 toolkit_root = None
 if req.get("toolkit_root"):
@@ -356,7 +371,6 @@ if should_resolve_mkl:
             mkl_resolved_path = mp
             resolved.append({"role": "mkl", "path": mp, "source": "target env MKLROOT", "raw": "$MKLROOT"})
     else:
-        # Check link-preflight MKLROOT default_glob first, then configured mkl_glob.
         pattern = None
         source = None
         for arm_name, arm in selected_arms.items():
@@ -481,7 +495,7 @@ for raw_entry, src in ld_items:
 # 5. Profile
 if req.get("profile"):
     prof_raw = req["profile"]
-    if "/" in prof_raw or prof_raw.startswith(("~", "$")) or prof_raw.endswith((".yaml", ".yml")):
+    if "/" in prof_raw or prof_raw.startswith(("~", "$")) or prof_raw.endswith((".yaml", ".yml", ".toml")):
         pp, missing = resolve_path(prof_raw, workdir, env_map)
         if missing:
             errors.append({
@@ -495,7 +509,6 @@ if req.get("profile"):
     else:
         found_profile = None
         found_source = None
-        # (a) Inline profile in target workdir benchmarks/profiles.yaml
         local_profiles_yaml = os.path.normpath(os.path.join(workdir, "benchmarks", "profiles.yaml"))
         local_prof_data = load_yaml_if_possible(local_profiles_yaml)
         if local_prof_data and isinstance(local_prof_data.get("profiles"), list):
@@ -504,13 +517,11 @@ if req.get("profile"):
                     found_profile = local_profiles_yaml
                     found_source = f"--profile {prof_raw!r} (inline in target benchmarks/profiles.yaml)"
                     break
-        # (b) Packaged profile under target toolkit_root
         if found_profile is None and toolkit_root:
             cand = os.path.normpath(os.path.join(toolkit_root, "campaign_toolkit", "profiles", f"{prof_raw}.yaml"))
             if os.path.exists(cand):
                 found_profile = cand
                 found_source = f"--profile {prof_raw!r} (target toolkit profiles)"
-        # (c) Packaged profile via target Python's campaign_toolkit
         if found_profile is None:
             try:
                 if toolkit_root and toolkit_root not in sys.path:
@@ -537,7 +548,21 @@ if req.get("profile"):
                 "raw": prof_raw,
             })
 
-# 6. Batch script
+# 6. Record directory (optional)
+if req.get("record_dir"):
+    rec_raw = req["record_dir"]
+    rp, missing = resolve_path(rec_raw, workdir, env_map)
+    if missing:
+        errors.append({
+            "role": "record_dir",
+            "raw": rec_raw,
+            "source": f"--record-dir {rec_raw!r}",
+            "message": f"unset target environment variable(s) {', '.join(missing)} in --record-dir {rec_raw!r}",
+        })
+    else:
+        resolved.append({"role": "record_dir", "path": rp, "source": f"--record-dir {rec_raw!r}", "raw": rec_raw})
+
+# 7. Batch script
 if req.get("script"):
     sc_raw = req["script"]
     sp, missing = resolve_path(sc_raw, workdir, env_map)
@@ -634,10 +659,27 @@ def partition_for_time(time_spec: str, configured_partition: str | None = None) 
     return part or DEFAULT_LONG_PARTITION
 
 
+def _has_batch_mode(options: Sequence[str]) -> bool:
+    for i, opt in enumerate(options):
+        if "BatchMode=" in opt:
+            return True
+        if opt == "-o" and i + 1 < len(options) and "BatchMode=" in options[i + 1]:
+            return True
+    return False
+
+
 def _ssh_prefix(spec: JobSpec) -> list[str]:
     if not spec.host:
         return []
-    return [spec.ssh_bin, *spec.ssh_options, spec.host]
+    opts = list(spec.ssh_options)
+    prefix = [spec.ssh_bin]
+    if not _has_batch_mode(opts):
+        prefix += ["-o", "BatchMode=yes"]
+    if spec.ssh_identity:
+        prefix += ["-i", spec.ssh_identity]
+    prefix.extend(opts)
+    prefix.append(spec.host)
+    return prefix
 
 
 def _remote_shell_cmd(spec: JobSpec, script: str) -> list[str]:
@@ -653,14 +695,26 @@ def build_test_e_cmd(spec: JobSpec, path: str) -> list[str]:
     return ["test", "-e", path]
 
 
+def display_role(role: str) -> str:
+    """Short column label for a resolved path role."""
+    return _ROLE_DISPLAY.get(role, role)
+
+
 def resolve_target_paths(
     spec: JobSpec,
     *,
     ssh_runner: Runner = default_runner,
 ) -> dict[str, Any]:
     """Resolve all job paths inside the target execution host's environment."""
+    effective_workdir = spec.workdir
+    workdir_source = f"--workdir {spec.workdir!r}" if spec.workdir else None
+    if effective_workdir is None and spec.campaign:
+        effective_workdir = f"$HOME/work/{spec.campaign}"
+        workdir_source = f"--campaign {spec.campaign!r} (~/work/{spec.campaign})"
+
     payload = {
-        "workdir": spec.workdir,
+        "workdir": effective_workdir,
+        "workdir_source": workdir_source,
         "toolkit_root": spec.toolkit_root,
         "python": spec.python,
         "mkl_root": spec.mkl_root,
@@ -670,6 +724,7 @@ def resolve_target_paths(
         "ld_library_path": list(spec.ld_library_path),
         "inherit_ld_library_path": spec.inherit_ld_library_path,
         "profile": spec.profile,
+        "record_dir": spec.record_dir,
         "link_preflight_config": spec.link_preflight_config,
         "arms": list(spec.arms),
         "vendor": spec.vendor,
@@ -733,8 +788,8 @@ def verify_target_paths(
 ) -> list[str]:
     """Verify every unique resolved path once on the target host via ``test -e``.
 
-    Raises ``SubmitError`` on the first missing path, naming both the path and
-    every resolution source that produced it.
+    Raises ``SubmitError`` at once on the first missing path (no partial OK),
+    naming both the path and every resolution source that produced it.
     """
     grouped: dict[str, list[ResolvedPath]] = {}
     for entry in entries:
@@ -748,7 +803,7 @@ def verify_target_paths(
         if res.returncode == 0:
             verified.append(path)
             continue
-        roles = ", ".join(dict.fromkeys(item.role for item in items))
+        roles = ", ".join(dict.fromkeys(display_role(item.role) for item in items))
         sources = "; ".join(dict.fromkeys(item.source for item in items))
         if spec.host and res.returncode == 255:
             detail = (res.stderr or res.stdout or "ssh connection failed").strip()
@@ -757,7 +812,9 @@ def verify_target_paths(
                 f"(resolved from {sources}): {detail}",
                 exit_code=1,
             )
+        first_role = display_role(items[0].role)
         raise SubmitError(
+            f"[resolve] {first_role:<8} {path}  MISSING (from {sources})\n"
             f"missing {roles} path on {target_label}: {path} (resolved from {sources})",
             exit_code=1,
         )
@@ -790,7 +847,7 @@ def run_remote_link_preflight(
                 "was found (pass --link-preflight-config PATH)",
                 exit_code=1,
             )
-        return {"ran": False, "ok": True, "text": "", "arms": []}
+        return {"ran": False, "ok": True, "text": "", "arms": [], "missing_count": 0}
 
     entries: list[ResolvedPath] = resolved.get("entries") or []
     py_entry = next((e for e in entries if e.role == "python"), None)
@@ -832,15 +889,16 @@ def run_remote_link_preflight(
     combined = "\n".join(part for part in (res.stdout.strip(), res.stderr.strip()) if part)
     if res.returncode != 0:
         failures = _extract_link_failures(combined)
+        missing_n = len(failures) if failures else 1
         summary = "; ".join(failures) if failures else (
             combined.splitlines()[-1].strip() if combined else f"exit {res.returncode}"
         )
         detail_block = f"\n{combined}" if combined else ""
         raise SubmitError(
-            f"link preflight failed on {target_label}: {summary}{detail_block}",
+            f"[link] preflight FAIL ({missing_n} missing): {summary}{detail_block}",
             exit_code=1,
         )
-    return {"ran": True, "ok": True, "text": combined, "arms": arms, "config": lp_config}
+    return {"ran": True, "ok": True, "text": combined, "arms": arms, "config": lp_config, "missing_count": 0}
 
 
 def build_sbatch_argv(
@@ -853,7 +911,6 @@ def build_sbatch_argv(
     if spec.script and spec.wrap:
         raise SubmitError("--script and --wrap are mutually exclusive", exit_code=2)
 
-    # Validates --time and enforces the <= 30m no---partition rule.
     partition = partition_for_time(spec.time, spec.partition)
 
     entries: list[ResolvedPath] = (resolved or {}).get("entries") or []
@@ -873,6 +930,8 @@ def build_sbatch_argv(
     argv.append(f"--time={spec.time}")
     if spec.job_name:
         argv.append(f"--job-name={spec.job_name}")
+    if spec.dependency:
+        argv.append(f"--dependency={spec.dependency}")
     if workdir:
         argv.append(f"--chdir={workdir}")
     if spec.nodes is not None:
@@ -939,35 +998,56 @@ def format_dry_run_report(
     verified_paths: Sequence[str],
     link_result: dict[str, Any],
     sbatch_argv: Sequence[str],
+    *,
+    include_dry_footer: bool = True,
 ) -> str:
-    """Format the human-readable dry-run report including resolved paths and exact sbatch line."""
-    target_label = spec.host or "local"
-    lines = [f"target host: {target_label}"]
-    lines.append("resolved paths:")
+    """Format the dry-run report matching the owner acceptance output shape."""
+    width = max((len(e.path) for e in entries), default=0)
+    lines: list[str] = []
     for entry in entries:
-        lines.append(f"  {entry.role}: {entry.path}  (from {entry.source})")
-    lines.append(
-        f"path verification: OK ({len(verified_paths)} unique path(s) verified via test -e on {target_label})"
-    )
+        role_label = display_role(entry.role)
+        lines.append(f"[resolve] {role_label:<9} {entry.path:<{width}}  ok")
+
+    target_tag = f"ssh {spec.host}" if spec.host else "local"
+    count = len(verified_paths)
+    noun = "path" if count == 1 else "paths"
+    lines.append(f"[{target_tag}] existence: all {count} {noun} present")
+
     if link_result.get("ran"):
-        arms = link_result.get("arms") or []
-        arm_note = f" (arms: {', '.join(arms)})" if arms else ""
-        lines.append(f"link preflight: OK{arm_note}")
+        lp_text = (link_result.get("text") or "").strip()
+        if lp_text:
+            for lp_line in lp_text.splitlines():
+                lines.append(f"[link] {lp_line}")
+        lines.append(f"[link] preflight PASS ({link_result.get('missing_count', 0)} missing)")
     else:
-        lines.append("link preflight: skipped (no link-preflight.yaml declared)")
-    lines.append(f"sbatch: {format_sbatch_line(sbatch_argv)}")
-    lines.append("dry-run: nothing submitted")
+        lines.append("[link] preflight skipped (no link-preflight.yaml declared)")
+
+    lines.append(f"[would submit] {format_sbatch_line(sbatch_argv)}")
+    if include_dry_footer:
+        lines.append("[dry run] nothing submitted — re-run with --submit to enqueue.")
     return "\n".join(lines)
 
 
 def run_submit(
     spec: JobSpec,
     *,
-    dry_run: bool = False,
+    submit: bool = False,
+    dry_run: bool | None = None,
     ssh_runner: Runner = default_runner,
     sbatch_runner: Runner = default_runner,
 ) -> dict[str, Any]:
-    """Execute either ``--dry-run`` (resolve + verify + link preflight + print) or real submission."""
+    """Run the mandatory target-host dry-run preflight, and submit only when ``submit=True``.
+
+    By default (plain call, ``submit=False``), this performs a dry run and never
+    invokes ``sbatch_runner``. Passing ``dry_run=True`` is equivalent to
+    ``submit=False``; passing ``dry_run=False`` without ``submit`` is accepted
+    only for explicit callers (and ``dry_run=True`` with ``submit=True`` is
+    refused).
+    """
+    if dry_run is True and submit:
+        raise SubmitError("--dry-run and --submit are mutually exclusive", exit_code=2)
+    is_submit = submit if dry_run is None else (not dry_run)
+
     # Validate time & payload up front before touching remote hosts.
     parse_slurm_time(spec.time)
     if not spec.script and not spec.wrap:
@@ -975,14 +1055,23 @@ def run_submit(
     if spec.script and spec.wrap:
         raise SubmitError("--script and --wrap are mutually exclusive", exit_code=2)
 
-    if dry_run:
-        resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
-        entries: list[ResolvedPath] = resolved["entries"]
-        verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
-        link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
-        sbatch_argv = build_sbatch_argv(spec, resolved=resolved)
-        sbatch_line = format_sbatch_line(sbatch_argv)
-        report = format_dry_run_report(spec, entries, verified, link_result, sbatch_argv)
+    # Production submission only proceeds after the full dry-run preflight passes.
+    resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
+    entries: list[ResolvedPath] = resolved["entries"]
+    verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
+    link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
+    sbatch_argv = build_sbatch_argv(spec, resolved=resolved)
+    sbatch_line = format_sbatch_line(sbatch_argv)
+    report = format_dry_run_report(
+        spec,
+        entries,
+        verified,
+        link_result,
+        sbatch_argv,
+        include_dry_footer=not is_submit,
+    )
+
+    if not is_submit:
         return {
             "dry_run": True,
             "submitted": False,
@@ -995,12 +1084,11 @@ def run_submit(
             "text": report,
         }
 
-    sbatch_argv = build_sbatch_argv(spec, resolved=None)
-    sbatch_line = format_sbatch_line(sbatch_argv)
+    resolved_workdir = resolved.get("workdir")
     if spec.host:
         remote_cmd = (
-            f"cd {shlex.quote(spec.workdir)} && {sbatch_line}"
-            if spec.workdir
+            f"cd {shlex.quote(resolved_workdir)} && {sbatch_line}"
+            if resolved_workdir
             else sbatch_line
         )
         cmd = [*_ssh_prefix(spec), remote_cmd]
@@ -1010,16 +1098,21 @@ def run_submit(
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
         raise SubmitError(f"sbatch submission failed: {detail}", exit_code=res.returncode or 1)
+    job_id = res.stdout.strip()
+    submit_line = f"[submitted] {job_id}" if job_id else f"[submitted] {sbatch_line}"
     return {
         "dry_run": False,
         "submitted": True,
         "host": spec.host,
+        "resolved": [dataclasses.asdict(e) for e in entries],
+        "verified_paths": verified,
+        "link_preflight": link_result,
         "sbatch_argv": sbatch_argv,
         "sbatch_line": sbatch_line,
-        "job_id": res.stdout.strip(),
+        "job_id": job_id,
         "stdout": res.stdout,
         "stderr": res.stderr,
-        "text": res.stdout.strip() or sbatch_line,
+        "text": f"{report}\n{submit_line}",
     }
 
 
@@ -1063,20 +1156,28 @@ def _as_str_list(value: Any) -> list[str]:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="campaign-submit",
-        description="Assemble and submit a Slurm measurement job, with --dry-run target-host preflight.",
+        description="Slurm measurement job preflight and submission runner (dry-run by default; pass --submit to enqueue).",
     )
-    ap.add_argument("--dry-run", action="store_true",
-                    help="resolve and verify every path on the target host, run link preflight, "
-                         "print the exact sbatch line, and submit nothing")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true",
+                      help="run target-host preflight and print the sbatch line without submitting (default)")
+    mode.add_argument("--submit", action="store_true",
+                      help="submit via sbatch after the full target-host dry-run preflight passes")
+    ap.add_argument("--campaign", default=None,
+                    help="campaign directory name under ~/work/<campaign>/ on the measuring host")
     ap.add_argument("--config", default=None,
                     help="optional YAML job/route config (CLI flags override config values)")
-    ap.add_argument("--host", default=None,
-                    help="target SSH host (e.g. evo2); omit for local submission")
+    ap.add_argument("--host", "--ssh-route", dest="host", default=None,
+                    help="target SSH host/route (e.g. evo2 or evo2_vpn); omit or pass --local for local execution")
+    ap.add_argument("--local", action="store_true",
+                    help="run locally without SSH (overrides --host / CAMPAIGN_SUBMIT_HOST)")
     ap.add_argument("--ssh-bin", default=None, help="ssh executable (default: ssh)")
+    ap.add_argument("--ssh-identity", default=None,
+                    help="optional SSH identity key path (-i PATH; env: CAMPAIGN_SUBMIT_SSH_KEY)")
     ap.add_argument("--ssh-option", action="append", default=[],
-                    help="extra option passed to ssh (repeatable, e.g. --ssh-option=-o --ssh-option=BatchMode=yes)")
+                    help="extra option passed to ssh (repeatable; -o BatchMode=yes is always enabled)")
     ap.add_argument("--workdir", "--chdir", dest="workdir", default=None,
-                    help="job working directory on the target host (resolved in target env)")
+                    help="job working directory on the target host (default: ~/work/<campaign>/ when --campaign is set)")
     ap.add_argument("--toolkit-root", default=None,
                     help="campaign-toolkit checkout on the target host (resolved in target env)")
     ap.add_argument("--python", default=None,
@@ -1094,7 +1195,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--inherit-ld-library-path", action="store_true",
                     help="also verify entries from the target host's inherited LD_LIBRARY_PATH")
     ap.add_argument("--profile", default=None,
-                    help="hardware profile name or YAML path on the target host")
+                    help="hardware profile name or YAML/TOML path on the target host")
+    ap.add_argument("--record-dir", default=None,
+                    help="optional record/output directory under ~/work/<campaign>/ on the target host")
     ap.add_argument("--link-preflight-config", default=None,
                     help=f"link-preflight.yaml path on the target host (default: <workdir>/{DEFAULT_LINK_PREFLIGHT_RELPATH})")
     ap.add_argument("--arm", action="append", default=[],
@@ -1104,10 +1207,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--require-link-preflight", action="store_true",
                     help="fail dry-run if no link-preflight.yaml is found on the target host")
     ap.add_argument("-t", "--time", default=None,
-                    help="Slurm walltime limit (required, e.g. 00:30:00, 01:00:00); <= 30m omits --partition")
+                    help=f"Slurm walltime limit (default: {DEFAULT_TIME}); <= 30m omits --partition")
     ap.add_argument("-p", "--partition", default=None,
                     help=f"Slurm partition for jobs > 30m (default: {DEFAULT_LONG_PARTITION}); omitted for <= 30m")
     ap.add_argument("-J", "--job-name", default=None, help="Slurm --job-name")
+    ap.add_argument("--dependency", default=None, help="Slurm --dependency (e.g. afterok:141)")
     ap.add_argument("-N", "--nodes", type=int, default=None, help="Slurm --nodes")
     ap.add_argument("-n", "--ntasks", type=int, default=None, help="Slurm --ntasks")
     ap.add_argument("-c", "--cpus-per-task", type=int, default=None, help="Slurm --cpus-per-task")
@@ -1115,6 +1219,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--exclusive", action="store_true", default=None, help="Slurm --exclusive")
     ap.add_argument("-o", "--output", default=None, help="Slurm --output")
     ap.add_argument("-e", "--error", default=None, help="Slurm --error")
+    ap.add_argument("--parsable", action="store_true", default=None, help="include --parsable in sbatch")
     ap.add_argument("--no-parsable", action="store_true", help="omit --parsable from sbatch")
     ap.add_argument("--export", default=None, help="Slurm --export base specification")
     ap.add_argument("--env", action="append", default=[],
@@ -1169,14 +1274,35 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
     ssh_options = _as_str_list(cfg.get("ssh_options")) + list(args.ssh_option)
     sbatch_args = _as_str_list(cfg.get("sbatch_args")) + list(args.sbatch_arg)
 
-    host = pick(args.host, "host", os.environ.get("CAMPAIGN_SUBMIT_HOST") or None)
+    campaign = pick(args.campaign, "campaign")
+    if args.local:
+        host = None
+    else:
+        env_host = os.environ.get("CAMPAIGN_SUBMIT_SSH_ROUTE") or os.environ.get("CAMPAIGN_SUBMIT_HOST") or None
+        cfg_host = cfg.get("ssh_route") if cfg.get("ssh_route") is not None else cfg.get("host")
+        host = args.host if args.host is not None else (cfg_host if cfg_host is not None else env_host)
+        if host is None and campaign:
+            host = "evo2"
+
+    ssh_identity = pick(
+        args.ssh_identity,
+        "ssh_identity",
+        os.environ.get("CAMPAIGN_SUBMIT_SSH_KEY") or None,
+    )
     exclusive = bool(args.exclusive) if args.exclusive is not None else bool(cfg.get("exclusive", False))
-    parsable = False if args.no_parsable else bool(cfg.get("parsable", True))
+    if args.no_parsable:
+        parsable = False
+    elif args.parsable is not None:
+        parsable = bool(args.parsable)
+    else:
+        parsable = bool(cfg.get("parsable", False))
     check_mkl = False if args.no_mkl else bool(cfg.get("check_mkl", True))
 
     return JobSpec(
+        campaign=campaign,
         host=host,
         ssh_bin=str(pick(args.ssh_bin, "ssh_bin", "ssh")),
+        ssh_identity=ssh_identity,
         ssh_options=tuple(ssh_options),
         workdir=pick(args.workdir, "workdir"),
         toolkit_root=pick(args.toolkit_root, "toolkit_root"),
@@ -1188,13 +1314,15 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         ld_library_path=tuple(ld_paths),
         inherit_ld_library_path=bool(args.inherit_ld_library_path or cfg.get("inherit_ld_library_path", False)),
         profile=pick(args.profile, "profile"),
+        record_dir=pick(args.record_dir, "record_dir"),
         link_preflight_config=pick(args.link_preflight_config, "link_preflight_config"),
         arms=tuple(arms),
         vendor=pick(args.vendor, "vendor"),
         require_link_preflight=bool(args.require_link_preflight or cfg.get("require_link_preflight", False)),
-        time=str(pick(args.time, "time", "")),
+        time=str(pick(args.time, "time", DEFAULT_TIME)),
         partition=pick(args.partition, "partition"),
         job_name=pick(args.job_name, "job_name"),
+        dependency=pick(args.dependency, "dependency"),
         nodes=pick(args.nodes, "nodes"),
         ntasks=pick(args.ntasks, "ntasks"),
         cpus_per_task=pick(args.cpus_per_task, "cpus_per_task"),
@@ -1229,7 +1357,7 @@ def main(
         spec = spec_from_args(args)
         result = run_submit(
             spec,
-            dry_run=args.dry_run,
+            submit=bool(args.submit),
             ssh_runner=ssh_runner,
             sbatch_runner=sbatch_runner,
         )
