@@ -13,7 +13,7 @@ import pathlib
 import subprocess
 import sys
 
-from . import descriptor, diagnostics, frequency, jsonschema_lite
+from . import descriptor, diagnostics, frequency, jsonschema_lite, quiet_cell
 from .campaign import (canonical_engines, collector_engines, collector_of_engines, engines_for_arm,
                        find_suite, load, populations, same_populations, threads_for,
                        vendor_engines, vendor_of_engines)
@@ -492,6 +492,229 @@ def verification_errors(manifest):
     return errors
 
 
+def _quiet_cell_record_errors(record, prefix="quiet_cell"):
+    """Validate one `quiet_cell` record (from `run.yaml` or `quiet.json`) fail-closed."""
+    if not isinstance(record, dict) or not record:
+        return [f"{prefix} must be a non-empty mapping"]
+    errors = []
+    raw_ram = record.get("ram_stage")
+    if not isinstance(raw_ram, dict):
+        errors.append(
+            f"{prefix}.ram_stage is required and must be a mapping "
+            f"(got {type(raw_ram).__name__})"
+        )
+        ram = {}
+    else:
+        ram = raw_ram
+        enabled = ram.get("enabled")
+        if not isinstance(enabled, bool):
+            errors.append(
+                f"{prefix}.ram_stage.enabled is required and must be a boolean "
+                f"(got {enabled!r})"
+            )
+        cleaned = ram.get("cleaned")
+        if not isinstance(cleaned, bool):
+            errors.append(
+                f"{prefix}.ram_stage.cleaned is required and must be a boolean "
+                f"(got {cleaned!r})"
+            )
+        max_bytes = ram.get("max_bytes")
+        peak_bytes = ram.get("peak_bytes")
+        valid_max = isinstance(max_bytes, int) and not isinstance(max_bytes, bool) and max_bytes > 0
+        valid_peak = isinstance(peak_bytes, int) and not isinstance(peak_bytes, bool) and peak_bytes >= 0
+        if not valid_max:
+            errors.append(
+                f"{prefix}.ram_stage.max_bytes must be a positive integer (got {max_bytes!r})"
+            )
+        if not valid_peak:
+            errors.append(
+                f"{prefix}.ram_stage.peak_bytes must be a non-negative integer (got {peak_bytes!r})"
+            )
+        if enabled is True:
+            ram_root = ram.get("ram_root")
+            if not isinstance(ram_root, str) or not ram_root.strip():
+                errors.append(
+                    f"{prefix}.ram_stage.ram_root is required and must be a non-empty path "
+                    f"when ram_stage.enabled is true"
+                )
+            stage_dir = ram.get("stage_dir")
+            if not isinstance(stage_dir, str) or not stage_dir.strip():
+                errors.append(
+                    f"{prefix}.ram_stage.stage_dir is required and must be a non-empty path "
+                    f"when ram_stage.enabled is true"
+                )
+            if valid_peak and valid_max and peak_bytes > max_bytes:
+                errors.append(
+                    f"{prefix}.ram_stage.peak_bytes ({peak_bytes}) exceeds "
+                    f"max_bytes ({max_bytes})"
+                )
+
+    services_requested = record.get("services_requested")
+    if not isinstance(services_requested, bool):
+        errors.append(
+            f"{prefix}.services_requested is required and must be a boolean "
+            f"(got {services_requested!r})"
+        )
+    raw_services = record.get("services")
+    if not isinstance(raw_services, list):
+        errors.append(
+            f"{prefix}.services is required and must be a list "
+            f"(got {type(raw_services).__name__})"
+        )
+        services = []
+    else:
+        services = raw_services
+
+    all_service_dicts = True
+    for entry in services:
+        if not isinstance(entry, dict):
+            all_service_dicts = False
+            errors.append(f"{prefix}.services entry must be a mapping (got {entry!r})")
+            continue
+        unit = str(entry.get("unit") or "").strip()
+        if not unit:
+            errors.append(f"{prefix}.services entry is missing a non-empty unit name")
+        elif unit.lower() in quiet_cell.FORBIDDEN_SYSTEM_UNITS:
+            errors.append(
+                f"{prefix}.services names forbidden system unit {unit!r}: "
+                f"containerd and tailscaled must never be stopped"
+            )
+        label = unit or "?"
+        if entry.get("scope") != "user":
+            errors.append(f"{prefix}.services[{label}] must use scope 'user', got {entry.get('scope')!r}")
+        stop_status = entry.get("stop_status")
+        if stop_status not in ("stopped", "failed", "skipped"):
+            errors.append(f"{prefix}.services[{label}] has invalid stop_status {stop_status!r}")
+        stop_err = entry.get("stop_error")
+        if stop_status == "failed" and (not isinstance(stop_err, str) or not stop_err.strip()):
+            errors.append(f"{prefix}.services[{label}] says stop_status 'failed' without stop_error")
+        restore_status = entry.get("restore_status")
+        if restore_status not in ("restored", "failed", "not_attempted"):
+            errors.append(f"{prefix}.services[{label}] has invalid restore_status {restore_status!r}")
+        restore_err = entry.get("restore_error")
+        if restore_status == "failed" and (not isinstance(restore_err, str) or not restore_err.strip()):
+            errors.append(f"{prefix}.services[{label}] says restore_status 'failed' without restore_error")
+        restore_verified = entry.get("restore_verified")
+        if not isinstance(restore_verified, bool):
+            errors.append(
+                f"{prefix}.services[{label}].restore_verified is required and must be a boolean "
+                f"(got {restore_verified!r})"
+            )
+        elif restore_verified is True:
+            if restore_status != "restored":
+                errors.append(
+                    f"{prefix}.services[{label}] says restore_verified true with "
+                    f"restore_status {restore_status!r}"
+                )
+            if entry.get("post_state") != "active":
+                errors.append(
+                    f"{prefix}.services[{label}] says restore_verified true with "
+                    f"post_state {entry.get('post_state')!r}"
+                )
+        if (restore_status == "restored"
+                and entry.get("post_state") not in (None, "active")
+                and restore_verified is not False):
+            errors.append(
+                f"{prefix}.services[{label}] says restore_status 'restored' with non-active "
+                f"post_state {entry.get('post_state')!r}"
+            )
+
+    restored_ok = record.get("restored_ok")
+    if not isinstance(restored_ok, bool):
+        errors.append(
+            f"{prefix}.restored_ok is required and must be a boolean (got {restored_ok!r})"
+        )
+    elif isinstance(services_requested, bool) and isinstance(raw_services, list) and all_service_dicts:
+        expected_ok = quiet_cell.services_restored_ok(
+            services, services_requested=services_requested
+        )
+        if restored_ok != expected_ok:
+            errors.append(
+                f"{prefix}.restored_ok ({restored_ok!r}) disagrees with recorded services "
+                f"(expected {expected_ok!r})"
+            )
+
+    exit_code = record.get("cell_exit_code")
+    outcome = record.get("cell_outcome")
+    accepted = record.get("accepted")
+    if accepted is not None and not isinstance(accepted, bool):
+        errors.append(f"{prefix}.accepted must be a boolean (got {accepted!r})")
+    if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+        errors.append(f"{prefix}.cell_exit_code must be an integer (got {exit_code!r})")
+    elif exit_code is not None and exit_code != 0:
+        if accepted is not False:
+            errors.append(
+                f"{prefix}.accepted is {accepted!r} despite nonzero cell_exit_code {exit_code}; "
+                f"nonzero exits must carry an explicit discard record (accepted: false)"
+            )
+        if outcome not in ("failed", "killed", "refused"):
+            errors.append(
+                f"{prefix}.cell_outcome is {outcome!r} despite nonzero cell_exit_code {exit_code}; "
+                f"expected failed, killed, or refused"
+            )
+        if ram.get("copied_to") is not None:
+            errors.append(
+                f"{prefix}.ram_stage.copied_to is {ram.get('copied_to')!r} despite nonzero "
+                f"cell_exit_code {exit_code}; failed/killed/refused cells must not copy results"
+            )
+    if outcome is not None and outcome not in ("accepted", "failed", "killed", "refused"):
+        errors.append(f"{prefix}.cell_outcome has invalid value {outcome!r}")
+    if outcome == "accepted" and accepted is not True:
+        errors.append(
+            f"{prefix}.accepted is {accepted!r} despite cell_outcome 'accepted'; "
+            f"expected accepted: true"
+        )
+    if outcome in ("failed", "killed", "refused") and accepted is not False:
+        errors.append(
+            f"{prefix}.accepted is {accepted!r} despite cell_outcome {outcome!r}; "
+            f"expected accepted: false"
+        )
+    if restored_ok is False and accepted is True:
+        errors.append(f"{prefix}.accepted is true despite restored_ok: false")
+    if ram.get("enabled") is True and ram.get("cleaned") is False and accepted is True:
+        errors.append(f"{prefix}.accepted is true despite ram_stage.cleaned: false")
+    return errors
+
+
+def quiet_cell_errors(manifest, run_dir=None):
+    """Validate optional `quiet_cell` noise-reduction harness provenance and sidecar."""
+    errors = []
+    has_manifest_qc = "quiet_cell" in manifest
+    if has_manifest_qc:
+        record = manifest.get("quiet_cell")
+        errors += _quiet_cell_record_errors(record, "quiet_cell")
+        if run_dir is not None:
+            try:
+                sidecar = quiet_cell.read_sidecar(run_dir)
+            except (OSError, ValueError) as exc:
+                errors.append(
+                    f"quiet_cell: {quiet_cell.QUIET_SIDECAR_NAME} is unreadable or invalid ({exc})"
+                )
+            else:
+                if sidecar is None:
+                    errors.append(
+                        f"quiet_cell: missing {quiet_cell.QUIET_SIDECAR_NAME} sidecar in {run_dir}"
+                    )
+                else:
+                    errors += _quiet_cell_record_errors(sidecar, quiet_cell.QUIET_SIDECAR_NAME)
+                    if isinstance(record, dict) and sidecar != record:
+                        errors.append(
+                            f"quiet_cell: {quiet_cell.QUIET_SIDECAR_NAME} disagrees with "
+                            f"run.yaml quiet_cell"
+                        )
+    elif run_dir is not None:
+        try:
+            sidecar = quiet_cell.read_sidecar(run_dir)
+        except (OSError, ValueError) as exc:
+            errors.append(
+                f"quiet_cell: {quiet_cell.QUIET_SIDECAR_NAME} is unreadable or invalid ({exc})"
+            )
+        else:
+            if sidecar is not None:
+                errors += _quiet_cell_record_errors(sidecar, quiet_cell.QUIET_SIDECAR_NAME)
+    return errors
+
+
 def validate(path, check_git=True, allow_pre_release=False):
     errors = []
     manifest = load(path)
@@ -518,6 +741,7 @@ def validate(path, check_git=True, allow_pre_release=False):
     errors += allocation_errors(manifest)
     errors += frequency_errors(manifest, pathlib.Path(path).parent)
     errors += verification_errors(manifest)
+    errors += quiet_cell_errors(manifest, pathlib.Path(path).parent)
 
     suite_file, suite = find_suite(manifest["suite_id"])
     if suite is None:

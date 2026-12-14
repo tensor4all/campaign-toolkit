@@ -121,6 +121,28 @@
       "type": "integer",
       "minimum": 1,
       "description": "Optional floor for the measured CPUs' `scaling_cur_freq` during a cell (#119). A row whose sampled frequency falls below it is recorded with a problem, the recorder exits non-zero and the run is not published. Absent means no guard: the samples are recorded and nothing is refused."
+    },
+    "quiet_cell": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional Slurm job-side noise-reduction harness configuration for this host: tmpfs staging root (`<ram_root>/<job_id>`), byte ceiling, and user systemd units stopped during quieted cells.",
+      "properties": {
+        "ram_root": {
+          "type": "string",
+          "minLength": 1
+        },
+        "max_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "user_units": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
     }
   }
 }
