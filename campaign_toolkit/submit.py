@@ -18,9 +18,15 @@ the target execution host and submits nothing:
    ``-o BatchMode=yes`` over the configured SSH route (e.g. ``evo2`` or
    ``evo2_vpn`` with an optional identity key). A missing path fails at once
    (non-zero, no partial OK).
-3. Runs ``campaign_toolkit.link_preflight`` on the target host under the
+3. Reads the target checkout's ``benchmarks/scripts/pinned.sh`` on the target
+   host over the same ``BatchMode=yes`` route, parses its
+   ``# boundary-protocol: b<N>`` header, and compares it with the toolkit's own
+   ``benchmarks/scripts/pinned.sh`` header (e.g. ``b1``). A missing file,
+   missing header, or older protocol fails closed with ``record_run``'s message
+   before link preflight or ``sbatch`` assembly.
+4. Runs ``campaign_toolkit.link_preflight`` on the target host under the
    resolved environment and prints its output and verdict.
-4. Prints the exact ``sbatch`` line(s) that would be submitted (always carrying
+5. Prints the exact ``sbatch`` line(s) that would be submitted (always carrying
    ``--time=``; time limits ``<= 30`` minutes carry no ``--partition`` for the
    default ``perf`` partition, longer limits include ``--partition=<name>``)
    and exits 0 without submitting.
@@ -36,6 +42,7 @@ import dataclasses
 import json
 import os
 import pathlib
+import posixpath
 import re
 import shlex
 import subprocess
@@ -49,6 +56,7 @@ DEFAULT_TIME = "00:30:00"
 DEFAULT_LONG_PARTITION = "bench"
 DEFAULT_MKL_GLOB = "/opt/intel/oneapi/mkl/*"
 DEFAULT_LINK_PREFLIGHT_RELPATH = "benchmarks/link-preflight.yaml"
+DEFAULT_PINNED_SCRIPT_RELPATH = "benchmarks/scripts/pinned.sh"
 
 _TIME_RE = re.compile(
     r"^(?:(?P<days>\d+)-)?(?P<a>\d+)(?::(?P<b>\d{1,2}))?(?::(?P<c>\d{1,2}))?$"
@@ -56,6 +64,7 @@ _TIME_RE = re.compile(
 _MISSING_LINK_RE = re.compile(r"^\s*missing:\s*(.+)$", re.M)
 _FAIL_ARM_RE = re.compile(r"^\s*FAIL\s+(\S+)", re.M)
 _BASH_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+_BOUNDARY_PROTOCOL_RE = re.compile(r"^# boundary-protocol: (b(0|[1-9][0-9]*))$")
 
 _ROLE_DISPLAY = {
     "ld_library_path": "library",
@@ -609,8 +618,59 @@ if req.get("script"):
     else:
         resolved.append({"role": "script", "path": sp, "source": f"--script {sc_raw!r}", "raw": sc_raw})
 
+# 8. Target checkout for benchmarks/scripts/pinned.sh
+protocol_checkout = workdir
+camp_rel = env_map.get("CAMPAIGN_DESCRIPTOR", os.path.join("benchmarks", "campaign.yaml"))
+camp_path, camp_missing = resolve_path(camp_rel, workdir, env_map)
+if camp_missing:
+    errors.append({
+        "role": "campaign_descriptor",
+        "raw": camp_rel,
+        "source": f"target campaign descriptor {camp_rel!r}",
+        "message": f"unset target environment variable(s) {', '.join(camp_missing)} in campaign descriptor {camp_rel!r}",
+    })
+elif "CAMPAIGN_DESCRIPTOR" in env_map and not (camp_path and os.path.isfile(camp_path)):
+    errors.append({
+        "role": "campaign_descriptor",
+        "raw": camp_rel,
+        "source": f"target campaign descriptor {camp_rel!r}",
+        "message": f"campaign descriptor file does not exist: {camp_path!r}",
+    })
+elif camp_path and os.path.isfile(camp_path):
+    camp_data, camp_err = load_yaml_file(camp_path)
+    if camp_err:
+        errors.append({
+            "role": "campaign_descriptor",
+            "raw": camp_rel,
+            "source": f"target campaign descriptor {camp_rel!r}",
+            "message": camp_err,
+        })
+    elif isinstance(camp_data, dict):
+        measured_cfg = camp_data.get("measured")
+        if isinstance(measured_cfg, dict):
+            proto_where = measured_cfg.get("protocol", "measured")
+            extern_dir = measured_cfg.get("extern_dir")
+            if proto_where != "campaign" and extern_dir:
+                ext_checkout, ext_missing = resolve_path(extern_dir, workdir, env_map)
+                if ext_missing:
+                    errors.append({
+                        "role": "protocol_checkout",
+                        "raw": str(extern_dir),
+                        "source": f"target campaign descriptor {camp_rel!r} measured.extern_dir",
+                        "message": (
+                            f"unset target environment variable(s) {', '.join(ext_missing)} "
+                            f"in measured.extern_dir {extern_dir!r}"
+                        ),
+                    })
+                elif ext_checkout:
+                    protocol_checkout = ext_checkout
+pinned_script_path = os.path.normpath(os.path.join(protocol_checkout, "benchmarks", "scripts", "pinned.sh"))
+
 out = {
+    "cwd": cwd,
     "workdir": workdir if req.get("workdir") else None,
+    "protocol_checkout": protocol_checkout,
+    "pinned_script": pinned_script_path,
     "toolkit_root": toolkit_root,
     "mkl_root": mkl_resolved_path,
     "ld_library_path": resolved_ld_dirs,
@@ -748,6 +808,60 @@ def build_test_e_cmd(spec: JobSpec, path: str) -> list[str]:
     if spec.host:
         return [*_ssh_prefix(spec), "test", "-e", shlex.quote(path)]
     return ["test", "-e", path]
+
+
+def build_read_pinned_cmd(spec: JobSpec, path: str) -> list[str]:
+    """Build the command to read ``benchmarks/scripts/pinned.sh`` on the target host."""
+    if spec.host:
+        return [*_ssh_prefix(spec), "cat", "--", shlex.quote(path)]
+    return ["cat", "--", path]
+
+
+def parse_boundary_protocol(text: str) -> tuple[str, int] | None:
+    """Parse the first ``# boundary-protocol: b<N>`` header line, returning ``('bN', N)`` or ``None``."""
+    for line in text.split("\n"):
+        line = line.removesuffix("\r")
+        if line.strip() and not line.lstrip().startswith("#"):
+            break
+        m = _BOUNDARY_PROTOCOL_RE.fullmatch(line)
+        if m:
+            return m.group(1), int(m.group(2))
+    return None
+
+
+def toolkit_boundary_protocol(toolkit_root: pathlib.Path | None = None) -> tuple[str, int]:
+    """Read the required ``# boundary-protocol: b<N>`` header from the toolkit's own ``pinned.sh``."""
+    root = pathlib.Path(toolkit_root) if toolkit_root is not None else pathlib.Path(__file__).resolve().parent.parent
+    pinned = root / DEFAULT_PINNED_SCRIPT_RELPATH
+    if not pinned.is_file():
+        if toolkit_root is not None:
+            raise SubmitError(
+                f"toolkit boundary-protocol script not found: {pinned}",
+                exit_code=1,
+            )
+        from . import frequency
+
+        parsed = parse_boundary_protocol(f"# boundary-protocol: {frequency.BOUNDARY_PROTOCOL}")
+        if parsed is None:
+            raise SubmitError(
+                f"invalid toolkit BOUNDARY_PROTOCOL constant {frequency.BOUNDARY_PROTOCOL!r}",
+                exit_code=1,
+            )
+        return parsed
+    try:
+        content = pinned.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise SubmitError(
+            f"failed to read toolkit boundary-protocol script {pinned}: {exc}",
+            exit_code=1,
+        ) from exc
+    parsed = parse_boundary_protocol(content)
+    if parsed is None:
+        raise SubmitError(
+            f"toolkit script {pinned} is missing a '# boundary-protocol: b<N>' header",
+            exit_code=1,
+        )
+    return parsed
 
 
 def display_role(role: str) -> str:
@@ -888,6 +1002,84 @@ def verify_target_paths(
             exit_code=1,
         )
     return verified
+
+
+def _resolve_pinned_target(spec: JobSpec, resolved: dict[str, Any]) -> tuple[str, str]:
+    checkout = (
+        resolved.get("protocol_checkout")
+        or resolved.get("workdir")
+        or resolved.get("cwd")
+        or spec.workdir
+    )
+    pinned_path = resolved.get("pinned_script")
+    if not pinned_path:
+        if checkout:
+            pinned_path = posixpath.normpath(posixpath.join(checkout, DEFAULT_PINNED_SCRIPT_RELPATH))
+        else:
+            pinned_path = DEFAULT_PINNED_SCRIPT_RELPATH
+    if not checkout:
+        checkout = posixpath.dirname(posixpath.dirname(posixpath.dirname(pinned_path))) or "."
+    return str(checkout), str(pinned_path)
+
+
+def verify_boundary_protocol(
+    spec: JobSpec,
+    resolved: dict[str, Any],
+    *,
+    ssh_runner: Runner = default_runner,
+    toolkit_root: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Read the target checkout's ``benchmarks/scripts/pinned.sh`` on the target host and verify its header.
+
+    Compares the target script's ``# boundary-protocol: b<N>`` header against the
+    toolkit's own ``benchmarks/scripts/pinned.sh`` header. Fails closed on missing
+    files, missing headers, or older protocol versions with ``record_run``'s message,
+    naming both versions and the checkout path.
+    """
+    req_label, req_num = toolkit_boundary_protocol(toolkit_root=toolkit_root)
+    checkout, pinned_path = _resolve_pinned_target(spec, resolved)
+    target_label = spec.host or "local host"
+    base_msg = (
+        f"{pinned_path}: requires boundary protocol {req_label}; "
+        "update this script in its owning repository before measuring"
+    )
+
+    cmd = build_read_pinned_cmd(spec, pinned_path)
+    res = ssh_runner(cmd)
+    if spec.host and res.returncode == 255:
+        detail = (res.stderr or res.stdout or "ssh connection failed").strip()
+        raise SubmitError(
+            f"ssh verification failed on {target_label} while reading boundary-protocol script "
+            f"{pinned_path!r} (checkout {checkout}): {detail}",
+            exit_code=1,
+        )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise SubmitError(
+            f"{base_msg} (found missing, required {req_label}; checkout {checkout}; "
+            f"read failed on {target_label}: {detail})",
+            exit_code=1,
+        )
+
+    parsed = parse_boundary_protocol(res.stdout)
+    if parsed is None:
+        raise SubmitError(
+            f"{base_msg} (found missing, required {req_label}; checkout {checkout})",
+            exit_code=1,
+        )
+    found_label, found_num = parsed
+    if found_num < req_num:
+        raise SubmitError(
+            f"{base_msg} (found {found_label}, required {req_label}; checkout {checkout})",
+            exit_code=1,
+        )
+    return {
+        "ok": True,
+        "checkout": checkout,
+        "path": pinned_path,
+        "found": found_label,
+        "required": req_label,
+    }
 
 
 def _extract_link_failures(text: str) -> list[str]:
@@ -1088,6 +1280,7 @@ def format_dry_run_report(
     link_result: dict[str, Any],
     sbatch_argv: Sequence[str],
     *,
+    boundary_protocol: dict[str, Any] | None = None,
     include_dry_footer: bool = True,
 ) -> str:
     """Format the dry-run report matching the owner acceptance output shape."""
@@ -1101,6 +1294,12 @@ def format_dry_run_report(
     count = len(verified_paths)
     noun = "path" if count == 1 else "paths"
     lines.append(f"[{target_tag}] existence: all {count} {noun} present")
+
+    if boundary_protocol is not None:
+        lines.append(
+            f"[protocol] {boundary_protocol['path']}  "
+            f"{boundary_protocol['found']} (required {boundary_protocol['required']})  ok"
+        )
 
     if link_result.get("ran"):
         lp_text = (link_result.get("text") or "").strip()
@@ -1148,6 +1347,7 @@ def run_submit(
     resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
     entries: list[ResolvedPath] = resolved["entries"]
     verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
+    protocol_result = verify_boundary_protocol(spec, resolved, ssh_runner=ssh_runner)
     link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
     sbatch_argv = build_sbatch_argv(spec, resolved=resolved)
     sbatch_line = format_sbatch_line(sbatch_argv)
@@ -1157,6 +1357,7 @@ def run_submit(
         verified,
         link_result,
         sbatch_argv,
+        boundary_protocol=protocol_result,
         include_dry_footer=not is_submit,
     )
 
@@ -1167,6 +1368,7 @@ def run_submit(
             "host": spec.host,
             "resolved": [dataclasses.asdict(e) for e in entries],
             "verified_paths": verified,
+            "boundary_protocol": protocol_result,
             "link_preflight": link_result,
             "sbatch_argv": sbatch_argv,
             "sbatch_line": sbatch_line,
@@ -1196,6 +1398,7 @@ def run_submit(
         "host": spec.host,
         "resolved": [dataclasses.asdict(e) for e in entries],
         "verified_paths": verified,
+        "boundary_protocol": protocol_result,
         "link_preflight": link_result,
         "sbatch_argv": sbatch_argv,
         "sbatch_line": sbatch_line,

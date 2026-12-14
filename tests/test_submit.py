@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -36,6 +37,7 @@ SYNTHETIC_PATHS = {
     "profile": "/target/work/campaign-toolkit/campaign_toolkit/profiles/evo2-zen5-16c.yaml",
     "record_dir": "/target/work/campaign-152/data/results",
     "link_preflight": "/target/work/campaign-152/benchmarks/link-preflight.yaml",
+    "pinned_script": "/target/work/campaign-152/benchmarks/scripts/pinned.sh",
     "script": "/target/work/campaign-152/measure-152.sbatch",
 }
 
@@ -76,6 +78,9 @@ class FakeCluster:
         resolve_payload: dict | None = None,
         missing_paths: set[str] | None = None,
         ssh_fail_paths: set[str] | None = None,
+        pinned_script_content: str = "#!/usr/bin/env bash\n# boundary-protocol: b1\n",
+        pinned_script_rc: int = 0,
+        pinned_script_stderr: str = "",
         link_preflight_rc: int = 0,
         link_preflight_stdout: str = (
             "link preflight on target-host (evo2-zen5-16c): /target/work/campaign-152/benchmarks/link-preflight.yaml\n"
@@ -90,6 +95,9 @@ class FakeCluster:
         self.resolve_payload = resolve_payload if resolve_payload is not None else make_resolve_payload()
         self.missing_paths = set(missing_paths or ())
         self.ssh_fail_paths = set(ssh_fail_paths or ())
+        self.pinned_script_content = pinned_script_content
+        self.pinned_script_rc = pinned_script_rc
+        self.pinned_script_stderr = pinned_script_stderr
         self.link_preflight_rc = link_preflight_rc
         self.link_preflight_stdout = link_preflight_stdout
         self.link_preflight_stderr = link_preflight_stderr
@@ -98,6 +106,7 @@ class FakeCluster:
         self.sbatch_stderr = sbatch_stderr
         self.ssh_calls: list[list[str]] = []
         self.test_e_paths: list[str] = []
+        self.pinned_script_calls: list[list[str]] = []
         self.link_preflight_calls: list[list[str]] = []
         self.sbatch_calls: list[list[str]] = []
 
@@ -111,6 +120,13 @@ class FakeCluster:
             if path in self.missing_paths:
                 return submit.CommandResult(returncode=1)
             return submit.CommandResult(returncode=0)
+        if len(cmd) >= 3 and cmd[-3] == "cat" and cmd[-2] == "--":
+            self.pinned_script_calls.append(list(cmd))
+            return submit.CommandResult(
+                returncode=self.pinned_script_rc,
+                stdout=self.pinned_script_content if self.pinned_script_rc == 0 else "",
+                stderr=self.pinned_script_stderr,
+            )
         joined = " ".join(cmd)
         if "campaign_toolkit.link_preflight" in joined:
             self.link_preflight_calls.append(list(cmd))
@@ -175,6 +191,7 @@ class SubmitDryRunTest(unittest.TestCase):
             f"[resolve] {'record':<9} {SYNTHETIC_PATHS['record_dir']:<{width}}  ok",
             f"[resolve] {'script':<9} {SYNTHETIC_PATHS['script']:<{width}}  ok",
             "[ssh evo2] existence: all 7 paths present",
+            f"[protocol] {SYNTHETIC_PATHS['pinned_script']}  b1 (required b1)  ok",
             "[link] link preflight on target-host (evo2-zen5-16c): /target/work/campaign-152/benchmarks/link-preflight.yaml",
             "[link]   OK   mkl  [harness/build.rs (feature link-mkl)]  (0.05 s)",
             "[link] LINK PREFLIGHT OK",
@@ -200,6 +217,10 @@ class SubmitDryRunTest(unittest.TestCase):
         # Every unique resolved path was checked once via `test -e`.
         self.assertEqual(len(fake.test_e_paths), 7)
         self.assertEqual(len(fake.test_e_paths), len(set(fake.test_e_paths)))
+
+        # Boundary protocol was checked on target host via BatchMode SSH.
+        self.assertEqual(len(fake.pinned_script_calls), 1)
+        self.assertEqual(fake.pinned_script_calls[0][-1].strip("'"), SYNTHETIC_PATHS["pinned_script"])
 
         # Link preflight ran on target host.
         self.assertEqual(len(fake.link_preflight_calls), 1)
@@ -582,6 +603,16 @@ class SubmitDryRunTest(unittest.TestCase):
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="submit-shim-"))
         self.addCleanup(shutil.rmtree, tmp)
         (tmp / "bin").mkdir()
+        (tmp / "benchmarks" / "scripts").mkdir(parents=True)
+        (tmp / "benchmarks" / "scripts" / "pinned.sh").write_text("#!/usr/bin/env bash\n# boundary-protocol: b0\n")
+        measured = tmp / "measured checkout"
+        (measured / "benchmarks" / "scripts").mkdir(parents=True)
+        (measured / "benchmarks" / "scripts" / "pinned.sh").write_text(
+            "#!/usr/bin/env bash\n# boundary-protocol: b1\n"
+        )
+        (tmp / "benchmarks" / "campaign.yaml").write_text(
+            yaml.safe_dump({"measured": {"extern_dir": "bin/../measured checkout"}})
+        )
         (tmp / "bin" / "bench").write_text("")
         (tmp / "profile.toml").write_text("name = 'fixture'\n")
         (tmp / "job.sbatch").write_text("#!/bin/sh\n")
@@ -605,6 +636,7 @@ class SubmitDryRunTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("[local] existence: all 5 paths present", proc.stdout)
+        self.assertIn(f"[protocol] {measured / 'benchmarks' / 'scripts' / 'pinned.sh'}  b1 (required b1)  ok", proc.stdout)
         self.assertIn("[would submit] sbatch --time=00:30:00", proc.stdout)
         self.assertNotIn("--partition", proc.stdout)
         self.assertIn("[dry run] nothing submitted — re-run with --submit to enqueue.", proc.stdout)
@@ -896,13 +928,17 @@ class SubmitDryRunTest(unittest.TestCase):
         for d in (
             home,
             workdir / "bin",
-            workdir / "benchmarks",
+            workdir / "benchmarks" / "scripts",
             req_toolkit / "campaign_toolkit",
             req_mkl / "lib",
             req_lib,
         ):
             d.mkdir(parents=True)
         (workdir / "bin" / "bench").write_text("")
+        (workdir / "benchmarks" / "scripts" / "pinned.sh").write_text(
+            "#!/usr/bin/env bash\n# boundary-protocol: b1\n",
+            encoding="utf-8",
+        )
         (workdir / "job.sbatch").write_text("#!/bin/sh\n")
         (workdir / "benchmarks" / "link-preflight.yaml").write_text(
             yaml.safe_dump({"arms": {"custom": {"loader_paths": [str(req_lib)], "libs": ["m"]}}}),
@@ -948,6 +984,10 @@ class SubmitDryRunTest(unittest.TestCase):
             if len(remote_args) == 3 and remote_args[0] == "test" and remote_args[1] == "-e":
                 path = shlex.split(remote_args[2])[0]
                 return submit.CommandResult(returncode=0 if os.path.exists(path) else 1)
+            if len(remote_args) == 3 and remote_args[0] == "cat" and remote_args[1] == "--":
+                path = shlex.split(remote_args[2])[0]
+                proc = subprocess.run(["cat", "--", path], text=True, capture_output=True)
+                return submit.CommandResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
             self.assertEqual(len(remote_args), 1)
             self.assertTrue(remote_args[0].startswith("bash -lc "), remote_args[0])
             argv = shlex.split(remote_args[0])
@@ -1008,9 +1048,13 @@ class SubmitDryRunTest(unittest.TestCase):
         req_toolkit = tmp / "required" / "toolkit"
         req_mkl = tmp / "required" / "mkl"
         req_lib = tmp / "required" / "lib"
-        for d in (home, workdir / "bin", req_toolkit, req_mkl, req_lib):
+        for d in (home, workdir / "bin", workdir / "benchmarks" / "scripts", req_toolkit, req_mkl, req_lib):
             d.mkdir(parents=True)
         (workdir / "bin" / "bench").write_text("")
+        (workdir / "benchmarks" / "scripts" / "pinned.sh").write_text(
+            "#!/usr/bin/env bash\n# boundary-protocol: b1\n",
+            encoding="utf-8",
+        )
         (workdir / "job.sbatch").write_text("#!/bin/sh\n")
         fake_sbatch = tmp / "fake_sbatch"
         self._write_slurm_precedence_fake_sbatch(fake_sbatch)
@@ -1070,6 +1114,274 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertEqual(job_env["PYTHONPATH"], f"{req_toolkit}:{tmp / 'required' / 'extra_py'}")
         self.assertNotIn("/old/py", job_env["PYTHONPATH"])
         self.assertEqual(job_env["UNRELATED_LOCAL_VAR"], "keep-local")
+
+    def test_boundary_protocol_missing_header_fails_before_sbatch_argv(self):
+        expected_err = (
+            f"ERROR: {SYNTHETIC_PATHS['pinned_script']}: requires boundary protocol b1; "
+            "update this script in its owning repository before measuring "
+            f"(found missing, required b1; checkout {SYNTHETIC_PATHS['workdir']})\n"
+        )
+        for mode_args in ([], ["--dry-run"], ["--submit"]):
+            with self.subTest(mode=mode_args):
+                fake = FakeCluster(pinned_script_content="#!/usr/bin/env bash\nset -euo pipefail\n")
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(
+                    submit,
+                    "build_sbatch_argv",
+                    side_effect=AssertionError("build_sbatch_argv must not be called on protocol failure"),
+                ):
+                    code = submit.main(
+                        [*mode_args, *base_cli_args()],
+                        ssh_runner=fake.ssh_runner,
+                        sbatch_runner=fake.sbatch_runner,
+                        stdout=out,
+                        stderr=err,
+                    )
+                self.assertEqual(code, 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(err.getvalue(), expected_err)
+                self.assertEqual(len(fake.pinned_script_calls), 1)
+                self.assertEqual(fake.pinned_script_calls[0][:4], ["ssh", "-o", "BatchMode=yes", "evo2"])
+                self.assertEqual(fake.link_preflight_calls, [])
+                self.assertEqual(fake.sbatch_calls, [])
+
+    def test_boundary_protocol_b0_fails_before_sbatch_argv(self):
+        expected_err = (
+            f"ERROR: {SYNTHETIC_PATHS['pinned_script']}: requires boundary protocol b1; "
+            "update this script in its owning repository before measuring "
+            f"(found b0, required b1; checkout {SYNTHETIC_PATHS['workdir']})\n"
+        )
+        for mode_args in ([], ["--dry-run"], ["--submit"]):
+            with self.subTest(mode=mode_args):
+                fake = FakeCluster(pinned_script_content="#!/usr/bin/env bash\n# boundary-protocol: b0\n")
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(
+                    submit,
+                    "build_sbatch_argv",
+                    side_effect=AssertionError("build_sbatch_argv must not be called on protocol failure"),
+                ):
+                    code = submit.main(
+                        [*mode_args, *base_cli_args()],
+                        ssh_runner=fake.ssh_runner,
+                        sbatch_runner=fake.sbatch_runner,
+                        stdout=out,
+                        stderr=err,
+                    )
+                self.assertEqual(code, 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(err.getvalue(), expected_err)
+                self.assertEqual(len(fake.pinned_script_calls), 1)
+                self.assertEqual(fake.pinned_script_calls[0][:4], ["ssh", "-o", "BatchMode=yes", "evo2"])
+                self.assertEqual(fake.link_preflight_calls, [])
+                self.assertEqual(fake.sbatch_calls, [])
+
+    def test_boundary_protocol_missing_file_fails_before_sbatch_argv(self):
+        fake = FakeCluster(
+            pinned_script_rc=1,
+            pinned_script_stderr=f"cat: {SYNTHETIC_PATHS['pinned_script']}: No such file or directory\n",
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            submit,
+            "build_sbatch_argv",
+            side_effect=AssertionError("build_sbatch_argv must not be called on missing pinned.sh"),
+        ):
+            code = submit.main(
+                ["--dry-run", *base_cli_args()],
+                ssh_runner=fake.ssh_runner,
+                sbatch_runner=fake.sbatch_runner,
+                stdout=out,
+                stderr=err,
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn(
+            f"{SYNTHETIC_PATHS['pinned_script']}: requires boundary protocol b1; "
+            "update this script in its owning repository before measuring",
+            err.getvalue(),
+        )
+        self.assertIn(f"found missing, required b1; checkout {SYNTHETIC_PATHS['workdir']}", err.getvalue())
+        self.assertIn("No such file or directory", err.getvalue())
+        self.assertEqual(fake.link_preflight_calls, [])
+        self.assertEqual(fake.sbatch_calls, [])
+
+    def test_boundary_protocol_b1_passes_in_plain_dry_run_and_submit(self):
+        for mode_args, expect_submit in (([], False), (["--dry-run"], False), (["--submit"], True)):
+            with self.subTest(mode=mode_args):
+                fake = FakeCluster(pinned_script_content="#!/usr/bin/env bash\n# boundary-protocol: b1\n")
+                out, err = io.StringIO(), io.StringIO()
+                code = submit.main(
+                    [*mode_args, *base_cli_args()],
+                    ssh_runner=fake.ssh_runner,
+                    sbatch_runner=fake.sbatch_runner,
+                    stdout=out,
+                    stderr=err,
+                )
+                self.assertEqual(code, 0, err.getvalue())
+                self.assertEqual(err.getvalue(), "")
+                self.assertIn(
+                    f"[protocol] {SYNTHETIC_PATHS['pinned_script']}  b1 (required b1)  ok",
+                    out.getvalue(),
+                )
+                self.assertEqual(len(fake.pinned_script_calls), 1)
+                self.assertEqual(len(fake.sbatch_calls), 1 if expect_submit else 0)
+
+    def test_boundary_protocol_ssh_transport_error_reported_distinctly(self):
+        fake = FakeCluster(
+            pinned_script_rc=255,
+            pinned_script_stderr="ssh: connect to host evo2: Connection refused",
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            submit,
+            "build_sbatch_argv",
+            side_effect=AssertionError("build_sbatch_argv must not be called on ssh error"),
+        ):
+            code = submit.main(
+                ["--dry-run", *base_cli_args()],
+                ssh_runner=fake.ssh_runner,
+                sbatch_runner=fake.sbatch_runner,
+                stdout=out,
+                stderr=err,
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("ssh verification failed on evo2", err.getvalue())
+        self.assertIn(SYNTHETIC_PATHS["pinned_script"], err.getvalue())
+        self.assertIn(SYNTHETIC_PATHS["workdir"], err.getvalue())
+        self.assertEqual(fake.sbatch_calls, [])
+
+    def test_boundary_protocol_parser_and_toolkit_header(self):
+        self.assertEqual(submit.toolkit_boundary_protocol(), ("b1", 1))
+        self.assertEqual(submit.parse_boundary_protocol("#!/usr/bin/env bash\n# boundary-protocol: b1\n"), ("b1", 1))
+        self.assertEqual(submit.parse_boundary_protocol("#!/usr/bin/env bash\r\n# boundary-protocol: b0\r\n"), ("b0", 0))
+        self.assertEqual(submit.parse_boundary_protocol("#!/usr/bin/env bash\n# boundary-protocol: b2\n"), ("b2", 2))
+        self.assertIsNone(submit.parse_boundary_protocol("#!/usr/bin/env bash\n"))
+        self.assertIsNone(submit.parse_boundary_protocol("# note: requires # boundary-protocol: b1\n"))
+        self.assertIsNone(submit.parse_boundary_protocol("# boundary-protocol: v1\n"))
+        self.assertEqual(submit.parse_boundary_protocol(
+            "#!/bin/sh\n  # comment\n\n# boundary-protocol: b1\n"
+        ), ("b1", 1))
+        for text in (
+            "#!/bin/sh\necho body\n# boundary-protocol: b1\n",
+            "#!/bin/sh\ncat <<'EOF'\n# boundary-protocol: b1\nEOF\n",
+            "# boundary-protocol: b1 \n",
+            "# boundary-protocol: b1\t\n",
+            "# boundary-protocol: b1\v\n",
+            "# boundary-protocol: b1\f\n",
+            "# boundary-protocol: b01\n",
+            "# boundary-protocol: b1٢\n",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(submit.parse_boundary_protocol(text))
+
+    def test_unresolved_checkout_fails_before_sbatch_in_all_modes(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="submit-unset-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        (tmp / "benchmarks" / "scripts").mkdir(parents=True)
+        (tmp / "benchmarks" / "scripts" / "pinned.sh").write_text(
+            "#!/bin/sh\n# boundary-protocol: b1\n"
+        )
+        (tmp / "job.sbatch").write_text("#!/bin/sh\n")
+        descriptor = tmp / "benchmarks" / "campaign.yaml"
+        clean_env = dict(os.environ)
+        clean_env.pop("UNSET_VAR", None)
+        clean_env.pop("CAMPAIGN_DESCRIPTOR", None)
+        for mode in ([], ["--dry-run"], ["--submit"]):
+            for checkout in ("extern", "descriptor", "workdir", "missing-descriptor"):
+                with self.subTest(mode=mode, checkout=checkout):
+                    descriptor.write_text(yaml.safe_dump({"measured": {
+                        "extern_dir": "$UNSET_VAR/measured-rs"
+                    }} if checkout == "extern" else {}))
+                    target_env = dict(clean_env)
+                    workdir = str(tmp)
+                    expected = "$UNSET_VAR/measured-rs"
+                    if checkout == "descriptor":
+                        expected = "$UNSET_VAR/campaign.yaml"
+                        target_env["CAMPAIGN_DESCRIPTOR"] = expected
+                    elif checkout == "workdir":
+                        workdir = expected = "$UNSET_VAR/camp"
+                    elif checkout == "missing-descriptor":
+                        expected = str(tmp / "missing.yaml")
+                        target_env["CAMPAIGN_DESCRIPTOR"] = expected
+                    out, err = io.StringIO(), io.StringIO()
+                    with mock.patch.dict(os.environ, target_env, clear=True), mock.patch.object(
+                        submit, "build_sbatch_argv"
+                    ) as build:
+                        code = submit.main(
+                            ["--local", "--workdir", workdir, "--python", sys.executable,
+                             "--no-mkl", "--script", str(tmp / "job.sbatch"), *mode],
+                            stdout=out, stderr=err,
+                        )
+                    self.assertNotEqual(code, 0)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn(expected, err.getvalue())
+                    self.assertIn("does not exist" if checkout == "missing-descriptor"
+                                  else "unset target environment variable", err.getvalue())
+                    build.assert_not_called()
+
+    def test_remote_probe_resolves_protocol_checkout_from_campaign_descriptor(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="submit-proto-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        workdir = tmp / "camp"
+        (workdir / "benchmarks").mkdir(parents=True)
+        (workdir / "job.sbatch").write_text("#!/bin/sh\n")
+
+        def run_probe():
+            req = {
+                "workdir": str(workdir),
+                "workdir_source": f"--workdir {str(workdir)!r}",
+                "toolkit_root": None,
+                "python": sys.executable,
+                "mkl_root": None,
+                "mkl_glob": "/nonexistent/*",
+                "check_mkl": False,
+                "binary": None,
+                "ld_library_path": [],
+                "inherit_ld_library_path": False,
+                "profile": None,
+                "record_dir": None,
+                "link_preflight_config": None,
+                "arms": [],
+                "vendor": None,
+                "env": [],
+                "script": "job.sbatch",
+            }
+            req_b64 = base64.b64encode(json.dumps(req).encode("utf-8")).decode("ascii")
+            proc = subprocess.run(
+                [sys.executable, "-c", submit._REMOTE_RESOLVE_SCRIPT, req_b64],
+                cwd=str(tmp),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            return json.loads(proc.stdout)
+
+        # 1. No campaign.yaml -> protocol lives in workdir.
+        data = run_probe()
+        self.assertEqual(data["protocol_checkout"], str(workdir))
+        self.assertEqual(data["pinned_script"], str(workdir / "benchmarks" / "scripts" / "pinned.sh"))
+
+        # 2. protocol: campaign -> protocol lives in workdir even when extern_dir is declared.
+        (workdir / "benchmarks" / "campaign.yaml").write_text(
+            yaml.safe_dump({"measured": {"protocol": "campaign", "extern_dir": "extern/measured-rs"}}),
+            encoding="utf-8",
+        )
+        data = run_probe()
+        self.assertEqual(data["protocol_checkout"], str(workdir))
+        self.assertEqual(data["pinned_script"], str(workdir / "benchmarks" / "scripts" / "pinned.sh"))
+
+        # 3. protocol: measured (default) -> protocol lives in extern_dir checkout.
+        (workdir / "benchmarks" / "campaign.yaml").write_text(
+            yaml.safe_dump({"measured": {"extern_dir": "extern/measured-rs"}}),
+            encoding="utf-8",
+        )
+        data = run_probe()
+        self.assertEqual(data["protocol_checkout"], str(workdir / "extern" / "measured-rs"))
+        self.assertEqual(
+            data["pinned_script"],
+            str(workdir / "extern" / "measured-rs" / "benchmarks" / "scripts" / "pinned.sh"),
+        )
 
 
 if __name__ == "__main__":
