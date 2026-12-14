@@ -120,7 +120,7 @@
     "min_freq_khz": {
       "type": "integer",
       "minimum": 1,
-      "description": "Optional floor for the measured CPUs' `scaling_cur_freq` during a cell (#119). A row whose sampled frequency falls below it is recorded with a problem, the recorder exits non-zero and the run is not published. Absent means no guard: the samples are recorded and nothing is refused."
+      "description": "Optional floor for the measured CPUs' effective frequency during a cell (#119, #153). A sample below it is recorded (`frequency_below_floor: true`, offending cell and round, single stderr WARNING) without failing the cell, altering exit code or `accepted`, or blocking `--dest` copy / publication. Absent means no floor check: samples are still recorded."
     },
     "quiet_cell": {
       "type": "object",

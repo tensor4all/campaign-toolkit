@@ -478,7 +478,7 @@ _cleanup_stage() {
 }
 
 _write_quiet_manifest() {
-    local target=$1 peak=$2 accepted=$3 exit_code=$4 outcome=$5 copied_to=$6
+    local target=$1 peak=$2 accepted=$3 exit_code=$4 outcome=$5 copied_to=$6 freq_json=${7:-}
     local services_json
     services_json=$(_build_services_json)
     local wm_args=(
@@ -495,6 +495,7 @@ _write_quiet_manifest() {
     )
     [[ "$STAGE_CLEANED" -eq 1 ]] && wm_args+=(--cleaned)
     [[ -n "$copied_to" ]] && wm_args+=(--copied-to "$copied_to")
+    [[ -n "$freq_json" ]] && wm_args+=(--frequency-json "$freq_json")
     [[ "$QUIET_SERVICES" -eq 1 ]] && wm_args+=(--services-requested)
     if [[ "$accepted" -eq 1 ]]; then
         wm_args+=(--accepted)
@@ -624,7 +625,15 @@ if [[ "$ACCEPTED" -eq 1 && -n "$DEST_DIR" ]]; then
     COPIED_TO="$DEST_DIR"
 fi
 
-# Read any registered inner run dirs before cleaning up $STAGE_ROOT.
+# Read any staged frequency summary and registered inner run dirs before cleaning up $STAGE_ROOT.
+FREQ_SUMMARY_JSON=$("$PYTHON_BIN" -c '
+import json, sys
+from campaign_toolkit.quiet_cell import extract_frequency_summary
+summary = extract_frequency_summary(sys.argv[1])
+if summary is not None:
+    print(json.dumps(summary))
+' "$STAGE_OUT" 2>/dev/null || true)
+
 REGISTERED_RUN_DIRS=()
 if [[ "$QUIET_SERVICES" -eq 1 && -s "$RUN_DIRS_FILE" ]]; then
     while IFS= read -r line; do
@@ -641,7 +650,7 @@ if [[ -z "$manifest_target" && "$ACCEPTED" -eq 1 && -n "$DEST_DIR" ]]; then
 fi
 
 if [[ -n "$manifest_target" ]]; then
-    _write_quiet_manifest "$manifest_target" "$peak_bytes" "$ACCEPTED" "$cmd_rc" "$cell_outcome" "$COPIED_TO"
+    _write_quiet_manifest "$manifest_target" "$peak_bytes" "$ACCEPTED" "$cmd_rc" "$cell_outcome" "$COPIED_TO" "$FREQ_SUMMARY_JSON"
 fi
 
 services_json=$(_build_services_json)

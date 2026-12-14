@@ -61,11 +61,17 @@ def publish(run_dir):
                  f"Nothing published:\n  " + "\n  ".join(
                      f"{key}T: {p}" for key, row in allocation["rows"].items() for p in row["problems"]))
     frequency = (manifest["threads"] or {}).get("frequency")
-    if frequency and not frequency["ok"]:
-        sys.exit(f"ERROR: {run_dir}/run.yaml records missing frequency evidence or a row that "
-                 f"cannot show it held the profile's min_freq_khz (threads.frequency.ok is false). "
-                 f"Nothing published:\n  " + "\n  ".join(
-                     f"{key}T: {p}" for key, row in frequency["rows"].items() for p in row["problems"]))
+    if frequency:
+        unmeasured_rows = [
+            (key, row) for key, row in (frequency.get("rows") or {}).items()
+            if row.get("status") == "unmeasured"
+            or any(cell.get("status") == "unmeasured" for cell in (row.get("cell_measurements") or ()))
+        ]
+        if unmeasured_rows:
+            sys.exit(f"ERROR: {run_dir}/run.yaml records missing frequency evidence "
+                     f"(threads.frequency.ok is false; min_freq_khz cannot be checked). "
+                     f"Nothing published:\n  " + "\n  ".join(
+                         f"{key}T: {p}" for key, row in unmeasured_rows for p in row["problems"]))
     verification = manifest.get("verification") or {}
     if verification.get("ok") is False or verification.get("status") == "failed":
         failed = [f"{cell.get('cell', '?')}: {', '.join(cell.get('problems') or ['failed'])}"

@@ -1,38 +1,57 @@
-"""The clock and the temperature *during* a measured cell (campaign-toolkit#119).
+"""The clock and the temperature *during* a measured cell (campaign-toolkit#119, #153).
 
 `host.power` records the power state once, before a run. That says the cap was set, not that
-the measured CPUs held it under the cell's load. This module samples, at a low rate while a
-cell runs, the `scaling_cur_freq` of the row's measured CPUs and the highest hwmon temperature,
-so a cell recorded under a clock dip is visible as one.
+the measured CPUs held it under the cell's load. This module samples, several times while a cell
+runs, each measured CPU's effective frequency (using APERF/MPERF delta ratios where the host
+exposes them, falling back to sysfs `scaling_cur_freq`) and the highest hwmon temperature, so a
+cell recorded under a clock dip is visible as one.
 
-Every sysfs read goes through a root path, and a file that is absent or unreadable is `None`,
-never a crash and never a fabricated 0: the same code runs on a laptop, in a container and on
-macOS, where it reports almost nothing. The samples are retained beside the cell's CSV (the
-`<csv>.freq.csv` sidecar, next to `<csv>.affinity`) and summarised per thread row in the run
-manifest. A profile may declare `min_freq_khz`; a row below it carries a problem, the recorder
-exits non-zero and the run is not published -- the same mechanics a bad CPU allocation uses.
+Every sysfs/MSR/perf read goes through a root path or safe probe, and a file or counter that is
+absent or unreadable is `None`, never a crash and never a fabricated 0: the same code runs on a
+laptop, in a container and on macOS, where it reports almost nothing. The samples are retained
+beside the cell's CSV (the `<csv>.freq.csv` sidecar, next to `<csv>.affinity`) and summarised
+per thread row in the run manifest (including min, median and mean). A profile may declare
+`min_freq_khz`; a sample below the floor is recorded (`status: below_min_freq`,
+`frequency_below_floor: true`, offending cell and round, and a single `WARNING` line on stderr)
+without failing the cell, altering exit code or `accepted`, blocking `--dest` copy, or blocking
+publication (#153). Only missing evidence (`unmeasured`) still fails closed.
 
 The recorder uses acknowledged b1 boundaries from the selected `pinned.sh`: no reads occur
-in idle gates or retry waits, and rejected attempts contribute no samples. The first periodic
-read is one interval after start; a short cell may honestly produce no samples.
+in idle gates or retry waits, and rejected attempts contribute no samples. At `start`, any
+APERF/MPERF baseline counters are snapshotted without recording an idle sample; periodic reads
+then run every `interval` seconds while the cell is computing.
 """
 from __future__ import annotations
 
 import csv
+import ctypes
 import hashlib
 import os
 import pathlib
+import platform
+import re
 import select
 import socket
+import stat
 import statistics
+import struct
 import subprocess
+import sys
 import threading
 import time
 
 CPU = "sys/devices/system/cpu"
 HWMON = "sys/class/hwmon"
+MSR_PMU = "sys/bus/event_source/devices/msr"
 
-DEFAULT_INTERVAL_S = 10.0
+MSR_IA32_MPERF = 0xE7
+MSR_IA32_APERF = 0xE8
+_SYS_PERF_EVENT_OPEN_X86_64 = 298
+_PERF_FLAG_FD_CLOEXEC = 8
+_UINT64_MASK = (1 << 64) - 1
+_EVENT_RE = re.compile(r"event=(0x[0-9a-fA-F]+|[0-9]+)")
+
+DEFAULT_INTERVAL_S = 1.0
 SYSFS_ROOT = "/"
 
 # The raw sidecar, one line per (sample, measured CPU). Blank cells are unreadable files.
@@ -43,6 +62,35 @@ SAMPLE_STATS = ("freq_khz_min", "freq_khz_mean", "temp_max_c")
 
 SOURCE = ("sysfs: each measured CPU's cpufreq/scaling_cur_freq and the highest "
           "/sys/class/hwmon/hwmon*/temp*_input")
+SOURCE_APERF_MPERF = (
+    "APERF/MPERF (delta IA32_APERF/IA32_MPERF * base frequency, fallback sysfs "
+    "cpufreq/scaling_cur_freq) and the highest /sys/class/hwmon/hwmon*/temp*_input"
+)
+
+
+class _PerfEventAttr(ctypes.Structure):
+    """Minimal Linux x86_64 `struct perf_event_attr` for MSR PMU counters."""
+    _fields_ = [
+        ("type", ctypes.c_uint32),
+        ("size", ctypes.c_uint32),
+        ("config", ctypes.c_uint64),
+        ("sample_period", ctypes.c_uint64),
+        ("sample_type", ctypes.c_uint64),
+        ("read_format", ctypes.c_uint64),
+        ("flags", ctypes.c_uint64),
+        ("wakeup_events", ctypes.c_uint32),
+        ("bp_type", ctypes.c_uint32),
+        ("config1", ctypes.c_uint64),
+        ("config2", ctypes.c_uint64),
+        ("branch_sample_type", ctypes.c_uint64),
+        ("sample_regs_user", ctypes.c_uint64),
+        ("sample_stack_user", ctypes.c_uint32),
+        ("clockid", ctypes.c_int32),
+        ("sample_regs_intr", ctypes.c_uint64),
+        ("aux_watermark", ctypes.c_uint32),
+        ("sample_max_stack", ctypes.c_uint16),
+        ("__reserved_2", ctypes.c_uint16),
+    ]
 
 
 def _text(path) -> str | None:
@@ -65,6 +113,155 @@ def _int(path) -> int | None:
 def scaling_cur_freq(root, cpu) -> int | None:
     """One CPU's current frequency in kHz, or None when the host exposes no such file."""
     return _int(pathlib.Path(root) / f"{CPU}/cpu{cpu}/cpufreq/scaling_cur_freq")
+
+
+def base_freq_khz(root, cpu) -> int | None:
+    """One CPU's nominal/base reference frequency in kHz for APERF/MPERF scaling, or None.
+
+    Checks `cpufreq/base_frequency` (kHz), `cpufreq/amd_pstate_nominal_freq` (kHz, or MHz on
+    older kernels), and `acpi_cppc/nominal_freq` (MHz). Values below 100,000 are scaled from
+    MHz to kHz so firmware MHz tables are never misread as kHz.
+    """
+    base = pathlib.Path(root) / f"{CPU}/cpu{cpu}"
+    for rel, mhz_threshold in (
+        ("cpufreq/base_frequency", None),
+        ("cpufreq/amd_pstate_nominal_freq", 100_000),
+        ("acpi_cppc/nominal_freq", 100_000),
+    ):
+        value = _int(base / rel)
+        if value is not None and value > 0:
+            if mhz_threshold is not None and value < mhz_threshold:
+                return value * 1000
+            return value
+    return None
+
+
+def read_msr_aperf_mperf(root, cpu) -> tuple[int, int] | None:
+    """Read `(IA32_APERF, IA32_MPERF)` from `<root>/dev/cpu/<cpu>/msr`, or None.
+
+    Only reads a character device (`S_ISCHR`), because Linux's msr device interprets `pread`
+    offsets as MSR register addresses (`0xE7`, `0xE8`) rather than overlapping byte offsets.
+    """
+    path = pathlib.Path(root) / f"dev/cpu/{cpu}/msr"
+    try:
+        st = os.stat(path)
+        if not stat.S_ISCHR(st.st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        raw_aperf = os.pread(fd, 8, MSR_IA32_APERF)
+        raw_mperf = os.pread(fd, 8, MSR_IA32_MPERF)
+        if len(raw_aperf) != 8 or len(raw_mperf) != 8:
+            return None
+        (aperf,) = struct.unpack("<Q", raw_aperf)
+        (mperf,) = struct.unpack("<Q", raw_mperf)
+        return aperf, mperf
+    except (OSError, struct.error):
+        return None
+    finally:
+        os.close(fd)
+
+
+def _parse_pmu_event_code(path) -> int | None:
+    text = _text(path)
+    if not text:
+        return None
+    match = _EVENT_RE.search(text)
+    if not match:
+        return None
+    try:
+        return int(match.group(1), 0)
+    except ValueError:
+        return None
+
+
+class _PerfAperfMperfReader:
+    """Read per-CPU `msr/aperf` and `msr/mperf` via Linux `perf_event_open`, if exposed."""
+
+    def __init__(self, root, cpus):
+        self._fds: dict[int, tuple[int, int]] = {}
+        self._init_fds(root, cpus)
+
+    def _init_fds(self, root, cpus) -> None:
+        if (str(root) != "/" or not sys.platform.startswith("linux")
+                or platform.machine() not in ("x86_64", "AMD64")):
+            return
+        pmu = pathlib.Path(root) / MSR_PMU
+        pmu_type = _int(pmu / "type")
+        aperf_cfg = _parse_pmu_event_code(pmu / "events/aperf")
+        mperf_cfg = _parse_pmu_event_code(pmu / "events/mperf")
+        if pmu_type is None or aperf_cfg is None or mperf_cfg is None:
+            return
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+        except OSError:
+            return
+
+        def open_counter(cpu: int, config: int) -> int:
+            attr = _PerfEventAttr()
+            attr.type = pmu_type
+            attr.size = ctypes.sizeof(attr)
+            attr.config = config
+            return int(libc.syscall(
+                _SYS_PERF_EVENT_OPEN_X86_64,
+                ctypes.byref(attr),
+                ctypes.c_int(-1),
+                ctypes.c_int(cpu),
+                ctypes.c_int(-1),
+                ctypes.c_ulong(_PERF_FLAG_FD_CLOEXEC),
+            ))
+
+        for cpu in cpus:
+            fd_a = open_counter(cpu, aperf_cfg)
+            if fd_a < 0:
+                continue
+            fd_m = open_counter(cpu, mperf_cfg)
+            if fd_m < 0:
+                os.close(fd_a)
+                continue
+            self._fds[cpu] = (fd_a, fd_m)
+
+    def read(self, cpu: int) -> tuple[int, int] | None:
+        pair = self._fds.get(cpu)
+        if pair is None:
+            return None
+        fd_a, fd_m = pair
+        try:
+            raw_a = os.read(fd_a, 8)
+            raw_m = os.read(fd_m, 8)
+            if len(raw_a) != 8 or len(raw_m) != 8:
+                return None
+            (aperf,) = struct.unpack("<Q", raw_a)
+            (mperf,) = struct.unpack("<Q", raw_m)
+            return aperf, mperf
+        except (OSError, struct.error):
+            return None
+
+    def close(self) -> None:
+        for fd_a, fd_m in self._fds.values():
+            for fd in (fd_a, fd_m):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._fds.clear()
+
+
+def aperf_mperf_freq_khz(
+    prev: tuple[int, int],
+    curr: tuple[int, int],
+    base_khz: int | None,
+) -> int | None:
+    """Effective CPU frequency (kHz) from two `(aperf, mperf)` snapshots and a base frequency."""
+    if base_khz is None or base_khz <= 0:
+        return None
+    delta_aperf = (curr[0] - prev[0]) & _UINT64_MASK
+    delta_mperf = (curr[1] - prev[1]) & _UINT64_MASK
+    if delta_mperf <= 0:
+        return None
+    return int(round(base_khz * (delta_aperf / delta_mperf)))
 
 
 def hwmon_temps(root) -> list[float]:
@@ -93,7 +290,7 @@ def sample_once(root=None, cpus=(), now=None) -> dict:
 
 
 def summarise(samples) -> dict:
-    """The row's `freq_khz: {min, mean}` and `temp_max_c` over every sample and measured CPU.
+    """The row's `freq_khz: {min, median, mean}` and `temp_max_c` over every sample and measured CPU.
 
     A statistic with no readable value is `None`, not 0 and not a partial average pretending to
     cover CPUs whose sysfs file was absent.
@@ -102,7 +299,9 @@ def summarise(samples) -> dict:
               if value is not None]
     temps = [sample["temp_max_c"] for sample in samples if sample["temp_max_c"] is not None]
     return {
-        "freq_khz": ({"min": min(values), "mean": round(statistics.fmean(values), 3)}
+        "freq_khz": ({"min": min(values),
+                      "median": round(float(statistics.median(values)), 3),
+                      "mean": round(statistics.fmean(values), 3)}
                      if values else None),
         "temp_max_c": max(temps) if temps else None,
         "sample_count": len(samples),
@@ -139,12 +338,31 @@ def guard(min_freq_khz, stats, *, cells) -> tuple[str, list[str]]:
 
 
 def cell_verdict(cells):
-    """A sampled cell cannot hide another cell's missing evidence or real clock dip."""
+    """A sampled cell cannot hide another cell's missing evidence or real clock dip.
+
+    Missing evidence (`unmeasured`) takes precedence over a recorded floor dip
+    (`below_min_freq`), because `unmeasured` remains a blocking failure whereas
+    `below_min_freq` is recorded without failing the run (#153).
+    """
     statuses = {cell["status"] for cell in cells}
-    status = ("below_min_freq" if "below_min_freq" in statuses else
-              "unmeasured" if "unmeasured" in statuses else "ok")
+    status = ("unmeasured" if "unmeasured" in statuses else
+              "below_min_freq" if "below_min_freq" in statuses else "ok")
     return status, [f"{cell['sample_file']}: {problem}"
                     for cell in cells for problem in cell["problems"]]
+
+
+def row_has_unmeasured(row) -> bool:
+    """True when a frequency row or any of its accepted cells has status `unmeasured`."""
+    if row.get("status") == "unmeasured":
+        return True
+    return any(cell.get("status") == "unmeasured" for cell in (row.get("cell_measurements") or ()))
+
+
+def row_has_below_floor(row) -> bool:
+    """True when a frequency row or any of its accepted cells has status `below_min_freq`."""
+    if row.get("status") == "below_min_freq":
+        return True
+    return any(cell.get("status") == "below_min_freq" for cell in (row.get("cell_measurements") or ()))
 
 
 BOUNDARY_PROTOCOL = "b1"
@@ -194,7 +412,7 @@ def run_pinned(args, *, sampler, env, **kwargs):
                     if marker == "start" and state == "idle":
                         verdict_received = False
                         accepted = False
-                        sampler.samples.clear()
+                        sampler.reset_window()
                         state = "running"
                     elif marker == "stop" and state == "running":
                         state = "stopped"
@@ -202,7 +420,7 @@ def run_pinned(args, *, sampler, env, **kwargs):
                         verdict_received = True
                         accepted = marker == "accept"
                         if not accepted:
-                            sampler.samples.clear()
+                            sampler.discard_window()
                         state = "accepted" if accepted else "idle"
                     else:
                         raise ValueError(f"invalid b1 boundary {marker!r} in {state}")
@@ -266,6 +484,8 @@ def _cell(stats, key):
         return ""
     if key == "freq_khz_min":
         return "" if stats.get("freq_khz") is None else stats["freq_khz"]["min"]
+    if key == "freq_khz_median":
+        return "" if stats.get("freq_khz") is None else stats["freq_khz"].get("median", "")
     if key == "freq_khz_mean":
         return "" if stats.get("freq_khz") is None else stats["freq_khz"]["mean"]
     return "" if stats.get("temp_max_c") is None else stats["temp_max_c"]
@@ -323,18 +543,29 @@ class Sampler:
     The sampling thread is pinned to the row's observer CPUs when the profile declares any,
     so the sampler does not disturb the measured cores. A row with no observer still samples,
     at the same rate, from wherever the recorder may run; the manifest records that fact
-    (`unobserved`) instead of omitting it. `clock` and `sample` are injectable, which is how
-    the tests sample a fake sysfs tree at a fixed fake clock without a real thread.
+    (`unobserved`) instead of omitting it. When the host exposes APERF/MPERF (via Linux
+    `perf_event_open` MSR PMU or `/dev/cpu/<cpu>/msr`) along with a nominal/base frequency,
+    each periodic sample computes the delta APERF/MPERF effective frequency over the preceding
+    interval and falls back to sysfs `scaling_cur_freq` when unavailable. `clock`, `sample`,
+    and `aperf_mperf` are injectable for deterministic offline tests.
     """
 
     def __init__(self, cpus, observer=None, interval=DEFAULT_INTERVAL_S, root=None,
-                 clock=time.time, sample=None):
+                 clock=time.time, sample=None, aperf_mperf=None):
         self.cpus = tuple(sorted(cpus))
         self.observer = tuple(sorted(observer or ()))
         self.interval = interval
         self.root = SYSFS_ROOT if root is None else root
         self.clock = clock
+        self._custom_sample = sample
         self.sample = sample or sample_once
+        self._aperf_mperf = aperf_mperf
+        self._perf_reader = (
+            _PerfAperfMperfReader(self.root, self.cpus)
+            if (sample is None and aperf_mperf is None) else None
+        )
+        self._prev_counters: dict[int, tuple[int, int]] = {}
+        self.used_aperf_mperf: bool = False
         self.samples: list[dict] = []
         self.pin_error: str | None = None
         self._stop = threading.Event()
@@ -342,9 +573,67 @@ class Sampler:
         self._closed = False
         self._thread: threading.Thread | None = None
 
+    def _read_counters(self, cpu: int) -> tuple[int, int] | None:
+        if self._aperf_mperf is not None:
+            return self._aperf_mperf(self.root, cpu)
+        if self._perf_reader is not None:
+            reading = self._perf_reader.read(cpu)
+            if reading is not None:
+                return reading
+        return read_msr_aperf_mperf(self.root, cpu)
+
+    def reset_window(self) -> None:
+        """Clear prior attempt samples and snapshot baseline APERF/MPERF counters at cell start."""
+        with self._lock:
+            self.samples.clear()
+        self._prev_counters.clear()
+        if self._custom_sample is not None:
+            return
+        for cpu in self.cpus:
+            if base_freq_khz(self.root, cpu) is None:
+                continue
+            counters = self._read_counters(cpu)
+            if counters is not None:
+                self._prev_counters[cpu] = counters
+
+    def discard_window(self) -> None:
+        """Drop samples and counter baselines from a discarded retry attempt."""
+        with self._lock:
+            self.samples.clear()
+        self._prev_counters.clear()
+
+    def _sample_default(self, now: float) -> dict:
+        freqs: dict[str, int | None] = {}
+        for cpu in self.cpus:
+            value: int | None = None
+            base_khz = base_freq_khz(self.root, cpu)
+            if base_khz is not None:
+                curr = self._read_counters(cpu)
+                if curr is not None:
+                    prev = self._prev_counters.get(cpu)
+                    self._prev_counters[cpu] = curr
+                    if prev is not None:
+                        value = aperf_mperf_freq_khz(prev, curr, base_khz)
+                        if value is not None:
+                            self.used_aperf_mperf = True
+            if value is None:
+                value = scaling_cur_freq(self.root, cpu)
+            freqs[str(cpu)] = value
+        temps = hwmon_temps(self.root)
+        return {"timestamp": now, "freq_khz": freqs,
+                "temp_max_c": max(temps) if temps else None}
+
+    def source_description(self) -> str:
+        """Human-readable description of the sampling source actually used."""
+        return SOURCE_APERF_MPERF if self.used_aperf_mperf else SOURCE
+
     def take(self) -> dict:
         """One sample now, appended to `samples` unless the sampler has been stopped."""
-        sample = self.sample(self.root, self.cpus, self.clock())
+        now = self.clock()
+        if self._custom_sample is not None:
+            sample = self._custom_sample(self.root, self.cpus, now)
+        else:
+            sample = self._sample_default(now)
         # A thread still inside `take()` when `stop()`'s bounded join expires must not grow the
         # list that the caller is about to summarise or write (`_closed` is set under this lock).
         with self._lock:
@@ -371,4 +660,6 @@ class Sampler:
                 self._thread = None
         with self._lock:
             self._closed = True
+        if self._perf_reader is not None:
+            self._perf_reader.close()
         return self

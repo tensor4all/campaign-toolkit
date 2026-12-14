@@ -28,9 +28,10 @@ l3: "0-7,16-23: 32 MiB shared; 8-15,24-31: 32 MiB shared"
 # `0,16`); the idle gate and the thread rows below derive from this.
 smt: {threads_per_core: 2, sibling_offset: 16}
 # One logical CPU per physical core is measured, so SMT never inflates a row. The 1T, 4T
-# and 8T rows stay inside the 0-7,16-23 L3 domain. The observer (whatever else runs, e.g.
-# the agent that drives the run) is every CPU that is neither measured nor an SMT sibling
-# of a measured core; at 8T that is exactly the other domain.
+# and 8T rows stay inside the 0-7,16-23 L3 domain. The 1T row deliberately avoids cpu0
+# (kernel housekeeping / IRQ core, #153) and uses cpu1 with its observer on the other L3
+# domain (8-15,24-31). The observer (whatever else runs, e.g. the agent that drives the run)
+# never shares a measured core or its SMT sibling; at 8T that is exactly the other domain.
 #
 # 16T is one thread per physical core, cpus 0-15, which is how the ohtaka nodes are used,
 # so it spans both L3 domains. Their siblings are all 16 remaining CPUs, so no CPU is left
@@ -42,7 +43,7 @@ smt: {threads_per_core: 2, sibling_offset: 16}
 # that records it must take SMT off first, and its cells are compared with the 1/4/8T rows
 # only after that choice is stated on the page.
 thread_rows:
-  - {threads: 1, measured: "0", observer: "1-15,17-31"}
+  - {threads: 1, measured: "1", observer: "8-15,24-31"}
   - {threads: 4, measured: "0-3", observer: "4-15,20-31"}
   - {threads: 8, measured: "0-7", observer: "8-15,24-31"}
   - {threads: 16, measured: "0-15", observer: ""}

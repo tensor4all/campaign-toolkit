@@ -1598,6 +1598,7 @@ class QuietCellSession:
         accepted: bool | None = None,
         cell_exit_code: int | None = None,
         cell_outcome: str | None = None,
+        frequency: dict | None = None,
     ) -> dict:
         """Produce the manifest / `quiet.json` record."""
         if self.enable_ram:
@@ -1641,6 +1642,9 @@ class QuietCellSession:
             record["cell_exit_code"] = int(cell_exit_code)
         if cell_outcome is not None:
             record["cell_outcome"] = cell_outcome
+        if frequency is not None:
+            record["frequency_below_floor"] = bool(frequency.get("frequency_below_floor", False))
+            record["frequency"] = dict(frequency)
         return record
 
     def close(self) -> None:
@@ -1715,6 +1719,63 @@ def _service_fragment(entry: dict) -> str:
     return f"`{entry['unit']}` ({stop_text} -> {restore_text})"
 
 
+def _normalize_frequency_block(freq_block: dict) -> dict | None:
+    if not isinstance(freq_block, dict):
+        return None
+    if "below_floor_cells" not in freq_block and "frequency_below_floor" not in freq_block:
+        return None
+    below = list(freq_block.get("below_floor_cells") or [])
+    summary = {
+        "frequency_below_floor": bool(freq_block.get("frequency_below_floor", bool(below))),
+        "min_freq_khz": freq_block.get("min_freq_khz"),
+        "freq_khz": dict(freq_block["freq_khz"]) if isinstance(freq_block.get("freq_khz"), dict) else None,
+        "below_floor_cells": below,
+    }
+    if isinstance(freq_block.get("source"), str):
+        summary["source"] = freq_block["source"]
+    if isinstance(freq_block.get("sample_count"), int) and not isinstance(freq_block.get("sample_count"), bool):
+        summary["sample_count"] = freq_block["sample_count"]
+    return summary
+
+
+def extract_frequency_summary(path: str | pathlib.Path | None) -> dict | None:
+    """Extract normalized frequency summary from a staged output directory or manifest file."""
+    if path is None:
+        return None
+    root = pathlib.Path(path)
+    if not root.exists():
+        return None
+    candidates: list[pathlib.Path] = []
+    if root.is_file():
+        candidates.append(root)
+    else:
+        for name in ("manifest.json", "run.yaml", QUIET_SIDECAR_NAME):
+            cand = root / name
+            if cand.is_file():
+                candidates.append(cand)
+    for cand in candidates:
+        try:
+            data = (
+                json.loads(cand.read_text())
+                if cand.suffix == ".json"
+                else yaml.safe_load(cand.read_text())
+            )
+        except (OSError, ValueError, yaml.YAMLError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        for block in (
+            (data.get("quiet_cell") or {}).get("frequency") if isinstance(data.get("quiet_cell"), dict) else None,
+            (data.get("threads") or {}).get("frequency") if isinstance(data.get("threads"), dict) else None,
+            data.get("frequency"),
+            data if "frequency_below_floor" in data and "below_floor_cells" in data else None,
+        ):
+            normalized = _normalize_frequency_block(block)
+            if normalized is not None:
+                return normalized
+    return None
+
+
 def format_report_line(record: dict) -> str:
     """Render one concise Markdown bullet line for pages and reports."""
     ram = record.get("ram_stage") or {}
@@ -1734,7 +1795,8 @@ def format_report_line(record: dict) -> str:
         svc_text = "user services requested (none recorded)"
     else:
         svc_text = "user services not stopped (no 16T row)"
-    return f"- quiet cell: {ram_text}; {svc_text}"
+    suffix = "; frequency below floor (recorded)" if record.get("frequency_below_floor") else ""
+    return f"- quiet cell: {ram_text}; {svc_text}{suffix}"
 
 
 def env_flag(name: str, env: dict[str, str] | None = None) -> bool:
@@ -1851,6 +1913,11 @@ def _cmd_write_manifest(args) -> int:
         record["cell_exit_code"] = int(args.cell_exit_code)
     if args.cell_outcome is not None:
         record["cell_outcome"] = args.cell_outcome
+    if getattr(args, "frequency_json", None):
+        freq_payload = _normalize_frequency_block(json.loads(args.frequency_json))
+        if freq_payload is not None:
+            record["frequency_below_floor"] = bool(freq_payload.get("frequency_below_floor", False))
+            record["frequency"] = freq_payload
     out_path = pathlib.Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(record, indent=2) + "\n")
@@ -1998,6 +2065,9 @@ def _cmd_run(args) -> int:
                     accepted = False
             if not accepted and cell_outcome == "accepted":
                 cell_outcome = "failed"
+            freq_summary = extract_frequency_summary(
+                session.stage_work_dir if session.enable_ram else args.dest
+            )
             # Clean RAM and verify stage removal before writing quiet.json so `cleaned` is real.
             if session.enable_ram:
                 session.cleanup_ram()
@@ -2005,6 +2075,7 @@ def _cmd_run(args) -> int:
                 accepted=accepted,
                 cell_exit_code=cmd_rc,
                 cell_outcome=cell_outcome,
+                frequency=freq_summary,
             )
             if args.quiet_json:
                 out = pathlib.Path(args.quiet_json)
@@ -2108,6 +2179,7 @@ def main(argv=None) -> int:
     p_wm.add_argument("--rejected", action="store_true")
     p_wm.add_argument("--cell-exit-code", type=int, default=None)
     p_wm.add_argument("--cell-outcome", default=None)
+    p_wm.add_argument("--frequency-json", default=None)
     p_wm.add_argument("--restore-failed", action="store_true")
     p_wm.add_argument("--print-line", action="store_true")
     p_wm.set_defaults(func=_cmd_write_manifest)
