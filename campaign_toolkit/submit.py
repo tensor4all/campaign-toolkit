@@ -64,7 +64,7 @@ _TIME_RE = re.compile(
 _MISSING_LINK_RE = re.compile(r"^\s*missing:\s*(.+)$", re.M)
 _FAIL_ARM_RE = re.compile(r"^\s*FAIL\s+(\S+)", re.M)
 _BASH_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
-_BOUNDARY_PROTOCOL_RE = re.compile(r"^# boundary-protocol: (b(\d+))$")
+_BOUNDARY_PROTOCOL_RE = re.compile(r"^# boundary-protocol: (b(0|[1-9][0-9]*))$")
 
 _ROLE_DISPLAY = {
     "ld_library_path": "library",
@@ -620,9 +620,23 @@ if req.get("script"):
 
 # 8. Target checkout for benchmarks/scripts/pinned.sh
 protocol_checkout = workdir
-camp_rel = env_map.get("CAMPAIGN_DESCRIPTOR") or os.path.join("benchmarks", "campaign.yaml")
+camp_rel = env_map.get("CAMPAIGN_DESCRIPTOR", os.path.join("benchmarks", "campaign.yaml"))
 camp_path, camp_missing = resolve_path(camp_rel, workdir, env_map)
-if not camp_missing and camp_path and os.path.isfile(camp_path):
+if camp_missing:
+    errors.append({
+        "role": "campaign_descriptor",
+        "raw": camp_rel,
+        "source": f"target campaign descriptor {camp_rel!r}",
+        "message": f"unset target environment variable(s) {', '.join(camp_missing)} in campaign descriptor {camp_rel!r}",
+    })
+elif "CAMPAIGN_DESCRIPTOR" in env_map and not (camp_path and os.path.isfile(camp_path)):
+    errors.append({
+        "role": "campaign_descriptor",
+        "raw": camp_rel,
+        "source": f"target campaign descriptor {camp_rel!r}",
+        "message": f"campaign descriptor file does not exist: {camp_path!r}",
+    })
+elif camp_path and os.path.isfile(camp_path):
     camp_data, camp_err = load_yaml_file(camp_path)
     if camp_err:
         errors.append({
@@ -805,7 +819,10 @@ def build_read_pinned_cmd(spec: JobSpec, path: str) -> list[str]:
 
 def parse_boundary_protocol(text: str) -> tuple[str, int] | None:
     """Parse the first ``# boundary-protocol: b<N>`` header line, returning ``('bN', N)`` or ``None``."""
-    for line in text.splitlines():
+    for line in text.split("\n"):
+        line = line.removesuffix("\r")
+        if line.strip() and not line.lstrip().startswith("#"):
+            break
         m = _BOUNDARY_PROTOCOL_RE.fullmatch(line)
         if m:
             return m.group(1), int(m.group(2))

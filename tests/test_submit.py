@@ -604,7 +604,15 @@ class SubmitDryRunTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp)
         (tmp / "bin").mkdir()
         (tmp / "benchmarks" / "scripts").mkdir(parents=True)
-        (tmp / "benchmarks" / "scripts" / "pinned.sh").write_text("#!/usr/bin/env bash\n# boundary-protocol: b1\n")
+        (tmp / "benchmarks" / "scripts" / "pinned.sh").write_text("#!/usr/bin/env bash\n# boundary-protocol: b0\n")
+        measured = tmp / "measured checkout"
+        (measured / "benchmarks" / "scripts").mkdir(parents=True)
+        (measured / "benchmarks" / "scripts" / "pinned.sh").write_text(
+            "#!/usr/bin/env bash\n# boundary-protocol: b1\n"
+        )
+        (tmp / "benchmarks" / "campaign.yaml").write_text(
+            yaml.safe_dump({"measured": {"extern_dir": "bin/../measured checkout"}})
+        )
         (tmp / "bin" / "bench").write_text("")
         (tmp / "profile.toml").write_text("name = 'fixture'\n")
         (tmp / "job.sbatch").write_text("#!/bin/sh\n")
@@ -628,7 +636,7 @@ class SubmitDryRunTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("[local] existence: all 5 paths present", proc.stdout)
-        self.assertIn(f"[protocol] {tmp / 'benchmarks' / 'scripts' / 'pinned.sh'}  b1 (required b1)  ok", proc.stdout)
+        self.assertIn(f"[protocol] {measured / 'benchmarks' / 'scripts' / 'pinned.sh'}  b1 (required b1)  ok", proc.stdout)
         self.assertIn("[would submit] sbatch --time=00:30:00", proc.stdout)
         self.assertNotIn("--partition", proc.stdout)
         self.assertIn("[dry run] nothing submitted — re-run with --submit to enqueue.", proc.stdout)
@@ -1251,6 +1259,66 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertIsNone(submit.parse_boundary_protocol("#!/usr/bin/env bash\n"))
         self.assertIsNone(submit.parse_boundary_protocol("# note: requires # boundary-protocol: b1\n"))
         self.assertIsNone(submit.parse_boundary_protocol("# boundary-protocol: v1\n"))
+        self.assertEqual(submit.parse_boundary_protocol(
+            "#!/bin/sh\n  # comment\n\n# boundary-protocol: b1\n"
+        ), ("b1", 1))
+        for text in (
+            "#!/bin/sh\necho body\n# boundary-protocol: b1\n",
+            "#!/bin/sh\ncat <<'EOF'\n# boundary-protocol: b1\nEOF\n",
+            "# boundary-protocol: b1 \n",
+            "# boundary-protocol: b1\t\n",
+            "# boundary-protocol: b1\v\n",
+            "# boundary-protocol: b1\f\n",
+            "# boundary-protocol: b01\n",
+            "# boundary-protocol: b1٢\n",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(submit.parse_boundary_protocol(text))
+
+    def test_unresolved_checkout_fails_before_sbatch_in_all_modes(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="submit-unset-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        (tmp / "benchmarks" / "scripts").mkdir(parents=True)
+        (tmp / "benchmarks" / "scripts" / "pinned.sh").write_text(
+            "#!/bin/sh\n# boundary-protocol: b1\n"
+        )
+        (tmp / "job.sbatch").write_text("#!/bin/sh\n")
+        descriptor = tmp / "benchmarks" / "campaign.yaml"
+        clean_env = dict(os.environ)
+        clean_env.pop("UNSET_VAR", None)
+        clean_env.pop("CAMPAIGN_DESCRIPTOR", None)
+        for mode in ([], ["--dry-run"], ["--submit"]):
+            for checkout in ("extern", "descriptor", "workdir", "missing-descriptor"):
+                with self.subTest(mode=mode, checkout=checkout):
+                    descriptor.write_text(yaml.safe_dump({"measured": {
+                        "extern_dir": "$UNSET_VAR/measured-rs"
+                    }} if checkout == "extern" else {}))
+                    target_env = dict(clean_env)
+                    workdir = str(tmp)
+                    expected = "$UNSET_VAR/measured-rs"
+                    if checkout == "descriptor":
+                        expected = "$UNSET_VAR/campaign.yaml"
+                        target_env["CAMPAIGN_DESCRIPTOR"] = expected
+                    elif checkout == "workdir":
+                        workdir = expected = "$UNSET_VAR/camp"
+                    elif checkout == "missing-descriptor":
+                        expected = str(tmp / "missing.yaml")
+                        target_env["CAMPAIGN_DESCRIPTOR"] = expected
+                    out, err = io.StringIO(), io.StringIO()
+                    with mock.patch.dict(os.environ, target_env, clear=True), mock.patch.object(
+                        submit, "build_sbatch_argv"
+                    ) as build:
+                        code = submit.main(
+                            ["--local", "--workdir", workdir, "--python", sys.executable,
+                             "--no-mkl", "--script", str(tmp / "job.sbatch"), *mode],
+                            stdout=out, stderr=err,
+                        )
+                    self.assertNotEqual(code, 0)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn(expected, err.getvalue())
+                    self.assertIn("does not exist" if checkout == "missing-descriptor"
+                                  else "unset target environment variable", err.getvalue())
+                    build.assert_not_called()
 
     def test_remote_probe_resolves_protocol_checkout_from_campaign_descriptor(self):
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="submit-proto-"))
