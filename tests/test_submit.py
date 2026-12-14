@@ -9,6 +9,7 @@ import base64
 import contextlib
 import io
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -81,7 +82,9 @@ class FakeCluster:
             "LINK PREFLIGHT OK\n"
         ),
         link_preflight_stderr: str = "",
+        sbatch_rc: int = 0,
         sbatch_stdout: str = "424242\n",
+        sbatch_stderr: str = "",
     ):
         self.resolve_payload = resolve_payload if resolve_payload is not None else make_resolve_payload()
         self.missing_paths = set(missing_paths or ())
@@ -89,7 +92,9 @@ class FakeCluster:
         self.link_preflight_rc = link_preflight_rc
         self.link_preflight_stdout = link_preflight_stdout
         self.link_preflight_stderr = link_preflight_stderr
+        self.sbatch_rc = sbatch_rc
         self.sbatch_stdout = sbatch_stdout
+        self.sbatch_stderr = sbatch_stderr
         self.ssh_calls: list[list[str]] = []
         self.test_e_paths: list[str] = []
         self.link_preflight_calls: list[list[str]] = []
@@ -119,7 +124,7 @@ class FakeCluster:
 
     def sbatch_runner(self, cmd: list[str]) -> submit.CommandResult:
         self.sbatch_calls.append(list(cmd))
-        return submit.CommandResult(returncode=0, stdout=self.sbatch_stdout)
+        return submit.CommandResult(returncode=self.sbatch_rc, stdout=self.sbatch_stdout, stderr=self.sbatch_stderr)
 
 
 def base_cli_args(*extra: str) -> list[str]:
@@ -177,6 +182,7 @@ class SubmitDryRunTest(unittest.TestCase):
                 "[would submit] sbatch --time=00:30:00 --job-name=gemm-152 --dependency=afterok:141 "
                 f"--chdir={SYNTHETIC_PATHS['workdir']} "
                 f"--export=ALL,PYTHONPATH={SYNTHETIC_PATHS['toolkit_root']},"
+                f"MKLROOT={SYNTHETIC_PATHS['mkl']},"
                 f"LD_LIBRARY_PATH={SYNTHETIC_PATHS['ld_dir']},CARGO_BUILD_JOBS=4 "
                 f"{SYNTHETIC_PATHS['script']}"
             ),
@@ -624,6 +630,205 @@ class SubmitDryRunTest(unittest.TestCase):
         would_line = next(line for line in out.getvalue().splitlines() if line.startswith("[would submit] "))
         self.assertIn(f"LD_LIBRARY_PATH={SYNTHETIC_PATHS['ld_dir']}:/target/opt/extra/lib", would_line)
         self.assertEqual(fake.sbatch_calls, [])
+
+    def test_ld_library_path_and_pythonpath_preflight_parity_with_sbatch(self):
+        payload = make_resolve_payload()
+        payload["ld_library_path"] = [SYNTHETIC_PATHS["ld_dir"], "/target/opt/extra/lib"]
+        payload["env_overrides"] = {
+            "LD_LIBRARY_PATH": "/target/opt/extra/lib",
+            "PYTHONPATH": "/target/extra/py",
+            "CARGO_BUILD_JOBS": "4",
+        }
+        fake = FakeCluster(resolve_payload=payload)
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            [
+                "--dry-run",
+                *base_cli_args(),
+                "--env", "LD_LIBRARY_PATH=/target/opt/extra/lib",
+                "--env", "PYTHONPATH=/target/extra/py",
+            ],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=fake.sbatch_runner,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 0, err.getvalue())
+        lp_cmd = fake.link_preflight_calls[0][-1]
+        expected_ld = f"{SYNTHETIC_PATHS['ld_dir']}:/target/opt/extra/lib"
+        expected_py = f"{SYNTHETIC_PATHS['toolkit_root']}:/target/extra/py"
+        self.assertIn(f"export LD_LIBRARY_PATH={expected_ld}", lp_cmd)
+        self.assertNotIn("${LD_LIBRARY_PATH", lp_cmd)
+        self.assertIn(f"export PYTHONPATH={expected_py}", lp_cmd)
+        self.assertNotIn("${PYTHONPATH", lp_cmd)
+        would_line = next(line for line in out.getvalue().splitlines() if line.startswith("[would submit] "))
+        self.assertIn(f"LD_LIBRARY_PATH={expected_ld}", would_line)
+        self.assertIn(f"PYTHONPATH={expected_py}", would_line)
+        self.assertEqual(fake.sbatch_calls, [])
+
+    def test_remote_submit_uses_login_shell_and_exports_resolved_mkl_root(self):
+        fake = FakeCluster(sbatch_stdout="555123\n")
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--submit", *base_cli_args()],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=fake.sbatch_runner,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(len(fake.sbatch_calls), 1)
+        submitted_cmd = fake.sbatch_calls[0]
+        self.assertEqual(submitted_cmd[:4], ["ssh", "-o", "BatchMode=yes", "evo2"])
+        self.assertTrue(submitted_cmd[-1].startswith("bash -lc "), submitted_cmd[-1])
+        self.assertIn(f"MKLROOT={SYNTHETIC_PATHS['mkl']}", submitted_cmd[-1])
+        self.assertIn(f"export MKLROOT={SYNTHETIC_PATHS['mkl']}", fake.link_preflight_calls[0][-1])
+        self.assertIn("[submitted] 555123", out.getvalue())
+
+    def test_resolve_target_paths_prefers_expanded_python_and_falls_back(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="submit-pypick-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        home = tmp / "fakehome"
+        venv_bin = home / "venv" / "bin"
+        poison_bin = tmp / "poison_bin"
+        workdir = home / "work" / "camp"
+        for d in (venv_bin, poison_bin, workdir / "bin"):
+            d.mkdir(parents=True)
+        (workdir / "bin" / "bench").write_text("")
+        (workdir / "job.sbatch").write_text("#!/bin/sh\n")
+        marker = tmp / "used_venv_py.txt"
+        venv_py = venv_bin / "python3"
+        venv_py.write_text(
+            f"#!/bin/sh\necho used > {marker}\nexec {sys.executable} \"$@\"\n"
+        )
+        venv_py.chmod(0o755)
+        poison_py = poison_bin / "python3"
+        poison_py.write_text("#!/bin/sh\necho poison >&2\nexit 99\n")
+        poison_py.chmod(0o755)
+
+        spec = submit.JobSpec(
+            host=None,
+            workdir="$HOME/work/camp",
+            python="$HOME/venv/bin/python3",
+            check_mkl=False,
+            binary="bin/bench",
+            time="00:15:00",
+            script="job.sbatch",
+        )
+        iso_env = {
+            **os.environ,
+            "HOME": str(home),
+            "PATH": f"{poison_bin}:{os.environ.get('PATH', '')}",
+        }
+
+        def local_runner(cmd: list[str]) -> submit.CommandResult:
+            proc = subprocess.run(cmd, env=iso_env, text=True, capture_output=True)
+            return submit.CommandResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+        resolved = submit.resolve_target_paths(spec, ssh_runner=local_runner)
+        self.assertTrue(marker.is_file(), "expected expanded --python to run instead of PATH python3")
+        by_role = {e.role: e.path for e in resolved["entries"]}
+        self.assertEqual(by_role["python"], str(venv_py))
+
+        # When --python does not exist, resolve_target_paths falls back to python3 on PATH
+        # so resolution succeeds and verify_target_paths reports the missing interpreter.
+        fallback_spec = submit.JobSpec(
+            host=None,
+            workdir=str(workdir),
+            python=str(home / "missing_venv" / "bin" / "python3"),
+            check_mkl=False,
+            binary="bin/bench",
+            time="00:15:00",
+            script="job.sbatch",
+        )
+        fallback_env = {
+            **os.environ,
+            "HOME": str(home),
+            "PATH": f"{pathlib.Path(sys.executable).parent}:{os.environ.get('PATH', '')}",
+        }
+
+        def fallback_runner(cmd: list[str]) -> submit.CommandResult:
+            proc = subprocess.run(cmd, env=fallback_env, text=True, capture_output=True)
+            return submit.CommandResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+        fb_resolved = submit.resolve_target_paths(fallback_spec, ssh_runner=fallback_runner)
+        fb_by_role = {e.role: e.path for e in fb_resolved["entries"]}
+        self.assertEqual(fb_by_role["python"], str(home / "missing_venv" / "bin" / "python3"))
+        with self.assertRaises(submit.SubmitError) as ctx:
+            submit.verify_target_paths(fallback_spec, fb_resolved["entries"], ssh_runner=fallback_runner)
+        self.assertIn("MISSING", ctx.exception.message)
+
+    def test_unparseable_or_missing_pyyaml_link_preflight_yaml_fails_closed(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="submit-badyaml-"))
+        self.addCleanup(shutil.rmtree, tmp)
+        workdir = tmp / "work"
+        (workdir / "benchmarks").mkdir(parents=True)
+        (workdir / "job.sbatch").write_text("#!/bin/sh\n")
+
+        def local_runner(cmd: list[str]) -> submit.CommandResult:
+            proc = subprocess.run(cmd, text=True, capture_output=True)
+            return submit.CommandResult(returncode=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+        # 1. Malformed YAML in benchmarks/link-preflight.yaml must fail closed.
+        (workdir / "benchmarks" / "link-preflight.yaml").write_text("arms: [unclosed\n")
+        bad_yaml_spec = submit.JobSpec(
+            host=None,
+            workdir=str(workdir),
+            python=sys.executable,
+            check_mkl=False,
+            time="00:15:00",
+            script="job.sbatch",
+        )
+        with self.assertRaises(submit.SubmitError) as ctx:
+            submit.resolve_target_paths(bad_yaml_spec, ssh_runner=local_runner)
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertIn("failed to parse YAML", ctx.exception.message)
+
+        # 2. Valid YAML when probe interpreter lacks PyYAML must also fail closed (no silent loader_paths omission).
+        (workdir / "benchmarks" / "link-preflight.yaml").write_text(yaml.safe_dump({
+            "arms": {"aocl": {"loader_paths": ["/opt/aocl/lib"], "libs": ["blis-mt"]}}
+        }))
+        no_yaml_dir = tmp / "no_yaml_pkg"
+        no_yaml_dir.mkdir()
+        (no_yaml_dir / "yaml.py").write_text("raise ModuleNotFoundError('No module named yaml')\n")
+        no_yaml_py = tmp / "python_no_yaml"
+        no_yaml_py.write_text(
+            f"#!/bin/sh\nPYTHONPATH={no_yaml_dir} exec {sys.executable} \"$@\"\n"
+        )
+        no_yaml_py.chmod(0o755)
+
+        no_yaml_spec = submit.JobSpec(
+            host=None,
+            workdir=str(workdir),
+            python=str(no_yaml_py),
+            check_mkl=False,
+            time="00:15:00",
+            script="job.sbatch",
+        )
+        with self.assertRaises(submit.SubmitError) as ctx2:
+            submit.resolve_target_paths(no_yaml_spec, ssh_runner=local_runner)
+        self.assertEqual(ctx2.exception.exit_code, 1)
+        self.assertIn("PyYAML is unavailable", ctx2.exception.message)
+
+    def test_submit_propagates_nonzero_sbatch_exit(self):
+        fake = FakeCluster(
+            sbatch_rc=17,
+            sbatch_stdout="",
+            sbatch_stderr="sbatch: error: Invalid partition name specified\n",
+        )
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--submit", *base_cli_args()],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=fake.sbatch_runner,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 17)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("sbatch submission failed", err.getvalue())
+        self.assertIn("Invalid partition name specified", err.getvalue())
+        self.assertEqual(len(fake.sbatch_calls), 1)
 
 
 if __name__ == "__main__":

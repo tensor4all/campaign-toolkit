@@ -55,6 +55,7 @@ _TIME_RE = re.compile(
 )
 _MISSING_LINK_RE = re.compile(r"^\s*missing:\s*(.+)$", re.M)
 _FAIL_ARM_RE = re.compile(r"^\s*FAIL\s+(\S+)", re.M)
+_BASH_VAR_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 
 _ROLE_DISPLAY = {
     "ld_library_path": "library",
@@ -191,19 +192,21 @@ def split_ld_entries(value):
     return [part for part in str(value).split(":") if part]
 
 
-def load_yaml_if_possible(path):
+def load_yaml_file(path):
     if not path or not os.path.isfile(path):
-        return None
+        return None, None
     try:
         import yaml  # type: ignore
-    except Exception:
-        return None
+    except Exception as exc:
+        return None, f"PyYAML is unavailable in target probe interpreter {sys.executable!r} while reading {path!r}: {exc}"
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = yaml.safe_load(fh)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    except Exception as exc:
+        return None, f"failed to parse YAML {path!r}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"invalid YAML in {path!r}: expected a mapping"
+    return data, None
 
 
 req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
@@ -311,7 +314,30 @@ else:
             "raw": "benchmarks/link-preflight.yaml",
         })
 
-lp_data = load_yaml_if_possible(lp_path)
+lp_data = None
+if lp_path and os.path.isfile(lp_path):
+    lp_src = (
+        f"--link-preflight-config {req['link_preflight_config']!r}"
+        if lp_explicit
+        else "target default benchmarks/link-preflight.yaml"
+    )
+    lp_raw_ref = req["link_preflight_config"] if lp_explicit else "benchmarks/link-preflight.yaml"
+    lp_data, lp_err = load_yaml_file(lp_path)
+    if lp_err:
+        errors.append({
+            "role": "link_preflight_config",
+            "raw": lp_raw_ref,
+            "source": lp_src,
+            "message": lp_err,
+        })
+    elif not isinstance(lp_data.get("arms"), dict) or not lp_data.get("arms"):
+        errors.append({
+            "role": "link_preflight_config",
+            "raw": lp_raw_ref,
+            "source": lp_src,
+            "message": f"invalid link-preflight config {lp_path!r}: `arms` must be a non-empty mapping",
+        })
+        lp_data = None
 selected_arms = {}
 if lp_data and isinstance(lp_data.get("arms"), dict):
     all_arms = lp_data["arms"]
@@ -510,7 +536,14 @@ if req.get("profile"):
         found_profile = None
         found_source = None
         local_profiles_yaml = os.path.normpath(os.path.join(workdir, "benchmarks", "profiles.yaml"))
-        local_prof_data = load_yaml_if_possible(local_profiles_yaml)
+        local_prof_data, local_prof_err = load_yaml_file(local_profiles_yaml)
+        if local_prof_err:
+            errors.append({
+                "role": "profile",
+                "raw": prof_raw,
+                "source": f"--profile {prof_raw!r} (target benchmarks/profiles.yaml)",
+                "message": local_prof_err,
+            })
         if local_prof_data and isinstance(local_prof_data.get("profiles"), list):
             for entry in local_prof_data["profiles"]:
                 if isinstance(entry, dict) and entry.get("name") == prof_raw:
@@ -683,6 +716,27 @@ def _ssh_prefix(spec: JobSpec) -> list[str]:
     return prefix
 
 
+def _bash_expand_expr(raw: str) -> str:
+    """Turn a target path template into a bash expression expanding only leading ``~`` and ``$VAR``."""
+    parts: list[str] = []
+    text = raw
+    if text == "~":
+        return '"${HOME:-}"'
+    if text.startswith("~/"):
+        parts.append('"${HOME:-}"')
+        text = text[1:]
+    pos = 0
+    for m in _BASH_VAR_RE.finditer(text):
+        if m.start() > pos:
+            parts.append(shlex.quote(text[pos:m.start()]))
+        var = m.group(1) or m.group(2)
+        parts.append(f'"${{{var}:-}}"')
+        pos = m.end()
+    if pos < len(text):
+        parts.append(shlex.quote(text[pos:]))
+    return "".join(parts) if parts else "''"
+
+
 def _remote_shell_cmd(spec: JobSpec, script: str) -> list[str]:
     if spec.host:
         return [*_ssh_prefix(spec), f"bash -lc {shlex.quote(script)}"]
@@ -734,8 +788,22 @@ def resolve_target_paths(
     }
     req_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
     code_b64 = base64.b64encode(_REMOTE_RESOLVE_SCRIPT.encode("utf-8")).decode("ascii")
+    py_expr = _bash_expand_expr(spec.python or "python3")
+    wd_expr = _bash_expand_expr(effective_workdir) if effective_workdir else "''"
     remote_cmd = (
-        "__ctk_py=$(command -v python3 || command -v python || true); "
+        f"__ctk_req_py={py_expr}; "
+        f"__ctk_wd={wd_expr}; "
+        '__ctk_py=""; '
+        'if [ -n "$__ctk_req_py" ]; then '
+        'case "$__ctk_req_py" in '
+        '*/*) '
+        'if [ "${__ctk_req_py#/}" = "$__ctk_req_py" ] && [ -n "$__ctk_wd" ]; then '
+        '__ctk_cand="$__ctk_wd/$__ctk_req_py"; '
+        'else __ctk_cand="$__ctk_req_py"; fi; '
+        'if [ -x "$__ctk_cand" ] && [ ! -d "$__ctk_cand" ]; then __ctk_py="$__ctk_cand"; fi ;; '
+        '*) __ctk_py=$(command -v "$__ctk_req_py" 2>/dev/null || true) ;; '
+        "esac; fi; "
+        'if [ -z "$__ctk_py" ]; then __ctk_py=$(command -v python3 || command -v python || true); fi; '
         'if [ -z "$__ctk_py" ]; then '
         'echo "ERROR: no python3 or python found on target PATH for path resolution" >&2; exit 127; '
         "fi; "
@@ -832,6 +900,33 @@ def _extract_link_failures(text: str) -> list[str]:
     return []
 
 
+def _job_export_env(spec: JobSpec, resolved: dict[str, Any] | None) -> dict[str, str]:
+    """Build the canonical environment overrides shared by link preflight and ``sbatch --export``."""
+    toolkit_root = (resolved or {}).get("toolkit_root") if resolved else spec.toolkit_root
+    mkl_root = (resolved or {}).get("mkl_root") if resolved else spec.mkl_root
+    ld_dirs = list((resolved or {}).get("ld_library_path") or []) if resolved else list(spec.ld_library_path)
+    env_overrides = dict((resolved or {}).get("env_overrides") or {}) if resolved else dict(spec.env)
+
+    export_kv: dict[str, str] = {}
+    if toolkit_root:
+        if "PYTHONPATH" in env_overrides and env_overrides["PYTHONPATH"]:
+            py_parts = list(dict.fromkeys([toolkit_root, *[p for p in env_overrides["PYTHONPATH"].split(":") if p]]))
+            export_kv["PYTHONPATH"] = ":".join(py_parts)
+        else:
+            export_kv["PYTHONPATH"] = toolkit_root
+    if mkl_root and "MKLROOT" not in env_overrides:
+        export_kv["MKLROOT"] = mkl_root
+    if ld_dirs:
+        export_kv["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(ld_dirs))
+    for k, v in env_overrides.items():
+        if k == "LD_LIBRARY_PATH" and ld_dirs:
+            continue
+        if k == "PYTHONPATH" and toolkit_root:
+            continue
+        export_kv[k] = v
+    return export_kv
+
+
 def run_remote_link_preflight(
     spec: JobSpec,
     resolved: dict[str, Any],
@@ -853,24 +948,10 @@ def run_remote_link_preflight(
     entries: list[ResolvedPath] = resolved.get("entries") or []
     py_entry = next((e for e in entries if e.role == "python"), None)
     python_bin = py_entry.path if py_entry else spec.python
-    toolkit_root = resolved.get("toolkit_root")
     workdir = resolved.get("workdir")
-    mkl_root = resolved.get("mkl_root")
-    ld_dirs = list(resolved.get("ld_library_path") or [])
-    env_overrides = dict(resolved.get("env_overrides") or {})
 
-    export_parts: list[str] = []
-    for k, v in env_overrides.items():
-        if k == "LD_LIBRARY_PATH" and ld_dirs:
-            continue
-        export_parts.append(f"export {k}={shlex.quote(v)}")
-    if mkl_root and "MKLROOT" not in env_overrides:
-        export_parts.append(f"export MKLROOT={shlex.quote(mkl_root)}")
-    if ld_dirs:
-        joined = ":".join(dict.fromkeys(ld_dirs))
-        export_parts.append(f'export LD_LIBRARY_PATH={shlex.quote(joined)}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"')
-    if toolkit_root:
-        export_parts.append(f'export PYTHONPATH={shlex.quote(toolkit_root)}"${{PYTHONPATH:+:$PYTHONPATH}}"')
+    export_kv = _job_export_env(spec, resolved)
+    export_parts = [f"export {k}={shlex.quote(v)}" for k, v in export_kv.items()]
 
     argv = [python_bin, "-m", "campaign_toolkit.link_preflight", "--config", lp_config]
     arms = list(spec.arms)
@@ -919,10 +1000,6 @@ def build_sbatch_argv(
 
     entries: list[ResolvedPath] = (resolved or {}).get("entries") or []
     workdir = (resolved or {}).get("workdir") if resolved else spec.workdir
-    toolkit_root = (resolved or {}).get("toolkit_root") if resolved else spec.toolkit_root
-    mkl_root = (resolved or {}).get("mkl_root") if resolved else spec.mkl_root
-    ld_dirs = list((resolved or {}).get("ld_library_path") or []) if resolved else list(spec.ld_library_path)
-    env_overrides = dict((resolved or {}).get("env_overrides") or {}) if resolved else dict(spec.env)
     script_entry = next((e for e in entries if e.role == "script"), None)
     script_path = script_entry.path if script_entry else spec.script
 
@@ -953,17 +1030,7 @@ def build_sbatch_argv(
     if spec.error:
         argv.append(f"--error={spec.error}")
 
-    export_kv: dict[str, str] = {}
-    if toolkit_root and "PYTHONPATH" not in env_overrides:
-        export_kv["PYTHONPATH"] = toolkit_root
-    if spec.mkl_root and mkl_root and "MKLROOT" not in env_overrides:
-        export_kv["MKLROOT"] = mkl_root
-    if ld_dirs:
-        export_kv["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(ld_dirs))
-    for k, v in env_overrides.items():
-        if k == "LD_LIBRARY_PATH" and ld_dirs:
-            continue
-        export_kv[k] = v
+    export_kv = _job_export_env(spec, resolved)
 
     for k, v in export_kv.items():
         if "," in v:
@@ -1098,7 +1165,7 @@ def run_submit(
             if resolved_workdir
             else sbatch_line
         )
-        cmd = [*_ssh_prefix(spec), remote_cmd]
+        cmd = _remote_shell_cmd(spec, remote_cmd)
     else:
         cmd = list(sbatch_argv)
     res = sbatch_runner(cmd)
@@ -1258,7 +1325,7 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
     env_list: list[tuple[str, str]] = []
     cfg_env = cfg.get("env")
     if isinstance(cfg_env, dict):
-        env_list.extend((str(k), str(v)) for k, v in cfg_env.items())
+        env_list.extend(_parse_env_pairs([f"{k}={v}" for k, v in cfg_env.items()]))
     elif isinstance(cfg_env, list):
         env_list.extend(_parse_env_pairs([str(x) for x in cfg_env]))
     elif cfg_env is not None:
