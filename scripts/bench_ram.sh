@@ -106,12 +106,17 @@ done
 CONFIG_JSON=$("$PYTHON_BIN" -m campaign_toolkit.quiet_cell resolve-config "${resolve_args[@]}")
 RAM_ROOT=$("$PYTHON_BIN" -c 'import json, sys; print(json.loads(sys.argv[1])["ram_root"])' "$CONFIG_JSON")
 MAX_BYTES=$("$PYTHON_BIN" -c 'import json, sys; print(json.loads(sys.argv[1])["max_bytes"])' "$CONFIG_JSON")
+UNITS_RAW=$("$PYTHON_BIN" -c 'import json, sys
+for u in json.loads(sys.argv[1])["units"]:
+    print(u)' "$CONFIG_JSON")
 UNITS=()
 while IFS= read -r unit_line; do
     [[ -n "$unit_line" ]] && UNITS+=("$unit_line")
-done < <("$PYTHON_BIN" -c 'import json, sys
-for u in json.loads(sys.argv[1])["units"]:
-    print(u)' "$CONFIG_JSON")
+done <<< "$UNITS_RAW"
+if [[ ${#UNITS[@]} -eq 0 ]]; then
+    echo "ERROR: bench_ram.sh: resolved unit list is empty" >&2
+    exit 2
+fi
 
 if [[ "$THREADS_SET" -eq 1 ]]; then
     threads_has_16t=""
@@ -532,11 +537,30 @@ restored_ok = sys.argv[5] == "1"
 cmd_rc = int(sys.argv[6])
 outer_outcome = sys.argv[7]
 
-def finalize(rec):
+def finalize(rec, source):
+    if not isinstance(rec, dict):
+        print(
+            f"ERROR: bench_ram.sh: {source}: quiet_cell record must be a mapping, "
+            f"got {type(rec).__name__}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if "ram_stage" in rec:
+        ram_stage = rec["ram_stage"]
+        if not isinstance(ram_stage, dict):
+            print(
+                f"ERROR: bench_ram.sh: {source}: 'ram_stage' must be a mapping, "
+                f"got {type(ram_stage).__name__}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+    else:
+        ram_stage = {}
+        rec["ram_stage"] = ram_stage
     rec["services"] = services
     rec["services_requested"] = True
     rec["restored_ok"] = restored_ok
-    rec.setdefault("ram_stage", {})["cleaned"] = cleaned
+    ram_stage["cleaned"] = cleaned
     if cmd_rc != 0:
         rec["cell_exit_code"] = cmd_rc
         rec["accepted"] = False
@@ -552,13 +576,13 @@ def finalize(rec):
 qpath = run_dir / "quiet.json"
 if qpath.is_file():
     rec = json.loads(qpath.read_text())
-    finalize(rec)
+    finalize(rec, str(qpath))
     qpath.write_text(json.dumps(rec, indent=2) + "\n")
 mpath = run_dir / "run.yaml"
 if mpath.is_file():
     manifest = yaml.safe_load(mpath.read_text())
     if isinstance(manifest, dict) and isinstance(manifest.get("quiet_cell"), dict):
-        finalize(manifest["quiet_cell"])
+        finalize(manifest["quiet_cell"], f"{mpath}: quiet_cell")
         mpath.write_text(yaml.safe_dump(manifest, sort_keys=False))
         if croot and (run_dir / "report.md").is_file():
             subprocess.run(

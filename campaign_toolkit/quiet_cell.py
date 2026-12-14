@@ -1106,22 +1106,31 @@ def verify_restored_state(
             else:
                 problems.append(f"recorded RAM stage directory still exists: {rec_stage_path}")
 
-    unit_list: tuple[str, ...]
-    if units:
-        unit_list = validate_units(units)
-    elif record is not None and isinstance(record.get("services"), list) and record.get("services"):
-        recorded_units = [
-            s["unit"]
-            for s in record["services"]
-            if isinstance(s, dict) and str(s.get("unit") or "").strip()
-        ]
-        unit_list = (
-            validate_units(recorded_units)
-            if recorded_units
-            else resolve_units(None, profile=loaded_profile, env=source_env)
-        )
-    else:
-        unit_list = resolve_units(None, profile=loaded_profile, env=source_env)
+    unit_list: tuple[str, ...] = ()
+    try:
+        if units:
+            unit_list = validate_units(units)
+        elif record is not None and isinstance(record.get("services"), list) and record.get("services"):
+            recorded_units = [
+                s["unit"]
+                for s in record["services"]
+                if isinstance(s, dict) and str(s.get("unit") or "").strip()
+            ]
+            if recorded_units:
+                try:
+                    unit_list = validate_units(recorded_units)
+                except ValueError as exc:
+                    problems.append(str(exc))
+                    unit_list = tuple(dict.fromkeys(
+                        u for u in (str(raw).strip() for raw in recorded_units)
+                        if u and u.lower() not in FORBIDDEN_SYSTEM_UNITS
+                    ))
+            else:
+                unit_list = resolve_units(None, profile=loaded_profile, env=source_env)
+        else:
+            unit_list = resolve_units(None, profile=loaded_profile, env=source_env)
+    except ValueError as exc:
+        problems.append(str(exc))
 
     unit_checks: list[dict] = []
     for unit in unit_list:
