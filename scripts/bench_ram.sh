@@ -15,6 +15,7 @@
 #   --threads LIST        Thread list (e.g. 1,4,8,16); implies --quiet-services if 16 present
 #   --unit UNIT           Override user unit list (repeatable; containerd/tailscaled forbidden)
 #   --systemctl PATH      Override systemctl binary (offline tests)
+#   --kache PATH          Override kache CLI binary (offline tests; clears unmanaged kache lock)
 #   --python PATH         Override python3 interpreter (offline tests)
 #
 # Invariants:
@@ -34,6 +35,15 @@ set -euo pipefail
 TOOLKIT_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PYTHON_BIN=${BENCH_RAM_PYTHON:-python3}
 SYSTEMCTL_BIN=${BENCH_RAM_SYSTEMCTL:-systemctl}
+KACHE_BIN=""
+KACHE_EXPLICIT=0
+if [[ "${CAMPAIGN_QUIET_KACHE_BIN+x}" == "x" ]]; then
+    KACHE_BIN=$CAMPAIGN_QUIET_KACHE_BIN
+    KACHE_EXPLICIT=1
+elif [[ "${BENCH_RAM_KACHE+x}" == "x" ]]; then
+    KACHE_BIN=$BENCH_RAM_KACHE
+    KACHE_EXPLICIT=1
+fi
 PROFILE_SPEC=${CAMPAIGN_QUIET_PROFILE:-}
 JOB_ID=${CAMPAIGN_BENCH_RAM_JOB_ID:-${SLURM_JOB_ID:-}}
 RAM_ROOT=${CAMPAIGN_BENCH_RAM_ROOT:-}
@@ -65,10 +75,11 @@ while [[ $# -gt 0 ]]; do
             ;;
         --unit) UNITS+=("${2:?--unit requires a value}"); shift 2 ;;
         --systemctl) SYSTEMCTL_BIN=${2:?--systemctl requires a value}; shift 2 ;;
+        --kache) KACHE_BIN=${2:?--kache requires a value}; KACHE_EXPLICIT=1; shift 2 ;;
         --python) PYTHON_BIN=${2:?--python requires a value}; shift 2 ;;
         --) shift; break ;;
         -h|--help)
-            sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+            sed -n '2,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -81,6 +92,16 @@ done
 if [[ $# -eq 0 ]]; then
     echo "ERROR: bench_ram.sh: COMMAND is required after --" >&2
     exit 2
+fi
+
+if [[ "$KACHE_EXPLICIT" -eq 0 && "$SYSTEMCTL_BIN" == "systemctl" ]]; then
+    if KACHE_BIN=$(command -v kache 2>/dev/null); then
+        :
+    elif [[ -x "${HOME:-}/.local/bin/kache" ]]; then
+        KACHE_BIN="${HOME}/.local/bin/kache"
+    else
+        KACHE_BIN=""
+    fi
 fi
 
 export PYTHONPATH="${TOOLKIT_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
@@ -182,16 +203,17 @@ _init_service_arrays() {
 }
 
 _ensure_user_systemd_env() {
-    if [[ -z "${XDG_RUNTIME_DIR:-}" ]]; then
-        local uid runtime_dir
+    local runtime_dir="${XDG_RUNTIME_DIR:-}"
+    if [[ -z "$runtime_dir" ]]; then
+        local uid
         uid=$(id -u)
-        runtime_dir="/run/user/$uid"
-        if [[ -d "$runtime_dir" ]]; then
+        if [[ -d "/run/user/$uid" ]]; then
+            runtime_dir="/run/user/$uid"
             export XDG_RUNTIME_DIR="$runtime_dir"
-            if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -e "$runtime_dir/bus" ]]; then
-                export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus"
-            fi
         fi
+    fi
+    if [[ -n "$runtime_dir" && -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -e "$runtime_dir/bus" ]]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime_dir/bus"
     fi
 }
 
@@ -208,20 +230,103 @@ _run_systemctl_user() {
     SYSTEMCTL_LAST_OUT=$out
 }
 
+_is_transient_active_state() {
+    case "${1:-}" in
+        activating|reloading|refreshing) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 _query_systemctl_active() {
     local unit=$1
-    local out rc=0 state=""
+    local out="" err="" err_file="" rc=0 state=""
     _ensure_user_systemd_env
-    if out=$("$SYSTEMCTL_BIN" --user is-active "$unit" 2>&1); then
+    if [[ -d "${STAGE_TMP:-}" ]]; then
+        err_file=$(mktemp "${STAGE_TMP}/quiet-ctl.XXXXXX")
+    else
+        err_file=$(mktemp "${TMPDIR:-/tmp}/quiet-ctl.XXXXXX" 2>/dev/null || mktemp /tmp/quiet-ctl.XXXXXX)
+    fi
+    if out=$("$SYSTEMCTL_BIN" --user is-active "$unit" 2>"$err_file"); then
         rc=0
     else
         rc=$?
     fi
+    err=$(cat "$err_file" 2>/dev/null || true)
+    rm -f "$err_file"
     state=$(printf '%s\n' "$out" | awk 'NF { print tolower($1); exit }')
     [[ -z "$state" ]] && state="unknown"
     SYSTEMCTL_ACTIVE_RC=$rc
     SYSTEMCTL_ACTIVE_STATE=$state
-    SYSTEMCTL_ACTIVE_OUT=$out
+    if [[ -n "$err" ]]; then
+        SYSTEMCTL_ACTIVE_OUT="$err"
+    else
+        SYSTEMCTL_ACTIVE_OUT="$out"
+    fi
+}
+
+_wait_systemctl_active() {
+    local unit=$1
+    _query_systemctl_active "$unit"
+    if [[ "$SYSTEMCTL_ACTIVE_RC" -eq 0 && "$SYSTEMCTL_ACTIVE_STATE" == "active" ]]; then
+        return 0
+    fi
+    if ! _is_transient_active_state "$SYSTEMCTL_ACTIVE_STATE"; then
+        return 0
+    fi
+    local wait_s=${CAMPAIGN_QUIET_RESTORE_WAIT_S:-10}
+    local poll_s=${CAMPAIGN_QUIET_RESTORE_POLL_S:-0.25}
+    local max_polls
+    max_polls=$("$PYTHON_BIN" -c '
+import math, sys
+try:
+    wait_s = float(sys.argv[1])
+    poll_s = float(sys.argv[2])
+except ValueError:
+    wait_s, poll_s = 10.0, 0.25
+if not math.isfinite(wait_s):
+    wait_s = 10.0
+if not math.isfinite(poll_s) or poll_s <= 0:
+    poll_s = 0.25
+poll_s = max(0.01, poll_s)
+if wait_s <= 0:
+    print(0)
+else:
+    print(max(1, int(math.ceil(wait_s / poll_s))))
+' "$wait_s" "$poll_s")
+    local attempt=0
+    while [[ "$attempt" -lt "$max_polls" && "$CANCEL_RC" -eq 0 ]] && _is_transient_active_state "$SYSTEMCTL_ACTIVE_STATE"; do
+        sleep "$poll_s"
+        _query_systemctl_active "$unit"
+        attempt=$((attempt + 1))
+    done
+}
+
+_has_kache_bin() {
+    [[ -n "${KACHE_BIN:-}" ]] || return 1
+    [[ -x "$KACHE_BIN" ]] || command -v "$KACHE_BIN" >/dev/null 2>&1
+}
+
+_kache_daemon_running() {
+    _has_kache_bin || return 1
+    local out=""
+    if ! out=$("$KACHE_BIN" daemon status --json 2>/dev/null); then
+        return 1
+    fi
+    "$PYTHON_BIN" -c '
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(1)
+sys.exit(0 if isinstance(data, dict) and data.get("daemon_running") is True else 1)
+' "$out"
+}
+
+_stop_unmanaged_kache_daemon() {
+    _has_kache_bin || return 0
+    if _kache_daemon_running; then
+        "$KACHE_BIN" daemon stop >/dev/null 2>&1 || true
+    fi
 }
 
 _stop_user_services() {
@@ -232,6 +337,9 @@ _stop_user_services() {
         unit=${UNITS[$i]}
         _run_systemctl_user stop "$unit"
         if [[ "$SYSTEMCTL_LAST_RC" -eq 0 ]]; then
+            if [[ "$unit" == "kache.service" ]]; then
+                _stop_unmanaged_kache_daemon
+            fi
             STOP_STATUSES[$i]="stopped"
             STOP_ERRORS[$i]=""
         else
@@ -259,10 +367,31 @@ _restore_user_services() {
     local i unit start_rc start_out
     for (( i = 0; i < ${#UNITS[@]}; i++ )); do
         unit=${UNITS[$i]}
+        if [[ "$unit" == "kache.service" ]] && _kache_daemon_running; then
+            _query_systemctl_active "$unit"
+            if [[ "$SYSTEMCTL_ACTIVE_RC" -ne 0 || "$SYSTEMCTL_ACTIVE_STATE" != "active" ]]; then
+                "$KACHE_BIN" daemon stop >/dev/null 2>&1 || true
+            fi
+        fi
         _run_systemctl_user start "$unit"
         start_rc=$SYSTEMCTL_LAST_RC
         start_out=$SYSTEMCTL_LAST_OUT
-        _query_systemctl_active "$unit"
+        if [[ "$start_rc" -eq 0 ]]; then
+            _wait_systemctl_active "$unit"
+        else
+            _query_systemctl_active "$unit"
+        fi
+        if [[ "$unit" == "kache.service" && "$start_rc" -eq 0 && "$SYSTEMCTL_ACTIVE_STATE" == "inactive" ]] && _kache_daemon_running; then
+            "$KACHE_BIN" daemon stop >/dev/null 2>&1 || true
+            _run_systemctl_user start "$unit"
+            start_rc=$SYSTEMCTL_LAST_RC
+            start_out=$SYSTEMCTL_LAST_OUT
+            if [[ "$start_rc" -eq 0 ]]; then
+                _wait_systemctl_active "$unit"
+            else
+                _query_systemctl_active "$unit"
+            fi
+        fi
         POST_STATES[$i]="$SYSTEMCTL_ACTIVE_STATE"
         if [[ "$start_rc" -eq 0 && "$SYSTEMCTL_ACTIVE_RC" -eq 0 && "$SYSTEMCTL_ACTIVE_STATE" == "active" ]]; then
             RESTORE_STATUSES[$i]="restored"
@@ -518,12 +647,15 @@ fi
 services_json=$(_build_services_json)
 
 # If an inner record_run.py registered run directories, update their quiet.json/run.yaml/report.md with final restore state.
+PUBLISH_RC=0
 if [[ "$QUIET_SERVICES" -eq 1 && ${#REGISTERED_RUN_DIRS[@]} -gt 0 ]]; then
     for entry in "${REGISTERED_RUN_DIRS[@]}"; do
-        IFS=$'\t' read -r croot rdir <<< "$entry"
+        want_publish="0"
+        IFS=$'\t' read -r croot rdir want_publish <<< "$entry"
         if [[ -z "${rdir:-}" ]]; then
             rdir="$croot"
             croot=""
+            want_publish="0"
         fi
         [[ -n "$rdir" && -d "$rdir" ]] || continue
         "$PYTHON_BIN" - "$rdir" "$services_json" "$croot" "$STAGE_CLEANED" "$RESTORED_OK" "$cmd_rc" "$cell_outcome" <<'PY'
@@ -591,6 +723,11 @@ if mpath.is_file():
                 check=False,
             )
 PY
+        if [[ -n "$croot" && "${want_publish:-0}" == "1" && "$ACCEPTED" -eq 1 && "$RESTORED_OK" -eq 1 && "$STAGE_CLEANED" -eq 1 ]]; then
+            if ! CAMPAIGN_ROOT="$croot" "$PYTHON_BIN" -m campaign_toolkit.publish_report "$rdir"; then
+                PUBLISH_RC=1
+            fi
+        fi
     done
 fi
 
@@ -607,6 +744,9 @@ fi
 if [[ "$STAGE_CLEANED" -eq 0 ]]; then
     echo "ERROR: bench_ram.sh: RAM stage $STAGE_ROOT could not be removed" >&2
     exit 3
+fi
+if [[ "$PUBLISH_RC" -ne 0 ]]; then
+    exit "$PUBLISH_RC"
 fi
 
 exit 0

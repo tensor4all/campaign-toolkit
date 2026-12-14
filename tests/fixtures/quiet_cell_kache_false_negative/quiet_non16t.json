@@ -1,0 +1,18 @@
+{
+  "job_id": "481517",
+  "accepted": true,
+  "cell_exit_code": 0,
+  "cell_outcome": "accepted",
+  "ram_stage": {
+    "enabled": true,
+    "ram_root": "/bench-ram",
+    "stage_dir": "/bench-ram/fixture-issue-149-non16t",
+    "max_bytes": 8589934592,
+    "peak_bytes": 512,
+    "copied_to": "data/results/evo2-zen5-16c/suite/run-8t",
+    "cleaned": true
+  },
+  "services_requested": false,
+  "restored_ok": true,
+  "services": []
+}

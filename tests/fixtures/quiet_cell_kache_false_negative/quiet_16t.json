@@ -1,0 +1,39 @@
+{
+  "job_id": "481516",
+  "accepted": true,
+  "cell_exit_code": 0,
+  "cell_outcome": "accepted",
+  "ram_stage": {
+    "enabled": true,
+    "ram_root": "/bench-ram",
+    "stage_dir": "/bench-ram/fixture-issue-149-16t",
+    "max_bytes": 8589934592,
+    "peak_bytes": 4096,
+    "copied_to": "data/results/evo2-zen5-16c/suite/run-16t",
+    "cleaned": true
+  },
+  "services_requested": true,
+  "restored_ok": true,
+  "services": [
+    {
+      "unit": "kache.service",
+      "scope": "user",
+      "stop_status": "stopped",
+      "stop_error": null,
+      "restore_status": "restored",
+      "restore_error": null,
+      "post_state": "active",
+      "restore_verified": true
+    },
+    {
+      "unit": "docker.service",
+      "scope": "user",
+      "stop_status": "stopped",
+      "stop_error": null,
+      "restore_status": "restored",
+      "restore_error": null,
+      "post_state": "active",
+      "restore_verified": true
+    }
+  ]
+}

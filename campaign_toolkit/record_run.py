@@ -1986,9 +1986,16 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         manifest["quiet_cell"] = quiet_record
         quiet_cell.write_sidecar(run_dir, quiet_record)
         manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False))
+    defer_outer_publish = bool(
+        quiet_session is not None
+        and outer_services
+        and os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE")
+    )
+    want_publish = not (args.no_publish or args.allow_local_commits)
     if quiet_session is not None and os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE"):
         with open(os.environ["CAMPAIGN_QUIET_RUN_DIRS_FILE"], "a") as handle:
-            handle.write(f"{d.root}\t{dest_run_dir}\n")
+            publish_flag = "1" if (defer_outer_publish and want_publish) else "0"
+            handle.write(f"{d.root}\t{dest_run_dir}\t{publish_flag}\n")
     validate_args = [str(manifest_path)] + (['--allow-pre-release'] if args.pre_release else [])
     v = descriptor.run_module("validate_run", validate_args, root=d.root, capture=True)
     print(v.stdout + v.stderr, file=sys.stderr)
@@ -2007,7 +2014,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         # or failed to verify quiet-cell service restoration is not published and does not exit 0.
         lock.close()
         return 1
-    if not (args.no_publish or args.allow_local_commits):
+    if want_publish and not defer_outer_publish:
         code = descriptor.run_module("publish_report", [str(run_dir)], root=d.root).returncode
     lock.close()
     return code
