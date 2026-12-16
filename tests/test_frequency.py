@@ -631,6 +631,20 @@ class FrequencyTest(unittest.TestCase):
         (run_dir / "run.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
         self.assertEqual(publish_report.main([str(run_dir)], root=camp), 0)
 
+        # Legacy manifests use ok:false for the same measured floor miss. Publication must
+        # honor that explicit failure without changing the modern recorder's warning-only path.
+        freq["ok"] = False
+        (run_dir / "run.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
+        with self.assertRaises(SystemExit) as refused:
+            publish_report.publish(run_dir)
+        message = str(refused.exception)
+        self.assertIn("threads.frequency.ok is false", message)
+        self.assertIn("min_freq_khz", message)
+        self.assertIn("2000000 kHz, below the", message)
+        self.assertIn("Nothing published", message)
+        freq["ok"] = True
+        (run_dir / "run.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
+
         # Also verify standalone `campaign-quiet-cell run --dest <dest>` copies staged outputs
         # and propagates frequency_below_floor + min/median + offending cell/round into <dest>/quiet.json.
         dest_dir = self.root / "dest-copy"
