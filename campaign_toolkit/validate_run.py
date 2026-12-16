@@ -13,7 +13,7 @@ import pathlib
 import subprocess
 import sys
 
-from . import descriptor, diagnostics, frequency, jsonschema_lite, quiet_cell
+from . import descriptor, diagnostics, frequency, hostinfo, jsonschema_lite, quiet_cell
 from .campaign import (canonical_engines, collector_engines, collector_of_engines, engines_for_arm,
                        find_suite, load, populations, same_populations, threads_for,
                        vendor_engines, vendor_of_engines)
@@ -271,6 +271,21 @@ def check_commit(identity, info, errors):
                   f"checkout ({tried})")
 
 
+def cpu_ids(text):
+    """The CPU ids a list names, however it is written: `0-2, 4-6`, `0-2,4-6` and `20-16` all read as
+    sets, whitespace around a part ignored. A declaration interleaved over NUMA nodes is neither
+    ascending nor contiguous, and the recorded side is its range-compressed form, so the two sides of
+    the `matches_declaration` check are sets of CPUs, never strings (#172 follow-up)."""
+    ids = set()
+    for part in str(text).replace("\t", " ").split(","):
+        low, _, high = part.strip().partition("-")
+        if not low:
+            continue
+        low, high = int(low), int(high.strip() or low)
+        ids.update(range(min(low, high), max(low, high) + 1))
+    return ids
+
+
 def allocation_errors(manifest):
     """`threads.allocation` is the evidence for a row's CPU set, so it has to agree with the rest of the
     manifest and with itself (#172): one record per measured thread count, declaring the set
@@ -291,9 +306,18 @@ def allocation_errors(manifest):
         elif row["declared"] != threads["cpu_sets"][key]:
             errors.append(f"threads.allocation.rows[{key}].declared {row['declared']!r} is not "
                           f"threads.cpu_sets[{key}] {threads['cpu_sets'][key]!r}")
-        if row["matches_declaration"] and row["recorded"] != row["declared"]:
-            errors.append(f"threads.allocation.rows[{key}] says it matches its declaration but "
-                          f"recorded {row['recorded']!r}, declared {row['declared']!r}")
+        if row["matches_declaration"]:
+            try:
+                declared, recorded = cpu_ids(row["declared"]), cpu_ids(row["recorded"] or "")
+            except ValueError:
+                errors.append(f"threads.allocation.rows[{key}] carries a CPU list that is not a list of "
+                              f"CPU ids: recorded {row['recorded']!r}, declared {row['declared']!r}")
+                continue
+            if declared != recorded:
+                errors.append(f"threads.allocation.rows[{key}] says it matches its declaration but "
+                              f"recorded {row['recorded']!r}, declared {row['declared']!r} "
+                              f"(missing {hostinfo.format_cpu_list(declared - recorded) or 'none'}, "
+                              f"unexpected {hostinfo.format_cpu_list(recorded - declared) or 'none'})")
         if not row["matches_declaration"] and not row["problems"]:
             errors.append(f"threads.allocation.rows[{key}] differs from its declaration and lists no problem")
     required = record.get("required_placement")
