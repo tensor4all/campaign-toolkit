@@ -62,8 +62,9 @@ def publish(run_dir):
                      f"{key}T: {p}" for key, row in allocation["rows"].items() for p in row["problems"]))
     frequency = (manifest["threads"] or {}).get("frequency")
     if frequency:
+        rows = frequency.get("rows") or {}
         unmeasured_rows = [
-            (key, row) for key, row in (frequency.get("rows") or {}).items()
+            (key, row) for key, row in rows.items()
             if row.get("status") == "unmeasured"
             or any(cell.get("status") == "unmeasured" for cell in (row.get("cell_measurements") or ()))
         ]
@@ -72,6 +73,14 @@ def publish(run_dir):
                      f"(threads.frequency.ok is false; min_freq_khz cannot be checked). "
                      f"Nothing published:\n  " + "\n  ".join(
                          f"{key}T: {p}" for key, row in unmeasured_rows for p in row["problems"]))
+        # Legacy recorders also set ok=false for a measured floor miss.
+        if frequency.get("ok") is False:
+            problems = [f"{key}T: {p}" for key, row in rows.items()
+                        for p in (row.get("problems") or ())]
+            detail = ":\n  " + "\n  ".join(problems) if problems else ""
+            sys.exit(f"ERROR: {run_dir}/run.yaml records a row that cannot show it held the "
+                     f"profile's min_freq_khz (threads.frequency.ok is false). "
+                     f"Nothing published{detail}")
     verification = manifest.get("verification") or {}
     if verification.get("ok") is False or verification.get("status") == "failed":
         failed = [f"{cell.get('cell', '?')}: {', '.join(cell.get('problems') or ['failed'])}"
