@@ -2304,6 +2304,73 @@ class AllocationJudgeTest(unittest.TestCase):
                              ('0-3,8', 'Cpus_allowed_list of /proc/self/status'))
 
 
+class AllocationManifestCheckTest(unittest.TestCase):
+    """validate_run.allocation_errors: `matches_declaration` compares CPU sets, not strings (#172).
+
+    ohtaka-fat interleaves its rows over the nodes (CPU k on node k mod 4), so a declaration is
+    neither ascending nor contiguous while the recorded side is its range-compressed form. The two
+    sides of a row that reports matching really are the same set.
+    """
+
+    # The three rows job 3257241 wrote: declared as the suite interleaves them, recorded as the
+    # harness prints its Cpus_allowed_list. Fixed strings, not built here, because these are the
+    # exact values that were refused.
+    INTERLEAVED = (
+        (16, '0,4,8,12,16,20,1,5,9,13,17,2,6,10,14,18', '0-2,4-6,8-10,12-14,16-18,20'),
+        (32, '0,4,8,12,16,20,24,28,1,5,9,13,17,21,25,29,2,6,10,14,18,22,26,30,3,7,11,15,19,23,27,31',
+         '0-31'),
+        (64, '0,4,8,12,16,20,24,28,32,36,40,44,48,52,56,60,1,5,9,13,17,21,25,29,33,37,41,45,49,53,57,61,'
+             '2,6,10,14,18,22,26,30,34,38,42,46,50,54,58,62,3,7,11,15,19,23,27,31,35,39,43,47,51,55,59,63',
+         '0-63'),
+    )
+
+    def manifest(self, rows, recorded=None):
+        """A manifest carrying only what allocation_errors reads; `recorded` overrides a row's set."""
+        recorded = recorded or {}
+        return {'threads': {
+            'counts': [threads for threads, _, _ in rows],
+            'cpu_sets': {str(threads): declared for threads, declared, _ in rows},
+            'allocation': {
+                'ok': True,
+                'rows': {str(threads): {
+                    'placement': 'allocated', 'declared': declared,
+                    'recorded': recorded.get(threads, recording),
+                    'matches_declaration': True, 'cells': 3, 'problems': []}
+                    for threads, declared, recording in rows},
+            }}}
+
+    def test_the_three_interleaved_rows_validate(self):
+        self.assertEqual(validate_run.allocation_errors(self.manifest(self.INTERLEAVED)), [])
+
+    def test_a_recorded_set_missing_one_cpu_fails_and_names_it(self):
+        errors = validate_run.allocation_errors(
+            self.manifest(self.INTERLEAVED[:1], recorded={16: '0-2,4-6,8-10,12-14,16-17,20'}))
+        self.assertEqual(len(errors), 1)
+        self.assertIn('missing 18', errors[0])
+        self.assertIn('unexpected none', errors[0])
+
+    def test_a_recorded_set_with_one_cpu_too_many_fails_and_names_it(self):
+        errors = validate_run.allocation_errors(
+            self.manifest(self.INTERLEAVED[:1], recorded={16: '0-2,4-6,8-10,12-14,16-19,20'}))
+        self.assertEqual(len(errors), 1)
+        self.assertIn('missing none', errors[0])
+        self.assertIn('unexpected 19', errors[0])
+
+    def test_a_reversed_range_and_another_order_are_the_same_set(self):
+        rows = ((16, '0-2,4-6,8-10,12-14,16-18,20', ' 20,18-16,14-12, 10-8,6-4,2-0'))
+        self.assertEqual(validate_run.allocation_errors(self.manifest((rows,))), [])
+
+    def test_a_different_cpu_set_still_fails(self):
+        rows = ((16, '0-2,4-6', '0-2,4-7'),)
+        errors = validate_run.allocation_errors(self.manifest(rows))
+        self.assertEqual(len(errors), 1)
+        self.assertIn('unexpected 7', errors[0])
+
+    def test_a_list_that_is_not_cpu_ids_is_reported_not_a_crash(self):
+        errors = validate_run.allocation_errors(self.manifest(((16, 'unpinned', '0-2'),)))
+        self.assertIn('not a list of CPU ids', errors[0])
+
+
 class CampaignSchemaTest(unittest.TestCase):
     """A descriptor without cargo features must load: some campaigns pick their vendor by environment."""
 
