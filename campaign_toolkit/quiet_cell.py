@@ -27,6 +27,11 @@ Three invariants live here in one place so every campaign shares the same behavi
    `systemctl --user is-active <unit>`, and a failed cell, killed cell, exit 74,
    any nonzero exit without an accept/discard record, or unverified restoration
    fails closed (never copying staged outputs as a silent "measured" result).
+   `kache.service` is a daemon with its own run lock: a daemon started outside the unit
+   (the rustc wrapper starts one on its first use, so any other build on the host does it)
+   makes the unit's own daemon exit and leaves systemd in `activating` or `inactive`, so
+   the restore clears that lock holder and starts the unit again within the restore wait
+   before recording a verdict (a kache that never comes back is still a failed restore).
    Restored state can also be checked at any time via
    `python3 -m campaign_toolkit.quiet_cell verify --profile <name> --job-id <id>`
    (or directly via `systemctl --user is-active kache.service docker.service`
@@ -947,6 +952,69 @@ class ServiceController:
         self._stopped = True
         return self.records()
 
+    def _start_and_verify(self, unit: str) -> tuple[bool, bool, str | None, str, str | None]:
+        """`systemctl --user start` one unit and verify it is active.
+
+        Returns `(start_ok, active_ok, start_error, post_state, check_error)`.
+        """
+        start_ok, start_err = self._run_user_ctl("start", unit)
+        if start_ok:
+            active_ok, post_state, check_err = wait_user_unit_active(
+                unit,
+                systemctl=self.systemctl,
+                runner=self.runner,
+                env=self.env,
+                wait_seconds=self.restore_wait_seconds,
+                poll_seconds=self.restore_poll_seconds,
+                sleep=self.sleep,
+                monotonic=self.monotonic,
+            )
+        else:
+            active_ok, post_state, check_err = query_user_unit_active(
+                unit,
+                systemctl=self.systemctl,
+                runner=self.runner,
+                env=self.env,
+            )
+        return start_ok, active_ok, start_err, post_state, check_err
+
+    def _restore_kache_unit(self, unit: str) -> tuple[bool, bool, str | None, str, str | None]:
+        """Start `kache.service` and verify it, clearing a daemon that holds its run lock.
+
+        kache keeps a run lock: a daemon started outside the unit (the rustc wrapper starts
+        one on its first use, so any other build on the host does it) makes the unit's own
+        daemon exit with "another daemon holds the run lock, exiting", and systemd then
+        reports the unit `inactive` (a clean exit is not restarted) or `activating` (while it
+        auto-restarts against the lock holder). `start` returning 0 is therefore not enough,
+        and `is-active` alone calls a healthy host a failed restore. Clear the lock holder and
+        start the unit again, bounded by the restore wait, so only a kache that really cannot
+        come back is recorded as a failed restore.
+        """
+        wait_seconds, poll_seconds = _resolve_restore_timing(
+            self.restore_wait_seconds, self.restore_poll_seconds, env=self.env
+        )
+        attempts = max(1, int(math.ceil(wait_seconds / poll_seconds)) + 1)
+        # The first start gets the full settle window (systemd may legitimately spend it in a
+        # transient state); the retries only probe, so the whole loop stays within that window.
+        result = self._start_and_verify(unit)
+        for _attempt in range(1, attempts):
+            start_ok, active_ok, _start_err, _post_state, _check_err = result
+            if not start_ok or active_ok or not self._kache_daemon_running():
+                break
+            # A daemon is running while the unit is not active: it is not the unit's child,
+            # so it is the lock holder the unit's daemon needs to be rid of.
+            self._stop_unmanaged_kache_daemon()
+            self.sleep(poll_seconds)
+            start_ok, start_err = self._run_user_ctl("start", unit)
+            active_ok, post_state, check_err = query_user_unit_active(
+                unit,
+                systemctl=self.systemctl,
+                runner=self.runner,
+                env=self.env,
+            )
+            result = (start_ok, active_ok, start_err, post_state, check_err)
+        return result
+
     def restore_all(self) -> list[dict]:
         """Attempt `systemctl --user start` and verify `is-active` for every unit (idempotent)."""
         if self._restored:
@@ -963,52 +1031,10 @@ class ServiceController:
                 )
                 if not already_active:
                     self._stop_unmanaged_kache_daemon()
-            start_ok, start_err = self._run_user_ctl("start", unit)
-            if start_ok:
-                active_ok, post_state, active_err = wait_user_unit_active(
-                    unit,
-                    systemctl=self.systemctl,
-                    runner=self.runner,
-                    env=self.env,
-                    wait_seconds=self.restore_wait_seconds,
-                    poll_seconds=self.restore_poll_seconds,
-                    sleep=self.sleep,
-                    monotonic=self.monotonic,
-                )
+            if unit == "kache.service":
+                start_ok, active_ok, start_err, post_state, active_err = self._restore_kache_unit(unit)
             else:
-                active_ok, post_state, active_err = query_user_unit_active(
-                    unit,
-                    systemctl=self.systemctl,
-                    runner=self.runner,
-                    env=self.env,
-                )
-            if (
-                unit == "kache.service"
-                and start_ok
-                and not active_ok
-                and post_state == "inactive"
-                and self._kache_daemon_running()
-            ):
-                self._stop_unmanaged_kache_daemon()
-                start_ok, start_err = self._run_user_ctl("start", unit)
-                if start_ok:
-                    active_ok, post_state, active_err = wait_user_unit_active(
-                        unit,
-                        systemctl=self.systemctl,
-                        runner=self.runner,
-                        env=self.env,
-                        wait_seconds=self.restore_wait_seconds,
-                        poll_seconds=self.restore_poll_seconds,
-                        sleep=self.sleep,
-                        monotonic=self.monotonic,
-                    )
-                else:
-                    active_ok, post_state, active_err = query_user_unit_active(
-                        unit,
-                        systemctl=self.systemctl,
-                        runner=self.runner,
-                        env=self.env,
-                    )
+                start_ok, active_ok, start_err, post_state, active_err = self._start_and_verify(unit)
             entry["post_state"] = post_state
             if start_ok and active_ok:
                 entry["restore_status"] = "restored"

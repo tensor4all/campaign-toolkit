@@ -603,7 +603,12 @@ configuration, directory names, CSV columns, `run.yaml` structure, 16T unobserve
    followed by `systemctl --user is-active` runs unconditionally afterwards via `trap` /
    `finally` on every exit path — normal exit, failed cell, killed cell (`SIGKILL`/`SIGTERM`/`SIGINT`),
    exit `74`/`75` guard refusal, or Slurm timeout (including duplicate `SIGTERM` during teardown).
-   System `containerd` and `tailscaled` are explicitly forbidden and never touched. A failed
+   System `containerd` and `tailscaled` are explicitly forbidden and never touched. `kache`
+   keeps its own daemon run lock: a daemon started outside `kache.service` (the rustc wrapper
+   starts one on its first use, so any other build on the host does it) makes the unit's own
+   daemon exit and leaves systemd in `activating` or `inactive`, so the restore stops that lock
+   holder and starts the unit again within the restore wait before it records a verdict; only a
+   kache that never comes back is a failed restore. A failed
    cell, killed cell, exit `74`, any nonzero exit without an accept/discard record, or an
    unverified service restore fails closed: staged outputs are never copied into `--dest` (no
    silent "measured" result), and `publish_report` refuses manifests with `restored_ok: false`

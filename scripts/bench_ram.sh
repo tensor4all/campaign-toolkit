@@ -264,19 +264,12 @@ _query_systemctl_active() {
     fi
 }
 
-_wait_systemctl_active() {
-    local unit=$1
-    _query_systemctl_active "$unit"
-    if [[ "$SYSTEMCTL_ACTIVE_RC" -eq 0 && "$SYSTEMCTL_ACTIVE_STATE" == "active" ]]; then
-        return 0
-    fi
-    if ! _is_transient_active_state "$SYSTEMCTL_ACTIVE_STATE"; then
-        return 0
-    fi
+_restore_wait_budget() {
+    # How many `poll_s` polls fit in the restore wait (shared by `_wait_systemctl_active`
+    # and the kache start/retry loop, so the two cannot drift).
     local wait_s=${CAMPAIGN_QUIET_RESTORE_WAIT_S:-10}
     local poll_s=${CAMPAIGN_QUIET_RESTORE_POLL_S:-0.25}
-    local max_polls
-    max_polls=$("$PYTHON_BIN" -c '
+    "$PYTHON_BIN" -c '
 import math, sys
 try:
     wait_s = float(sys.argv[1])
@@ -291,8 +284,22 @@ poll_s = max(0.01, poll_s)
 if wait_s <= 0:
     print(0)
 else:
-    print(max(1, int(math.ceil(wait_s / poll_s))))
-' "$wait_s" "$poll_s")
+    print(max(1, int(math.ceil(wait_s / poll_s)) + 1))
+' "$wait_s" "$poll_s"
+}
+
+_wait_systemctl_active() {
+    local unit=$1
+    _query_systemctl_active "$unit"
+    if [[ "$SYSTEMCTL_ACTIVE_RC" -eq 0 && "$SYSTEMCTL_ACTIVE_STATE" == "active" ]]; then
+        return 0
+    fi
+    if ! _is_transient_active_state "$SYSTEMCTL_ACTIVE_STATE"; then
+        return 0
+    fi
+    local poll_s=${CAMPAIGN_QUIET_RESTORE_POLL_S:-0.25}
+    local max_polls
+    max_polls=$(_restore_wait_budget)
     local attempt=0
     while [[ "$attempt" -lt "$max_polls" && "$CANCEL_RC" -eq 0 ]] && _is_transient_active_state "$SYSTEMCTL_ACTIVE_STATE"; do
         sleep "$poll_s"
@@ -381,16 +388,28 @@ _restore_user_services() {
         else
             _query_systemctl_active "$unit"
         fi
-        if [[ "$unit" == "kache.service" && "$start_rc" -eq 0 && "$SYSTEMCTL_ACTIVE_STATE" == "inactive" ]] && _kache_daemon_running; then
-            "$KACHE_BIN" daemon stop >/dev/null 2>&1 || true
-            _run_systemctl_user start "$unit"
-            start_rc=$SYSTEMCTL_LAST_RC
-            start_out=$SYSTEMCTL_LAST_OUT
-            if [[ "$start_rc" -eq 0 ]]; then
-                _wait_systemctl_active "$unit"
-            else
+        if [[ "$unit" == "kache.service" && "$start_rc" -eq 0 && "$SYSTEMCTL_ACTIVE_STATE" != "active" ]] && _kache_daemon_running; then
+            # kache keeps a run lock: a daemon started outside the unit (the rustc wrapper
+            # starts one on its first use, so any other build on the host does it) makes the
+            # unit's own daemon exit with "another daemon holds the run lock, exiting", and
+            # systemd then keeps the unit `activating` while Restart=on-failure retries it, or
+            # `inactive` when the exit was clean. Clear the lock holder and start the unit
+            # again, bounded by the restore wait, so only a kache that really cannot come back
+            # is recorded as a failed restore. The retries only probe (the first start above
+            # already waited the settle window), so the loop stays within that window.
+            local attempt=0 kache_attempts poll_s
+            kache_attempts=$(_restore_wait_budget)
+            poll_s=${CAMPAIGN_QUIET_RESTORE_POLL_S:-0.25}
+            while [[ "$attempt" -lt "$kache_attempts" && "$SYSTEMCTL_ACTIVE_STATE" != "active" && "$CANCEL_RC" -eq 0 ]] && _kache_daemon_running; do
+                "$KACHE_BIN" daemon stop >/dev/null 2>&1 || true
+                sleep "$poll_s"
+                _run_systemctl_user start "$unit"
+                start_rc=$SYSTEMCTL_LAST_RC
+                start_out=$SYSTEMCTL_LAST_OUT
+                [[ "$start_rc" -eq 0 ]] || break
                 _query_systemctl_active "$unit"
-            fi
+                attempt=$((attempt + 1))
+            done
         fi
         POST_STATES[$i]="$SYSTEMCTL_ACTIVE_STATE"
         if [[ "$start_rc" -eq 0 && "$SYSTEMCTL_ACTIVE_RC" -eq 0 && "$SYSTEMCTL_ACTIVE_STATE" == "active" ]]; then
