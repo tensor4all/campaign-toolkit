@@ -3783,6 +3783,128 @@ class QuietCellKacheFalseNegativeRegressionTest(unittest.TestCase):
         self.assertTrue(sidecar["services"][0]["restore_verified"])
         self.assertEqual(int(count_file.read_text()), 3)
 
+    def test_kache_run_lock_holder_does_not_fail_a_succeeded_cell(self):
+        # Fixed-input repro of issue #166: kache keeps a daemon run lock. A daemon started
+        # outside the unit (the rustc wrapper starts one on first use, so any other build on the
+        # host does it) holds that lock, so the unit's own daemon exits with "another daemon holds
+        # the run lock, exiting" and systemd keeps the unit in `activating` while Restart=on-failure
+        # retries it against the lock holder. `systemctl --user start` returned 0 and the
+        # measurement succeeded, yet the restore was judged failed (harness exit 3) and the cell
+        # was recorded FAILED: the retry only fired for a settled `inactive` unit, not for the
+        # auto-restarting one a lock conflict actually produces. The harness must clear the lock
+        # holder, start the unit again, and only then record a verdict; a kache that never comes
+        # back still fails.
+        for entrypoint in ("shell", "python"):
+            for stuck in (False, True):
+                with self.subTest(entrypoint=entrypoint, stuck=stuck):
+                    case = self.root / f"kache-lock-{entrypoint}-{'stuck' if stuck else 'clear'}"
+                    case.mkdir()
+                    lock = case / "kache-run-lock"
+                    starts = case / "kache-starts"
+                    ctl_log = case / "systemctl.log"
+                    ctl_bin = case / "fake-systemctl"
+                    ctl_bin.write_text(
+                        "#!/usr/bin/env python3\n"
+                        "import json, pathlib, sys\n"
+                        f"log = pathlib.Path({str(ctl_log)!r})\n"
+                        f"lock = pathlib.Path({str(lock)!r})\n"
+                        f"starts = pathlib.Path({str(starts)!r})\n"
+                        "args = sys.argv[1:]\n"
+                        "with log.open('a') as handle:\n"
+                        "    handle.write(json.dumps(args) + '\\n')\n"
+                        "if len(args) == 3 and args[0] == '--user':\n"
+                        "    action, unit = args[1], args[2]\n"
+                        "    if action == 'stop':\n"
+                        "        sys.exit(0)\n"
+                        "    if action == 'start':\n"
+                        "        if unit == 'kache.service':\n"
+                        "            n = int(starts.read_text()) if starts.exists() else 0\n"
+                        "            starts.write_text(str(n + 1))\n"
+                        "            if n == 0:\n"
+                        "                lock.write_text('held by an unmanaged daemon')\n"
+                        "        sys.exit(0)\n"
+                        "    if action == 'is-active':\n"
+                        "        if unit != 'kache.service':\n"
+                        "            sys.stdout.write('active\\n')\n"
+                        "            sys.exit(0)\n"
+                        "        if lock.exists():\n"
+                        "            sys.stdout.write('activating\\n')\n"
+                        "            sys.exit(3)\n"
+                        "        sys.stdout.write('active\\n')\n"
+                        "        sys.exit(0)\n"
+                        "sys.exit(0)\n"
+                    )
+                    ctl_bin.chmod(0o755)
+                    kache_bin = case / "fake-kache"
+                    kache_bin.write_text(
+                        "#!/usr/bin/env python3\n"
+                        "import json, pathlib, sys\n"
+                        f"lock = pathlib.Path({str(lock)!r})\n"
+                        f"release = {not stuck!r}\n"
+                        "args = sys.argv[1:]\n"
+                        "if args[:2] == ['daemon', 'status']:\n"
+                        "    print(json.dumps({'daemon_running': lock.exists()}))\n"
+                        "    sys.exit(0)\n"
+                        "if args[:2] == ['daemon', 'stop']:\n"
+                        "    if release and lock.exists():\n"
+                        "        lock.unlink()\n"
+                        "    sys.exit(0)\n"
+                        "sys.exit(2)\n"
+                    )
+                    kache_bin.chmod(0o755)
+                    dest = case / "dest"
+                    qjson = case / "quiet.json"
+                    command = (
+                        [str(BENCH_RAM_SH), "--kache", str(kache_bin)] if entrypoint == "shell"
+                        else [sys.executable, "-m", "campaign_toolkit.quiet_cell", "run"]
+                    )
+                    r = subprocess.run(
+                        command + [
+                            "--job-id", case.name,
+                            "--ram-root", str(self.ram_root),
+                            "--systemctl", str(ctl_bin),
+                            "--quiet-services",
+                            "--dest", str(dest),
+                            "--quiet-json", str(qjson),
+                            "--",
+                            sys.executable, "-c",
+                            "import os, pathlib; "
+                            "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'run0.csv').write_text('ok\\n')",
+                        ],
+                        capture_output=True, text=True,
+                        env={
+                            **os.environ,
+                            "PYTHONPATH": self.pythonpath,
+                            "CAMPAIGN_QUIET_KACHE_BIN": str(kache_bin),
+                            "CAMPAIGN_QUIET_RESTORE_WAIT_S": "0.5",
+                            "CAMPAIGN_QUIET_RESTORE_POLL_S": "0.01",
+                        },
+                    )
+                    sidecar = json.loads(qjson.read_text())
+                    kache = sidecar["services"][0]
+                    self.assertEqual(kache["unit"], "kache.service")
+                    starts_count = int(starts.read_text()) if starts.exists() else 0
+                    if stuck:
+                        # A lock holder that never goes away is still a failed restore.
+                        self.assertEqual(r.returncode, 3, r.stderr)
+                        self.assertFalse(dest.exists())
+                        self.assertFalse(sidecar["accepted"])
+                        self.assertFalse(sidecar["restored_ok"])
+                        self.assertEqual(kache["restore_status"], "failed")
+                        self.assertEqual(kache["post_state"], "activating")
+                        self.assertFalse(kache["restore_verified"])
+                        self.assertGreater(starts_count, 1)
+                    else:
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        self.assertTrue((dest / "run0.csv").is_file())
+                        self.assertTrue(sidecar["accepted"])
+                        self.assertTrue(sidecar["restored_ok"])
+                        self.assertEqual(kache["restore_status"], "restored")
+                        self.assertEqual(kache["post_state"], "active")
+                        self.assertTrue(kache["restore_verified"])
+                        self.assertEqual(starts_count, 2)
+                        self.assertFalse(lock.exists(), "the lock holder must be cleared")
+
     def test_verify_does_not_fail_non_16t_record_over_unrelated_inactive_kache(self):
         # Fixed-input repro: non-16T cell recorded services_requested=False, services=[]
         # (never stopped kache.service). Verifying against evo2-zen5-16c must not fail
