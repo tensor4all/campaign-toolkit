@@ -289,6 +289,14 @@ def sample_once(root=None, cpus=(), now=None) -> dict:
             "temp_max_c": max(temps) if temps else None}
 
 
+def sample_minima(samples) -> list[int]:
+    """The lowest readable measured CPU frequency (kHz) in each sample, in chronological order."""
+    return [min(values)
+            for sample in samples
+            for values in ([value for value in sample["freq_khz"].values() if value is not None],)
+            if values]
+
+
 def summarise(samples) -> dict:
     """The row's `freq_khz: {min, median, mean}` and `temp_max_c` over every sample and measured CPU.
 

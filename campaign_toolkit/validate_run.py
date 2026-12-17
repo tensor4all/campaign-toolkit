@@ -412,6 +412,20 @@ def frequency_errors(manifest, run_dir=None):
                     errors.append(f"{label} status/problems disagree with its in-cell samples")
                 if cell["sample_count"] == 0 and (cell["freq_khz"] is not None or cell["temp_max_c"] is not None):
                     errors.append(f"{label} claims statistics from zero samples")
+                if "freq_khz_samples" in cell:
+                    samples = cell["freq_khz_samples"]
+                    if (not isinstance(samples, list)
+                            or any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in samples)):
+                        errors.append(f"{label}.freq_khz_samples must be a list of positive integers")
+                    elif cell["freq_khz"] is None and samples:
+                        errors.append(f"{label}.freq_khz_samples has readings but freq_khz is null")
+                    elif cell["freq_khz"] is not None and not samples:
+                        errors.append(f"{label}.freq_khz_samples is empty but freq_khz is recorded")
+                    elif samples and cell["freq_khz"] is not None and min(samples) != cell["freq_khz"]["min"]:
+                        errors.append(f"{label}.freq_khz_samples min {min(samples)} disagrees with "
+                                      f"freq_khz.min {cell['freq_khz']['min']}")
+                    elif len(samples) > cell["sample_count"]:
+                        errors.append(f"{label}.freq_khz_samples has more entries than sample_count")
                 if "frequency_below_floor" in cell:
                     if not isinstance(cell["frequency_below_floor"], bool) or (
                         cell["frequency_below_floor"] != (cell["status"] == "below_min_freq")
