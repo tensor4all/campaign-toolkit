@@ -46,10 +46,10 @@ SCHEMA = 'trend-points.schema.json'
 CONDITIONS = ('campaign', 'profile', 'timing_policy', 'power', 'vendor')
 # How each recorded power control reads in the power string; every recorded control is kept, so two
 # runs that differ in any of them never share a line.
-# `cpufreq_boost` reads through `hostinfo.boost_text` (the per-CPU values decide when recorded);
-# `cpufreq_boost_per_cpu` and `boost_disabled` are the evidence and decision behind that text.
-POWER_TEXT = (('intel_no_turbo', {'1': 'turbo off', '0': 'turbo on'}, 'no_turbo {}'),
-              ('governor', {}, '{}'),
+# `cpufreq_boost` and `intel_no_turbo` read through `hostinfo.boost_text` (the per-CPU values
+# decide when recorded); `cpufreq_boost_per_cpu` and `boost_disabled` are the evidence and
+# decision behind that text.
+POWER_TEXT = (('governor', {}, '{}'),
               ('energy_performance_preference', {}, 'epp {}'),
               ('scaling_max_freq_khz', {}, 'max {} kHz'),
               ('amd_pstate_status', {}, 'amd-pstate {}'),
@@ -59,7 +59,8 @@ POWER_TEXT = (('intel_no_turbo', {'1': 'turbo off', '0': 'turbo on'}, 'no_turbo 
 def power_of(manifest):
     """Every recorded power control as one comparable, readable string, or `unrecorded`."""
     power = (manifest.get('host') or {}).get('power') or {}
-    known = {name for name, _, _ in POWER_TEXT} | {'cpufreq_boost', 'cpufreq_boost_per_cpu', 'boost_disabled'}
+    known = ({name for name, _, _ in POWER_TEXT}
+             | {'cpufreq_boost', 'cpufreq_boost_per_cpu', 'intel_no_turbo', 'boost_disabled'})
     boost = hostinfo.boost_text(power)
     parts = ([boost] if boost else []) + [names.get(str(power[name]), template.format(power[name]))
              for name, names, template in POWER_TEXT if power.get(name) not in (None, '')]

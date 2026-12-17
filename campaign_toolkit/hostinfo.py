@@ -136,16 +136,22 @@ def boost_disabled(root="/") -> dict:
 
 
 def boost_text(power) -> str | None:
-    """`boost off` / `boost on` for a page or a trend line, from `boost_decision`; None when no
-    cpufreq boost value was recorded. A whole-host value other than 0/1 reads `boost <value>`."""
+    """`boost off` / `boost on` / `turbo off` / `turbo on` for a page or a trend line, from
+    `boost_decision`; None when neither cpufreq boost nor `intel_no_turbo` was recorded.
+    Whole-host values other than 0/1 read `boost <value>` / `no_turbo <value>`."""
     power = power or {}
+    parts = []
     decision = boost_decision(power)
     if decision["decided_by"] == "per_cpu":
-        return "boost off" if not any(e.startswith("cpu") for e in decision["on"]) else "boost on"
-    raw = power.get("cpufreq_boost")
-    if raw in (None, ""):
-        return None
-    return {"0": "boost off", "1": "boost on"}.get(str(raw), f"boost {raw}")
+        parts.append("boost off" if not any(e.startswith("cpu") for e in decision["on"]) else "boost on")
+    else:
+        raw = power.get("cpufreq_boost")
+        if raw not in (None, ""):
+            parts.append({"0": "boost off", "1": "boost on"}.get(str(raw), f"boost {raw}"))
+    no_turbo = power.get("intel_no_turbo")
+    if no_turbo not in (None, ""):
+        parts.append({"1": "turbo off", "0": "turbo on"}.get(str(no_turbo), f"no_turbo {no_turbo}"))
+    return ", ".join(parts) or None
 
 
 def power_state(root="/") -> dict:

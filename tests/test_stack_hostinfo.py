@@ -233,6 +233,11 @@ class BoostDecisionTest(unittest.TestCase):
     def test_intel_no_turbo_and_nothing_exposed(self):
         self.assertEqual(hostinfo.boost_decision({"intel_no_turbo": "0"})["on"], ["intel_no_turbo=0"])
         self.assertIs(hostinfo.boost_decision({"intel_no_turbo": "1"})["disabled"], True)
+        self.assertEqual(hostinfo.boost_text({"intel_no_turbo": "0"}), "turbo on")
+        self.assertEqual(hostinfo.boost_text({"intel_no_turbo": "1"}), "turbo off")
+        self.assertEqual(hostinfo.boost_text({"intel_no_turbo": "2"}), "no_turbo 2")
+        self.assertEqual(hostinfo.boost_text({"cpufreq_boost": "0", "intel_no_turbo": "0"}), "boost off, turbo on")
+        self.assertIsNone(hostinfo.boost_text({}))
         self.assertEqual(hostinfo.boost_decision({}), {"disabled": None, "decided_by": None, "on": []})
         self.assertNotIn("boost_disabled", hostinfo.power_state(self.tmp / "nothing"))
 

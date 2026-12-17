@@ -1,14 +1,19 @@
 """site.py: GitHub blob links are repository-root relative; remotes normalise to https."""
+import io
+import os
 import pathlib
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+import yaml
 
 TOOLKIT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOLKIT))
 
-from campaign_toolkit import site  # noqa: E402
+from campaign_toolkit import hostinfo, record_run, site  # noqa: E402
 
 
 def _repo(tmp, remote):
@@ -169,6 +174,64 @@ class GeneratedFilesAreNotRecords(unittest.TestCase):
             self.assertEqual([e['subject'] for e in entries], ['record'])
             _site(root)
             self.assertNotIn('HISTORY', (root / 'result' / 'index.html').read_text())
+
+
+class IntelPowerSummary(unittest.TestCase):
+    def _intel_power(self, root, no_turbo, governor=None):
+        p = root / 'sys/devices/system/cpu/intel_pstate/no_turbo'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f'{no_turbo}\n')
+        if governor is not None:
+            g = root / 'sys/devices/system/cpu/cpu0/cpufreq/scaling_governor'
+            g.parent.mkdir(parents=True, exist_ok=True)
+            g.write_text(f'{governor}\n')
+        return hostinfo.power_state(root)
+
+    def _row(self, run_dir, power):
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / 'run.yaml').write_text(yaml.safe_dump({'host': {'power': power}}, sort_keys=False))
+        return {'version': '0.1.0', 'commit': 'aaaaaaaaaaaa', 'date': '2026-12-17', 'run_dir': run_dir}
+
+    def test_intel_only_turbo_on_and_off_in_profile_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            # Intel-only host with turbo ON, recorded via the FBENCH_ALLOW_BOOST=1 deviation path.
+            on_power = self._intel_power(base / 'sys-on', no_turbo='0', governor='performance')
+            self.assertEqual(on_power, {'intel_no_turbo': '0', 'governor': 'performance', 'boost_disabled': False})
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('FBENCH_ALLOW_BOOST', None)
+                with self.assertRaisesRegex(SystemExit, r'intel_no_turbo=0'):
+                    record_run.require_boost_disabled(on_power)
+            with mock.patch.dict(os.environ, {'FBENCH_ALLOW_BOOST': '1'}), \
+                 mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+                record_run.require_boost_disabled(on_power)
+                self.assertIn('intel_no_turbo=0', err.getvalue())
+            on_row = self._row(base / 'run-on', on_power)
+            self.assertEqual(
+                site.profile_summary([on_row], dual=False),
+                'pin: 0.1.0 <code>aaaaaaaaaaaa</code> &middot; measured: 2026-12-17 &middot; '
+                'power: turbo on, governor performance &middot; toolchain: not recorded',
+            )
+
+            # Intel-only host with turbo OFF.
+            off_power = self._intel_power(base / 'sys-off', no_turbo='1', governor='performance')
+            self.assertEqual(off_power, {'intel_no_turbo': '1', 'governor': 'performance', 'boost_disabled': True})
+            record_run.require_boost_disabled(off_power)
+            off_row = self._row(base / 'run-off', off_power)
+            self.assertEqual(
+                site.profile_summary([off_row], dual=False),
+                'pin: 0.1.0 <code>aaaaaaaaaaaa</code> &middot; measured: 2026-12-17 &middot; '
+                'power: turbo off, governor performance &middot; toolchain: not recorded',
+            )
+
+            # Intel-only host without a governor still renders turbo evidence, never `not recorded`.
+            bare_power = self._intel_power(base / 'sys-bare', no_turbo='0')
+            bare_row = self._row(base / 'run-bare', bare_power)
+            self.assertEqual(
+                site.profile_summary([bare_row], dual=False),
+                'pin: 0.1.0 <code>aaaaaaaaaaaa</code> &middot; measured: 2026-12-17 &middot; '
+                'power: turbo on &middot; toolchain: not recorded',
+            )
 
 
 if __name__ == '__main__':

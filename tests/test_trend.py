@@ -270,6 +270,8 @@ class TrendLinesTest(unittest.TestCase):
     def test_every_recorded_power_control_is_a_condition(self):
         on = {'host': {'power': {'intel_no_turbo': '0', 'governor': 'performance'}}}
         off = {'host': {'power': {'intel_no_turbo': '1', 'governor': 'performance'}}}
+        self.assertEqual(trend.power_of(on), 'turbo on, performance')
+        self.assertEqual(trend.power_of(off), 'turbo off, performance')
         self.assertNotEqual(trend.power_of(on), trend.power_of(off))
         self.assertEqual(trend.power_of({'host': {}}), 'unrecorded')
         capped = {'host': {'power': {'cpufreq_boost': '0', 'governor': 'performance',
