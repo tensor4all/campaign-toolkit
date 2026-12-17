@@ -161,8 +161,9 @@ whose build feature is missing (`tblis`) is an **admission failure**, not a `ski
 | `print_environment()` prints human-readable lines | `tcbench/report.rs:81-100+` | add `key=value` lines for the provider/vendor identity and the thread readback, keeping the environment text as extra lines |
 | `verify` prints per-case `OK` lines | `tcbench/engines/verify.rs` | add the census CSV, and the `all comparisons within tolerance` line if the arm compares against a reference |
 
-The census equality check compares `m`, `n`, `k` as the declaration implies them (`timing_evidence`
-against the manifest, and the recorder's own pre-timing gate on `family`/`n`/`batch`/`dtype`/`row`), so a case whose extents
+The census equality check compares `m`, `n`, `k` as the declaration implies them (both
+`timing_evidence.validate` against the manifest and the recorder's pre-timing gate use the same
+canonical `timing_evidence.expected_cells` grid), so a case whose extents
 are not a matrix (an MPS chain) is declared with a **sentinel numeric shape** and the harness reports that
 sentinel back; the real extents stay in the corpus and in the harness's own output. That is the documented
 fidelity cost of riding the shared system, and the page has to say the case is a program rather than a

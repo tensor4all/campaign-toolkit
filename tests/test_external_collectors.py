@@ -574,6 +574,41 @@ class ExternalCollectorTest(unittest.TestCase):
         self.assertIn("recorded", buf.getvalue())
         self.assertIn("declared arm families", buf.getvalue())
 
+    def test_no_reference_collector_with_declared_skip_records_and_validates(self):
+        # A no-reference collector arm prints no tolerance verdict line and carries a declared
+        # `skipped_families` row (`full_piv_lu`). The pre-timing verify gate must accept its
+        # canonical census and let the run record and validate end to end.
+        script = self.root / "scripts/fake_collector.py"
+        script.write_text(script.read_text().replace(
+            'print("all comparisons within tolerance")',
+            'print("verify: diagnostics written for pyfake")',
+        ))
+        subprocess.run(["git", "add", "scripts/fake_collector.py"], cwd=self.root, check=True,
+                       capture_output=True)
+        subprocess.run(["git", "commit", "-m", "no-ref collector"], cwd=self.root, check=True,
+                       capture_output=True, env={
+                           **os.environ,
+                           "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "t@t",
+                           "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "t@t",
+                       })
+        fake_toolkit = {"commit": "1" * 40, "dirty": False, "measured_path": str(TOOLKIT_ROOT)}
+        with (mock.patch.object(record_run, "toolkit_identity", return_value=fake_toolkit),
+              mock.patch.object(record_run, "source_changed", return_value=False),
+              mock.patch.object(record_run, "require_boost_disabled", return_value=None)):
+            rc = record_run.main([
+                "test-unpinned", "comp",
+                "--collector", "pyfake",
+                "--external-provider-json", str(self.provider_json),
+                "--allow-local-commits",
+                "--no-publish",
+                "--aa", "2", "--reps", "3", "--prime-ms", "1",
+                "--label", "norefskip",
+            ], root=self.root)
+        self.assertEqual(rc, 0)
+        run_dirs = list((self.root / "data/results/test-unpinned/comp").glob("*-norefskip"))
+        self.assertEqual(len(run_dirs), 1)
+        self.assertEqual(validate_run.validate(run_dirs[0] / "run.yaml"), [])
+
     def test_gen_index_optional_collector_arm_does_not_fail_before_recording(self):
         found = gen_index.collect()
         by_arm = {(c["suite"], c["profile"], c["vendor"]): c["required"] for c in found["declared"]}

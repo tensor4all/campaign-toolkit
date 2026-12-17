@@ -29,7 +29,8 @@ sys.path.insert(0, str(TOOLKIT))
 from campaign_toolkit import (  # noqa: E402
     allocation,
     campaign, check_generated, compare_runs, declarations, descriptor, frequency, gen_index,
-    jsonschema_lite, pin_recorded, publish_report, record_run, report_run, union_index, validate_run,
+    jsonschema_lite, pin_recorded, publish_report, record_run, report_run, timing_evidence,
+    union_index, validate_run,
 )
 
 REAL_RUN_PINNED = frequency.run_pinned
@@ -2613,40 +2614,156 @@ class CpuSetsTest(unittest.TestCase):
 class VerifyGridTest(unittest.TestCase):
     """The verify gate for an arm with no reference comparison (#28).
 
-    Such an arm cannot print a tolerance verdict, so the census is its evidence. The gate has to
-    accept exactly the declared grid and refuse everything else: a skipped row, a missing cell, an
-    extra cell and a duplicated cell are all a different grid.
+    Such an arm cannot print a tolerance verdict, so the v2 census is its evidence, checked against
+    the canonical `timing_evidence.expected_cells` grid and skip/omission rules: every expected
+    10-tuple cell present, no undeclared or duplicate `(base, note)` rows, finite diagnostics when
+    diagnostic columns are carried, and every row either `ok` or a declared `skipped` row carrying
+    its declared reason.
     """
 
-    COLUMNS = ["regime", "family", "dtype", "m", "n", "batch", "row", "threads", "status"]
+    COLUMNS = ["regime", "family", "dtype", "order", "m", "n", "k", "batch", "row",
+               "threads", "status", "note"]
 
     def setUp(self):
         self.dir = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir)
         self.population = {"regime": "arm", "families": ["a", "b"], "n": ["4"], "batch": [1]}
 
-    def expected(self):
-        return record_run.declared_verify_cells(self.population, ["4"], ["float64"], ["opt_size"])
+    def expected(self, population=None, shapes=None, dtypes=None, engines=None, threads=1, order=None):
+        pop = population or self.population
+        return record_run.declared_verify_cells(
+            pop, shapes or list(pop["n"]), dtypes or ["float64"],
+            engines or ["opt_size"], threads, order=order)
 
-    def census(self, rows):
-        path = self.dir / "verify.csv"
+    def census(self, rows, columns=None, name="verify.csv"):
+        path = self.dir / name
+        fields = columns or self.COLUMNS
         with open(path, "w", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=self.COLUMNS)
+            writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(rows)
         return path
 
     def row(self, family, status="ok", **overrides):
-        return {"regime": "arm", "family": family, "dtype": "float64", "m": "1", "n": "4",
-                "batch": "1", "row": "opt_size", "threads": "1", "status": status, **overrides}
+        return {"regime": "arm", "family": family, "dtype": "float64", "order": "",
+                "m": "4", "n": "4", "k": "", "batch": "1", "row": "opt_size",
+                "threads": "1", "status": status, "note": "", **overrides}
 
     def test_the_complete_all_ok_grid_is_accepted(self):
         path = self.census([self.row("a"), self.row("b")])
         self.assertIsNone(record_run.verify_grid_problem(path, self.expected()))
 
-    def test_a_skipped_row_is_refused(self):
+    def test_non_square_shape_matches_canonical_expected_cells(self):
+        pop = {"regime": "lu", "families": ["lu"], "n": ["8192x512"], "batch": [1]}
+        expected = self.expected(population=pop)
+        self.assertEqual(expected, {("lu", "lu", "float64", "", "8192", "512", "", "1", "opt_size", "1")})
+        self.assertEqual(expected, timing_evidence.expected_cells({
+            "run_spec": {"populations": [pop], "dtypes": ["float64"], "engines": ["opt_size"]},
+            "threads": {"counts": [1]},
+        }))
+        path = self.census([self.row("lu", regime="lu", m="8192", n="512")],
+                           columns=["regime", "family", "dtype", "m", "n", "batch", "row", "threads", "status"])
+        self.assertIsNone(record_run.verify_grid_problem(path, expected))
+
+    def test_mxkxn_shape_and_wrongly_collapsed_row(self):
+        pop = {"regime": "arm", "families": ["gemm"], "n": ["4x4x4"], "batch": [1]}
+        expected = self.expected(population=pop)
+        self.assertEqual(expected, {("arm", "gemm", "float64", "", "4", "4", "4", "1", "opt_size", "1")})
+        # Complete 4x4x4@1T census passes.
+        good = self.census([self.row("gemm", m="4", n="4", k="4", threads="1")])
+        self.assertIsNone(record_run.verify_grid_problem(good, expected))
+        # A row with m=2, n=4, k=7, threads=8 against declared 4x4x4@1T MUST be refused.
+        wrong = self.census([self.row("gemm", m="2", n="4", k="7", threads="8")])
+        self.assertIsNotNone(record_run.verify_grid_problem(wrong, expected))
+
+        # Non-square MxKxN (8x16x32 -> m=8, k=16, n=32) passes and refuses swapped n/k.
+        rect = {"regime": "arm", "families": ["gemm"], "n": ["8x16x32"], "batch": [1]}
+        rect_expected = self.expected(population=rect)
+        self.assertEqual(rect_expected, {("arm", "gemm", "float64", "", "8", "32", "16", "1", "opt_size", "1")})
+        self.assertIsNone(record_run.verify_grid_problem(
+            self.census([self.row("gemm", m="8", n="32", k="16")]), rect_expected))
+        self.assertIsNotNone(record_run.verify_grid_problem(
+            self.census([self.row("gemm", m="8", n="16", k="32")]), rect_expected))
+
+    def test_order_axis_and_distinct_variant_notes(self):
+        pop = {"regime": "arm", "families": ["a"], "n": ["4"], "batch": [1]}
+        expected = self.expected(population=pop, order=["col", "row"])
+        good = self.census([
+            self.row("a", order="col", note="block"),
+            self.row("a", order="col", note="sequence"),
+            self.row("a", order="row", note=""),
+        ])
+        self.assertIsNone(record_run.verify_grid_problem(good, expected))
+        missing_order = self.census([self.row("a", order="col")])
+        self.assertIn("absent", record_run.verify_grid_problem(missing_order, expected))
+        no_order_col = self.census(
+            [self.row("a")],
+            columns=["regime", "family", "dtype", "m", "n", "batch", "row", "threads", "status"])
+        self.assertIn("no order column", record_run.verify_grid_problem(no_order_col, expected))
+
+    def test_an_undeclared_skipped_row_and_disallowed_status_are_refused(self):
         path = self.census([self.row("a"), self.row("b", status="skipped")])
-        self.assertIn("not ok", record_run.verify_grid_problem(path, self.expected()))
+        self.assertIn("without a declared skip", record_run.verify_grid_problem(path, self.expected()))
+        failed = self.census([self.row("a"), self.row("b", status="failed")])
+        self.assertIn("disallowed status", record_run.verify_grid_problem(failed, self.expected()))
+
+    def test_collector_skipped_family_is_accepted_only_with_declared_reason(self):
+        skips = {"b": "collector has no b"}
+        good = self.census([self.row("a"), self.row("b", status="skipped", note="collector has no b")])
+        self.assertIsNone(record_run.verify_grid_problem(good, self.expected(), collector_skips=skips))
+        missing_note = self.census([self.row("a"), self.row("b", status="skipped", note="")])
+        self.assertIn("declared reason",
+                      record_run.verify_grid_problem(missing_note, self.expected(), collector_skips=skips))
+        not_skipped = self.census([self.row("a"), self.row("b", status="ok")])
+        self.assertIn("must be skipped",
+                      record_run.verify_grid_problem(not_skipped, self.expected(), collector_skips=skips))
+
+    def test_declared_cell_omit_is_accepted_with_declared_reason(self):
+        pop = {"regime": "lu", "families": ["lu"], "n": ["8192x512"], "batch": [1]}
+        expected = self.expected(population=pop)
+        harness_env = {"FBENCH_CELL_OMIT": "lu|8192x512|1|opt_size=oom on host"}
+        skipped_ok = self.census([
+            self.row("lu", regime="lu", m="8192", n="512", status="skipped",
+                     note="omitted by declaration: oom on host"),
+        ])
+        self.assertIsNone(record_run.verify_grid_problem(skipped_ok, expected, harness_env=harness_env))
+        wrong_note = self.census([
+            self.row("lu", regime="lu", m="8192", n="512", status="skipped", note="other reason"),
+        ])
+        self.assertIn("does not carry the declared reason",
+                      record_run.verify_grid_problem(wrong_note, expected, harness_env=harness_env))
+        # A cell omitted in timing may still have been verified as `ok` in the verify census.
+        verified_ok = self.census([self.row("lu", regime="lu", m="8192", n="512", status="ok")])
+        self.assertIsNone(record_run.verify_grid_problem(verified_ok, expected, harness_env=harness_env))
+        # Malformed *_CELL_OMIT fails closed.
+        self.assertIn("malformed declared omission", record_run.verify_grid_problem(
+            verified_ok, expected, harness_env={"FBENCH_CELL_OMIT": "bad-entry-without-equals"}))
+
+    def test_nan_or_inf_diagnostics_on_ok_row_are_refused(self):
+        cols = self.COLUMNS + ["sum", "sum_sq", "max_abs", "weighted"]
+        finite = self.census([
+            self.row("a", sum="1.5", sum_sq="2.25", max_abs="1.5", weighted="0.75"),
+            self.row("b", sum="0.0", sum_sq="0.0", max_abs="0.0", weighted="0.0"),
+        ], columns=cols)
+        self.assertIsNone(record_run.verify_grid_problem(finite, self.expected()))
+        nan_row = self.census([
+            self.row("a", sum="NaN", sum_sq="2.25", max_abs="1.5", weighted="0.75"),
+            self.row("b", sum="0.0", sum_sq="0.0", max_abs="0.0", weighted="0.0"),
+        ], columns=cols)
+        self.assertIn("non-finite diagnostic", record_run.verify_grid_problem(nan_row, self.expected()))
+        inf_row = self.census([
+            self.row("a", sum="1.5", sum_sq="2.25", max_abs="1.5", weighted="-inf"),
+            self.row("b", sum="0.0", sum_sq="0.0", max_abs="0.0", weighted="0.0"),
+        ], columns=cols)
+        self.assertIn("non-finite diagnostic", record_run.verify_grid_problem(inf_row, self.expected()))
+        # Blank diagnostics on a declared skipped row are fine.
+        skipped_blank = self.census([
+            self.row("a", sum="1.5", sum_sq="2.25", max_abs="1.5", weighted="0.75"),
+            self.row("b", status="skipped", note="collector has no b",
+                     sum="", sum_sq="", max_abs="", weighted=""),
+        ], columns=cols)
+        self.assertIsNone(record_run.verify_grid_problem(
+            skipped_blank, self.expected(), collector_skips={"b": "collector has no b"}))
 
     def test_a_missing_cell_is_refused(self):
         path = self.census([self.row("a")])
@@ -2663,10 +2780,20 @@ class VerifyGridTest(unittest.TestCase):
     def test_a_census_without_a_key_column_is_refused(self):
         path = self.dir / "bad.csv"
         path.write_text("family,status\na,ok\n")
-        self.assertIn("no n, batch, dtype, row", record_run.verify_grid_problem(path, self.expected()))
+        problem = record_run.verify_grid_problem(path, self.expected())
+        for col in ("regime", "dtype", "m", "n", "batch", "row", "threads"):
+            self.assertIn(col, problem)
 
     def test_an_arm_that_wrote_no_census_is_refused(self):
         self.assertIn("no verify census", record_run.verify_grid_problem(None, self.expected()))
+
+    def test_population_n_narrowing_keeps_unnamed_populations(self):
+        self.assertEqual(
+            record_run.verify_population_shapes({"regime": "main", "n": ["4", "8", "16"]}, {"4", "16"}),
+            ["4", "16"])
+        self.assertEqual(
+            record_run.verify_population_shapes({"regime": "canary", "n": ["32"]}, {"4", "16"}),
+            ["32"])
 
     def test_a_reference_comparison_is_recognised_in_every_spelling(self):
         # Which form the gate accepts turns on this: an arm handed a reference file has a verdict
@@ -2674,9 +2801,19 @@ class VerifyGridTest(unittest.TestCase):
         self.assertTrue(record_run.declares_reference_csv(["--reference-csv", "ref.csv"]))
         self.assertTrue(record_run.declares_reference_csv(["--reference-csv=ref.csv"]))
         self.assertFalse(record_run.declares_reference_csv(["--rows", "opt_size"]))
-        # A campaign may put it in `measured.harness_args` instead of the suite's `verify_args`.
+        # A campaign may put it in `measured.harness_args` or `recorded_env` instead of `verify_args`.
         self.assertTrue(record_run.declares_reference_csv(["--rows", "opt_size"],
                                                           ["--reference-csv", "ref.csv"]))
+        self.assertTrue(record_run.declares_reference_csv(["--rows", "opt_size"],
+                                                          ["--reference-csv=ref.csv"]))
+        self.assertTrue(record_run.declares_reference_csv(
+            [], [], recorded_env={"REFERENCE_CSV": "data/ref.csv"}))
+        self.assertTrue(record_run.declares_reference_csv(
+            [], [], recorded_env={"BENCH_REFERENCE_CSV": "data/ref.csv"}))
+        self.assertTrue(record_run.declares_reference_csv(
+            [], [], recorded_env={"VERIFY_FLAGS": "--reference-csv=data/ref.csv"}))
+        self.assertFalse(record_run.declares_reference_csv(
+            [], [], recorded_env={"BENCH_REFERENCE_CSV": "", "OTHER": None}))
 
     def test_the_verdict_line_is_accepted_whatever_the_census_looks_like(self):
         self.assertIsNone(record_run.verify_gate_problem(
@@ -2686,10 +2823,18 @@ class VerifyGridTest(unittest.TestCase):
     def test_a_reference_arm_cannot_pass_on_its_census_alone(self):
         # #28's failure mode in reverse: an arm that declared a reference comparison and reported
         # no verdict has not shown that it compared anything, so a clean census is not enough.
-        problem = record_run.verify_gate_problem(
-            "verify: diagnostics written\n", ["--reference-csv", "ref.csv"], [],
-            self.census([self.row("a"), self.row("b")]), self.expected())
-        self.assertIn("reported no verdict", problem)
+        clean = self.census([self.row("a"), self.row("b")])
+        for label, v_args, h_args, r_env in (
+            ("verify_args separate", ["--reference-csv", "ref.csv"], [], None),
+            ("verify_args equals", ["--reference-csv=ref.csv"], [], None),
+            ("harness_args", [], ["--reference-csv=ref.csv"], None),
+            ("recorded_env", [], [], {"BENCH_REFERENCE_CSV": "ref.csv"}),
+        ):
+            with self.subTest(case=label):
+                problem = record_run.verify_gate_problem(
+                    "verify: diagnostics written\n", v_args, h_args, clean, self.expected(),
+                    recorded_env=r_env)
+                self.assertIn("reported no verdict", problem)
 
     def test_an_arm_with_no_reference_passes_on_a_complete_census_and_only_that(self):
         self.assertIsNone(record_run.verify_gate_problem(
@@ -2698,6 +2843,226 @@ class VerifyGridTest(unittest.TestCase):
         self.assertIn("absent", record_run.verify_gate_problem(
             "verify: diagnostics written\n", [], [],
             self.census([self.row("a")]), self.expected()))
+
+
+class VerifyGateWiringTest(unittest.TestCase):
+    """End-to-end wiring of the verify gate inside `record_run.main`."""
+
+    def setUp(self):
+        from tests.frequency_fixture import patch_frequency
+        patch_frequency(self)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name) / "campaign"
+        shutil.copytree(FIXTURE, self.root)
+
+        self.checkout = self.root / "extern/fixture-rs"
+        self.checkout.mkdir(parents=True)
+        git(self.checkout, "init", "-q")
+        (self.checkout / "README").write_text("fixture\n")
+        git(self.checkout, "add", "README")
+        git(self.checkout, "commit", "-q", "-m", "fixture")
+        rev = git(self.checkout, "rev-parse", "HEAD")
+
+        suite = self.root / SUITE_REL
+        sha = hashlib.sha256(suite.read_bytes()).hexdigest()
+        for path in self.root.rglob("*"):
+            if path.suffix in (".yaml", ".rev"):
+                text = path.read_text().replace("@COMMIT@", rev).replace("@SUITE_SHA@", sha)
+                path.write_text(text)
+        descriptor.set_root(self.root)
+        for patcher in (
+            mock.patch.object(record_run, "ancestor_processes", return_value=[]),
+            mock.patch.object(record_run, "l3_domain", return_value={0}),
+            mock.patch.object(record_run, "require_commits_on_remote"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        self.sysfs = pathlib.Path(self.tmp.name) / "sysfs"
+        for cpu in range(8):
+            cpufreq = self.sysfs / f"sys/devices/system/cpu/cpu{cpu}/cpufreq"
+            cpufreq.mkdir(parents=True, exist_ok=True)
+            (cpufreq / "scaling_cur_freq").write_text(str(3_000_000 - cpu * 1000))
+        hwmon = self.sysfs / "sys/class/hwmon/hwmon0"
+        hwmon.mkdir(parents=True, exist_ok=True)
+        (hwmon / "temp1_input").write_text("45500")
+        (hwmon / "temp2_input").write_text("47500")
+        telemetry = mock.patch.object(frequency, "SYSFS_ROOT", str(self.sysfs))
+        telemetry.start()
+        self.addCleanup(telemetry.stop)
+
+    def _run_recorder(self, *, verify_stdout="verify: diagnostics written\n", verify_rc=0,
+                      suite_updates=None, campaign_updates=None, extra_env=None,
+                      v2=True, write_census=True, census_overrides=None):
+        original = campaign.load(self.root / RUN_A_REL / "run.yaml")
+        source_csv = self.root / RUN_A_REL / original["result_files"][0]
+
+        cpath = self.root / "benchmarks/campaign.yaml"
+        cdata = campaign.load(cpath)
+        if v2:
+            cdata["timing"] = {"version": 2, "aa": 3, "reps": 2, "prime_ms": 1}
+        if campaign_updates:
+            for key, val in campaign_updates.items():
+                if isinstance(val, dict) and isinstance(cdata.get(key), dict):
+                    cdata[key].update(val)
+                else:
+                    cdata[key] = val
+        cpath.write_text(yaml.safe_dump(cdata, sort_keys=False))
+
+        if suite_updates:
+            spath = self.root / SUITE_REL
+            sdata = campaign.load(spath)
+            for key, val in suite_updates.items():
+                if key == "runs0":
+                    sdata["runs"][0].update(val)
+                else:
+                    sdata[key] = val
+            spath.write_text(yaml.safe_dump(sdata, sort_keys=False))
+
+        fake_bin = self.root / "fixturebench"
+        fake_bin.write_bytes(b"fake-binary")
+        pin = {"FIXTURE_REV": original["library"]["commit"], "FIXTURE_DIRTY": "false",
+               "FIXTURE_DIR": str(self.checkout), "BUILD_FEATURES": "", "BIN_DIR": str(self.root)}
+        fake_toolkit = {"commit": "1" * 40, "dirty": False, "measured_path": str(TOOLKIT)}
+        recorded_cmds = []
+
+        def fake_child(module, args, **kwargs):
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        def fake_process(args, **kwargs):
+            if "campaign_toolkit.report_run" in args:
+                directory = pathlib.Path(args[args.index("--run-dir") + 1])
+                (directory / "report.md").write_text("probe\n")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            recorded_cmds.append(list(args))
+            if "verify" in args:
+                if write_census and "--csv" in args:
+                    csv_out = pathlib.Path(args[args.index("--csv") + 1])
+                    regime = args[args.index("--regime") + 1]
+                    shapes = args[args.index("--n") + 1].split(",")
+                    batches = args[args.index("--batch") + 1].split(",")
+                    dtypes = args[args.index("--dtype") + 1].split(",")
+                    families = args[args.index("--family") + 1].split(",")
+                    engines = args[args.index("--rows") + 1].split(",")
+                    thr = args[args.index("--threads") + 1]
+                    rows = []
+                    for fam in families:
+                        for dt in dtypes:
+                            for shape in shapes:
+                                dims = shape.split("x")
+                                if len(dims) == 1:
+                                    m = n = dims[0]
+                                    k = m if fam == "gemm" else ""
+                                elif len(dims) == 2:
+                                    m, n, k = dims[0], dims[1], ""
+                                else:
+                                    m, k, n = dims
+                                for b in batches:
+                                    for eng in engines:
+                                        r = {
+                                            "regime": regime, "family": fam, "dtype": dt,
+                                            "m": m, "n": n, "k": k, "batch": b, "row": eng,
+                                            "threads": thr, "status": "ok", "note": "",
+                                        }
+                                        if census_overrides:
+                                            r.update(census_overrides(r))
+                                        rows.append(r)
+                    with csv_out.open("w", newline="") as handle:
+                        w = csv.DictWriter(handle, fieldnames=list(rows[0]))
+                        w.writeheader()
+                        w.writerows(rows)
+                return subprocess.CompletedProcess(args, verify_rc, stdout=verify_stdout, stderr="")
+            if "--csv" in args:
+                shutil.copyfile(source_csv, args[args.index("--csv") + 1])
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+        cli = ["fixture-cpu", "fixture-kernels", "--threads", "1", "--label", "gate",
+               "--allow-local-commits", "--no-publish",
+               "--aa", "3" if v2 else "1", "--reps", "2", "--prime-ms", "1"]
+        with (mock.patch.object(record_run, "build", return_value=pin),
+              mock.patch.object(record_run, "toolkit_identity", return_value=fake_toolkit),
+              mock.patch.object(record_run, "source_changed", return_value=False),
+              mock.patch.object(record_run, "boost_state", return_value={}),
+              mock.patch.object(record_run.observer_audit, "offenders", return_value=([], [], 0)),
+              mock.patch.object(record_run.os, "sched_getaffinity", create=True, return_value={8}),
+              mock.patch.object(record_run, "git", side_effect=lambda path, *args:
+                                original["library"]["commit"] if args[0] == "rev-parse" else ""),
+              mock.patch.object(record_run, "harness_source_state", return_value={"dirty": False}),
+              mock.patch.object(record_run, "protocol_script", return_value=descriptor.current().profiles_file),
+              mock.patch.object(record_run, "vendor_identity", return_value={"vendor.name": "openblas"}),
+              mock.patch.object(record_run, "host_info", return_value=original["host"]),
+              mock.patch.object(record_run.subprocess, "run", side_effect=fake_process),
+              mock.patch.object(descriptor, "run_module", side_effect=fake_child),
+              mock.patch.dict(os.environ, extra_env or {})):
+            code = record_run.main(cli, root=self.root)
+        return code, recorded_cmds
+
+    def test_wiring_no_reference_uses_narrowed_population_n_and_expected_csv_stem(self):
+        # Narrowing `verify.n` to ["4"] narrows the main population ["4", "8"] to ["4"] while
+        # preserving a non-square population ["8192x512"] that `verify.n` does not name.
+        code, cmds = self._run_recorder(
+            suite_updates={
+                "verify": {"n": ["4"]},
+                "runs0": {"populations": [
+                    {"regime": "small", "groups": ["core"], "n": ["4", "8"], "batch": [1]},
+                    {"regime": "rect", "groups": ["core"], "n": ["8192x512"], "batch": [1]},
+                ]},
+            },
+            campaign_updates={"measured": {"recorded_env": ["FBENCH_CELL_OMIT"]}},
+            extra_env={"FBENCH_CELL_OMIT": "mul|8192x512|1|blas-openblas=too large on host"},
+            census_overrides=lambda r: (
+                {"status": "skipped", "note": "omitted: too large on host"}
+                if r["regime"] == "rect" and r["family"] == "mul" and r["row"] == "blas-openblas"
+                else {}
+            ),
+        )
+        self.assertEqual(code, 0)
+        verify_cmds = [c for c in cmds if "verify" in c]
+        self.assertEqual(len(verify_cmds), 2)
+        by_regime = {c[c.index("--regime") + 1]: c for c in verify_cmds}
+        self.assertEqual(by_regime["small"][by_regime["small"].index("--n") + 1], "4")
+        self.assertEqual(by_regime["rect"][by_regime["rect"].index("--n") + 1], "8192x512")
+        self.assertTrue(by_regime["small"][by_regime["small"].index("--csv") + 1].endswith("verify-small-1t.csv"))
+        self.assertTrue(by_regime["rect"][by_regime["rect"].index("--csv") + 1].endswith("verify-rect-1t.csv"))
+
+    def test_wiring_declared_reference_requires_verdict_line_across_sources(self):
+        cases = [
+            ("verify_args separate", {"verify_args": ["--reference-csv", "ref.csv"]}, None, None),
+            ("verify_args equals", {"verify_args": ["--reference-csv=ref.csv"]}, None, None),
+            ("harness_args", None, {"measured": {"harness_args": ["--reference-csv=ref.csv"]}}, None),
+            ("recorded_env", None, {"measured": {"recorded_env": ["BENCH_REFERENCE_CSV"]}},
+             {"BENCH_REFERENCE_CSV": "ref.csv"}),
+        ]
+        for label, s_upd, c_upd, env_upd in cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(SystemExit, "reported no verdict"):
+                    self._run_recorder(
+                        verify_stdout="verify: diagnostics written\n",
+                        suite_updates=s_upd, campaign_updates=c_upd, extra_env=env_upd)
+
+    def test_wiring_declared_reference_passes_when_verdict_is_printed(self):
+        code, cmds = self._run_recorder(
+            verify_stdout="all comparisons within tolerance\n",
+            suite_updates={"verify_args": ["--reference-csv", "ref.csv"]},
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(any("run" in c for c in cmds))
+
+    def test_wiring_write_verify_csv_false_refuses_missing_verdict(self):
+        # Under v1 without cross-arm verification, `write_verify_csv` is False so no census exists.
+        with self.assertRaisesRegex(SystemExit, "wrote no verify census"):
+            self._run_recorder(
+                verify_stdout="verify: diagnostics written\n",
+                v2=False,
+            )
+
+    def test_wiring_nonzero_returncode_and_mismatch_still_refuse(self):
+        with self.assertRaisesRegex(SystemExit, "verify failed"):
+            self._run_recorder(verify_stdout="all comparisons within tolerance\n", verify_rc=1)
+        with self.assertRaisesRegex(SystemExit, "verify failed"):
+            self._run_recorder(
+                verify_stdout="MISMATCH cell 0\nall comparisons within tolerance\n", verify_rc=0)
 
 
 class VendorIdentityTest(unittest.TestCase):

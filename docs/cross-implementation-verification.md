@@ -26,7 +26,7 @@ to `verify-*.csv` (never to the timing CSV):
 | `sum_sq` | `Σ x_i²` (Frobenius² for a matrix) | the same, without cancellation | any permutation |
 | `max_abs` | `max |x_i|` | uninitialised or extreme entries | small errors |
 | `weighted` | `Σ w_i x_i` | **element position**: transposes, stride and padding bugs | - |
-| `status` | `ok` / `skipped: <reason>` | a case that did not run | - |
+| `status` | `ok` / `skipped` (reason in `note`) | a case that did not run | - |
 
 `w_i` is a fixed weight in `[0, 1)` derived from the **linear index** `i` in row-major order:
 
@@ -195,3 +195,24 @@ verify:
 covered) and `status: clean`. The census CSVs stay in `verification_files`. The `verify.families`
 axis proposed in #28 is not implemented. Leaving the block out keeps the old behaviour, which is
 what every campaign did before.
+
+### The pre-timing verify gate
+
+After each `verify` invocation finishes with exit code 0 and without `MISMATCH` on stdout, the
+recorder applies one gate before any timing pass starts:
+
+* **Arms with a declared reference comparison** (`--reference-csv PATH` or `--reference-csv=PATH`
+  in `verify_args` / `harness_args`, or a `REFERENCE_CSV` / `*_REFERENCE_CSV` variable in
+  `recorded_env` / collector `env`) must print `all comparisons within tolerance`. A clean census
+  without that verdict line is refused, so a reference check that did not run cannot pass silently.
+* **Arms without a reference comparison** (for example, external collector arms verified across
+  arms or checked on their own grid) have no verdict line to print; the recorder instead checks the
+  written `verify-<regime>-<t>t.csv` census against the canonical `timing_evidence.expected_cells`
+  grid (`regime`, `family`, `dtype`, `order`, `m`, `n`, `k`, `batch`, `row`, `threads`, after
+  `verify.n` / `verify.threads` narrowing):
+  * no duplicate `(base, note)` rows, no absent declared cells, and no undeclared cells;
+  * `status` must be `ok` (with finite values in any diagnostic column `sum`/`sum_sq`/`max_abs`/
+    `weighted` that is present and non-blank) or a declared `skipped` row carrying its declared
+    reason in `note` per `timing_evidence`'s rules (`collector.skipped_families` must be `skipped`
+    with its declared reason; `*_CELL_OMIT` in `harness_env` allows a `skipped` row carrying the
+    omission reason; undeclared skips and all other statuses are refused).
