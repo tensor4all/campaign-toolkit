@@ -1904,6 +1904,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                                                      "cell": stem,
                                                      "round": rep,
                                                      **cell_frequency,
+                                                     "freq_khz_samples": frequency.sample_minima(sampler.samples),
                                                      "frequency_below_floor": cell_below_flag,
                                                      "below_floor_count": cell_below_count,
                                                      "status": status, "problems": problems})

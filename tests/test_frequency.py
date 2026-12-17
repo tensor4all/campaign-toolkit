@@ -156,6 +156,43 @@ class FrequencyTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             frequency.guard(2_500_000, empty_stats, 0)
 
+    def test_per_cell_frequency_samples_are_recorded_and_validated(self):
+        self.assertEqual(frequency.sample_minima([
+            {"freq_khz": {"0": 2_980_000, "1": 2_970_000}},
+            {"freq_khz": {"0": None, "1": 2_960_000}},
+            {"freq_khz": {"0": None, "1": None}},
+        ]), [2_970_000, 2_960_000])
+        schema = json.loads((TOOLKIT / "schemas/benchmark-run.schema.json").read_text())
+        cell_schema = (schema["properties"]["threads"]["properties"]["frequency"]
+                       ["properties"]["rows"]["additionalProperties"]["properties"]
+                       ["cell_measurements"]["items"]["properties"]["freq_khz_samples"])
+        jsonschema_lite.validate([2_980_000, 2_970_000], cell_schema)
+        with self.assertRaises(jsonschema_lite.ValidationError):
+            jsonschema_lite.validate([3_000_000, 0], cell_schema)
+        manifest = self._frequency_manifest(
+            samples=["run0-small-1t.freq.csv"], cells=1, sample_count=2,
+            freq_khz={"min": 2_980_000, "mean": 2_990_000.0})
+        row = manifest["threads"]["frequency"]["rows"]["1"]
+        cell = {
+            "sample_file": "run0-small-1t.freq.csv",
+            "cell": "run0-small-1t",
+            "round": 0,
+            "sample_count": 2,
+            "freq_khz": {"min": 2_980_000, "mean": 2_990_000.0},
+            "freq_khz_samples": [2_980_000, 3_000_000],
+            "temp_max_c": 47.5,
+            "frequency_below_floor": False,
+            "below_floor_count": 0,
+            "status": "ok",
+            "problems": [],
+        }
+        row["cell_measurements"] = [cell]
+        row["pinned_script"] = frequency.script_identity(TOOLKIT / "benchmarks/scripts/pinned.sh")
+        self.assertEqual(validate_run.frequency_errors(manifest), [])
+        cell["freq_khz_samples"] = [3_000_000, 3_000_000]
+        errors = validate_run.frequency_errors(manifest)
+        self.assertTrue(any("freq_khz_samples min" in e for e in errors), errors)
+
     def test_the_run_schema_rejects_a_zero_sampling_interval(self):
         packaged = TOOLKIT / "campaign_toolkit/schemas/benchmark-run.schema.json"
         top_level = TOOLKIT / "schemas/benchmark-run.schema.json"
@@ -602,6 +639,12 @@ class FrequencyTest(unittest.TestCase):
         self.assertEqual(freq["rows"]["1"]["below_floor_count"], 1)
         self.assertEqual([c["frequency_below_floor"] for c in row_cells], [True, False])
         self.assertEqual([c["below_floor_count"] for c in row_cells], [1, 0])
+        # Each cell carries its own measured in-cell readings, never the host frequency cap.
+        self.assertEqual([c["freq_khz_samples"] for c in row_cells],
+                         [[3_000_000, 2_000_000, 2_980_000],
+                          [2_990_000, 3_000_000, 2_995_000]])
+        self.assertEqual(min(row_cells[0]["freq_khz_samples"]) < 2_850_000, True)
+        self.assertNotEqual(row_cells[1]["freq_khz_samples"], [3_000_000] * 3)
 
         # quiet.json records accepted=True, copied_to, frequency_below_floor=True, below_floor_count,
         # min/median, floor, cell/round.

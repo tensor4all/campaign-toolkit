@@ -67,7 +67,9 @@ neither the measured library nor a vendor library is refused unless
 `commit`: nothing is published from an arm whose revision cannot be stated. The entries are a JSON
 list of `{name, version, commit, path, note, tag, sha256}`, merged into the manifest's `providers`
 and printed on the page's provenance section independently of Cargo-dependency provenance, so an
-external baseline's revision is visible even when it is not a Cargo dependency.
+external baseline's revision is visible even when it is not a Cargo dependency. Each accepted cell
+in `threads.frequency.rows.<t>.cell_measurements` records its own in-cell frequency readings (the
+lowest measured CPU per sample, kHz) in `freq_khz_samples`; older manifests omit the field.
 
 ### External-collector arms (`external_collectors` / `--collector`)
 

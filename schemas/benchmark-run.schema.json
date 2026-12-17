@@ -870,6 +870,11 @@
                             "mean": {"type": "number"}
                           }
                         },
+                        "freq_khz_samples": {
+                          "type": "array",
+                          "items": {"type": "integer", "minimum": 1},
+                          "description": "This cell's own in-cell frequency samples: the lowest measured CPU frequency (kHz) at each accepted sample, in chronological order; absent from older manifests."
+                        },
                         "temp_max_c": {"type": ["number", "null"]},
                         "frequency_below_floor": {"type": "boolean"},
                         "below_floor_count": {"type": "integer", "minimum": 0},
