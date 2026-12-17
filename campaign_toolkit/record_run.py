@@ -855,6 +855,31 @@ def declared_verify_cells(population, shapes, dtypes, engines):
             for engine in engines}
 
 
+def declares_reference_csv(*arg_lists):
+    """Whether a verify argv asks for a reference comparison.
+
+    `--reference-csv PATH` and `--reference-csv=PATH` are the same request, and an arm handed a
+    reference file has a verdict to print whatever a campaign put the flag in.
+    """
+    return any(argument == "--reference-csv" or argument.startswith("--reference-csv=")
+               for arguments in arg_lists for argument in arguments)
+
+
+def verify_gate_problem(stdout, verify_args, harness_args, csv_path, expected):
+    """Why a verify did not leave a clean grid, or None when it did.
+
+    An arm that compared against a reference file says so on its verdict line, and that is the
+    only evidence it may pass on: one that printed no verdict did not run the comparison, whatever
+    its census looks like. An arm with no reference comparison has no verdict to print, and its
+    census is the evidence instead (#28).
+    """
+    if "all comparisons within tolerance" in stdout:
+        return None
+    if declares_reference_csv(verify_args, harness_args):
+        return "it declared a reference comparison, which reported no verdict"
+    return verify_grid_problem(csv_path, expected)
+
+
 def verify_grid_problem(csv_path, expected):
     """Why a verify census is not the declared grid, or None when it is.
 
@@ -862,6 +887,11 @@ def verify_grid_problem(csv_path, expected):
     its correctness evidence: every declared cell present exactly once and every row `ok`. A row
     that is `skipped`/`failed` and a cell that is missing, extra or duplicated are each reported,
     because a shorter or shifted grid must never read as a clean one.
+
+    The compared columns are the axes the request itself names; `m`, `k`, `order` and the thread
+    budget are derived from the declaration, so the run's own evidence check
+    (`timing_evidence.validate`) compares them on the full key before anything is published. What
+    this gate owns is the early abort: a wrong grid stops the run before the timing pass.
     """
     if csv_path is None:
         return "the arm wrote no verify census to check"
@@ -872,21 +902,20 @@ def verify_grid_problem(csv_path, expected):
             missing = [c for c in columns if c not in (reader.fieldnames or [])]
             if missing:
                 return f"{csv_path.name} has no {', '.join(missing)} column"
-            rows = list(reader)
+            seen = set()
+            for row in reader:
+                cell = tuple(row.get(c) or "" for c in columns[:-1])
+                if cell in seen:
+                    return f"cell {cell} is reported twice"
+                if row.get("status") != "ok":
+                    return f"cell {cell} is {row.get('status')!r}, not ok"
+                seen.add(cell)
     except OSError as exc:
         return f"{csv_path.name} cannot be read ({exc})"
-    seen = {}
-    for row in rows:
-        cell = tuple(row.get(c) or "" for c in columns[:-1])
-        if cell in seen:
-            return f"cell {cell} is reported twice"
-        if row.get("status") != "ok":
-            return f"cell {cell} is {row.get('status')!r}, not ok"
-        seen[cell] = row
-    absent = expected - set(seen)
+    absent = expected - seen
     if absent:
         return f"{len(absent)} declared cell(s) are absent, e.g. {sorted(absent)[0]}"
-    undeclared = set(seen) - expected
+    undeclared = seen - expected
     if undeclared:
         return f"{len(undeclared)} cell(s) are not declared, e.g. {sorted(undeclared)[0]}"
     return None
@@ -1613,20 +1642,13 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             guards.append(guard.name)
             if r.returncode != 0 or "MISMATCH" in r.stdout:
                 sys.exit(f"ERROR: verify failed for {population['regime']} {t}T (see {out}); nothing published")
-            if "all comparisons within tolerance" not in r.stdout:
-                # An arm with no reference CSV has nothing to compare against and so nothing to
-                # print a verdict about; its evidence is the v2 census. A suite that declares
-                # `--reference-csv` keeps the verdict line, so a reference check that silently did
-                # not run cannot pass as a clean grid (#28).
-                if "--reference-csv" in verify_args:
-                    problem = "it declared a reference comparison, which reported no verdict"
-                else:
-                    problem = verify_grid_problem(
-                        run_dir / f'{stem}.csv' if write_verify_csv else None,
-                        declared_verify_cells(population, population_n, dtypes, engines))
-                if problem is not None:
-                    sys.exit(f"ERROR: verify did not report a clean grid for "
-                             f"{population['regime']} {t}T: {problem}")
+            problem = verify_gate_problem(
+                r.stdout, verify_args, harness_args,
+                run_dir / f'{stem}.csv' if write_verify_csv else None,
+                declared_verify_cells(population, population_n, dtypes, engines))
+            if problem is not None:
+                sys.exit(f"ERROR: verify did not report a clean grid for "
+                         f"{population['regime']} {t}T: {problem}")
             if write_verify_csv:
                 csv_path = run_dir / f'{stem}.csv'
                 if cross_arm and not csv_path.exists():

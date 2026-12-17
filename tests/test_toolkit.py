@@ -2668,6 +2668,37 @@ class VerifyGridTest(unittest.TestCase):
     def test_an_arm_that_wrote_no_census_is_refused(self):
         self.assertIn("no verify census", record_run.verify_grid_problem(None, self.expected()))
 
+    def test_a_reference_comparison_is_recognised_in_every_spelling(self):
+        # Which form the gate accepts turns on this: an arm handed a reference file has a verdict
+        # to print, and `--reference-csv=PATH` is the same request as `--reference-csv PATH`.
+        self.assertTrue(record_run.declares_reference_csv(["--reference-csv", "ref.csv"]))
+        self.assertTrue(record_run.declares_reference_csv(["--reference-csv=ref.csv"]))
+        self.assertFalse(record_run.declares_reference_csv(["--rows", "opt_size"]))
+        # A campaign may put it in `measured.harness_args` instead of the suite's `verify_args`.
+        self.assertTrue(record_run.declares_reference_csv(["--rows", "opt_size"],
+                                                          ["--reference-csv", "ref.csv"]))
+
+    def test_the_verdict_line_is_accepted_whatever_the_census_looks_like(self):
+        self.assertIsNone(record_run.verify_gate_problem(
+            "all comparisons within tolerance\n", ["--reference-csv", "ref.csv"], [],
+            self.census([self.row("a")]), self.expected()))
+
+    def test_a_reference_arm_cannot_pass_on_its_census_alone(self):
+        # #28's failure mode in reverse: an arm that declared a reference comparison and reported
+        # no verdict has not shown that it compared anything, so a clean census is not enough.
+        problem = record_run.verify_gate_problem(
+            "verify: diagnostics written\n", ["--reference-csv", "ref.csv"], [],
+            self.census([self.row("a"), self.row("b")]), self.expected())
+        self.assertIn("reported no verdict", problem)
+
+    def test_an_arm_with_no_reference_passes_on_a_complete_census_and_only_that(self):
+        self.assertIsNone(record_run.verify_gate_problem(
+            "verify: diagnostics written\n", [], [],
+            self.census([self.row("a"), self.row("b")]), self.expected()))
+        self.assertIn("absent", record_run.verify_gate_problem(
+            "verify: diagnostics written\n", [], [],
+            self.census([self.row("a")]), self.expected()))
+
 
 class VendorIdentityTest(unittest.TestCase):
     def test_vendor_identity_falls_back_to_plain_info(self):

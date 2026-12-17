@@ -143,7 +143,7 @@ descriptor, the pin to `953a2ff9`, then the records and pages.
 | `verify --csv PATH` census | ✗ `--csv` exists only for `run`, and the CSV is seconds/GFLOP/s with diagnostics | write the census: one row per declared cell with `status`/`note`, including declared skips, and the same rotation the run uses |
 | `info` | prints a human-readable environment | add the recorder's `key=value` contract (provider/vendor identity, thread readback), keeping the environment text as extra lines |
 | `--dtype` | ✓ same flag (f32,f64,c32,c64) | as is; the campaign's dtypes decide the grid |
-| verification success line | prints per-case `OK` lines | add the `all comparisons within tolerance` line the recorder requires |
+| verification success line | prints per-case `OK` lines | add the `all comparisons within tolerance` line (an arm that declares a reference comparison must print it) and a census the recorder accepts on its own when the arm has nothing to compare against |
 
 Two policy points from the pre-review are part of this contract: a case whose dtype the corpus fixes is
 *filtered* by dtype rather than multiplied into it (the harness already filters), and a requested engine
@@ -159,9 +159,10 @@ whose build feature is missing (`tblis`) is an **admission failure**, not a `ski
 | `engines::timed_prepare(reps, prepare) -> (value, best)` | same file | unchanged: preparation is excluded from the timed call and stays visible |
 | `report::Results { rows: Vec<Row> }`, `Row { case, group, dtype, engine, threads, m, n, k, macs, seconds, spread, prepare_s, gflops, regular_a, regular_b, notes }`, `write_csv` | `tcbench/report.rs:40-79` | emit the toolkit's columns: `regime` (the label), `family` (the case id), `batch` (unit), `row`, `threads`, `total_ms`, `per_item_us`, `status`, `note`, `samples_ms`, `rayon_threads`, `vendor_threads`; the corpus's own `group`/`macs`/`gflops`/regularity fields stay available in the harness's own report, not in the census CSV |
 | `print_environment()` prints human-readable lines | `tcbench/report.rs:81-100+` | add `key=value` lines for the provider/vendor identity and the thread readback, keeping the environment text as extra lines |
-| `verify` prints per-case `OK` lines | `tcbench/engines/verify.rs` | add the `all comparisons within tolerance` line and the census CSV |
+| `verify` prints per-case `OK` lines | `tcbench/engines/verify.rs` | add the census CSV, and the `all comparisons within tolerance` line if the arm compares against a reference |
 
-The census equality check compares `m`, `n`, `k` as the declaration implies them, so a case whose extents
+The census equality check compares `m`, `n`, `k` as the declaration implies them (`timing_evidence`
+against the manifest, and the recorder's own pre-timing gate on `family`/`n`/`batch`/`dtype`/`row`), so a case whose extents
 are not a matrix (an MPS chain) is declared with a **sentinel numeric shape** and the harness reports that
 sentinel back; the real extents stay in the corpus and in the harness's own output. That is the documented
 fidelity cost of riding the shared system, and the page has to say the case is a program rather than a
