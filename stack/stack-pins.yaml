@@ -81,7 +81,7 @@ libraries:
     version: null
     tag: null
     commit: 52861eea99e507c87c6e1d780b6b3b1df8e39ab2
-    note: "tenferro-rs main at 2026-12-17 (52861eea99e5, reachable from main) adds the trace arms and per-op launch counts recorded by tenferro-benchmark#642 to the 2026-12-15 pin (6ce8cc43bf5d), retaining its CoreOps / *_read / CudaRuntime::stats() -> Result / LinalgBackend API updates and the trace execution counters required by tenferro-benchmark#624 (gpu/nn and cpu/neural_public_api trace arms and per-op launch counts). tenferro-runtime is the crate tensor4all-rs imports as `tenferro`"
+    note: "tenferro-rs main at 2026-12-17 (52861eea99e5, reachable from main) advances the 2026-12-15 pin (6ce8cc43bf5d) with the five activations as core semantic ops (#3138 Step 2, #3144; activation launch counts drop to 1), a public CudaRuntime device memory snapshot (#3125), typed CUDA OOM errors (#3126), counter-based random primitives (#2714 step 3, #3205) and in-place CUDA FFT (#3025, #3131); it retains the CoreOps / *_read / CudaRuntime::stats() -> Result / LinalgBackend API updates and trace execution counters required by tenferro-benchmark#624 (gpu/nn and cpu/neural_public_api trace arms and per-op launch counts). tenferro-benchmark#642 re-collects the trace arms at this pin. tenferro-runtime is the crate tensor4all-rs imports as `tenferro`"
   tensor4all-rs:
     repo: https://github.com/tensor4all/tensor4all-rs
     crate: tensor4all-core
