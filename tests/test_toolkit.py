@@ -2610,6 +2610,65 @@ class CpuSetsTest(unittest.TestCase):
         self.assertTrue(problems and all("does not list" in p for p in problems), problems)
 
 
+class VerifyGridTest(unittest.TestCase):
+    """The verify gate for an arm with no reference comparison (#28).
+
+    Such an arm cannot print a tolerance verdict, so the census is its evidence. The gate has to
+    accept exactly the declared grid and refuse everything else: a skipped row, a missing cell, an
+    extra cell and a duplicated cell are all a different grid.
+    """
+
+    COLUMNS = ["regime", "family", "dtype", "m", "n", "batch", "row", "threads", "status"]
+
+    def setUp(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.population = {"regime": "arm", "families": ["a", "b"], "n": ["4"], "batch": [1]}
+
+    def expected(self):
+        return record_run.declared_verify_cells(self.population, ["4"], ["float64"], ["opt_size"])
+
+    def census(self, rows):
+        path = self.dir / "verify.csv"
+        with open(path, "w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=self.COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+        return path
+
+    def row(self, family, status="ok", **overrides):
+        return {"regime": "arm", "family": family, "dtype": "float64", "m": "1", "n": "4",
+                "batch": "1", "row": "opt_size", "threads": "1", "status": status, **overrides}
+
+    def test_the_complete_all_ok_grid_is_accepted(self):
+        path = self.census([self.row("a"), self.row("b")])
+        self.assertIsNone(record_run.verify_grid_problem(path, self.expected()))
+
+    def test_a_skipped_row_is_refused(self):
+        path = self.census([self.row("a"), self.row("b", status="skipped")])
+        self.assertIn("not ok", record_run.verify_grid_problem(path, self.expected()))
+
+    def test_a_missing_cell_is_refused(self):
+        path = self.census([self.row("a")])
+        self.assertIn("absent", record_run.verify_grid_problem(path, self.expected()))
+
+    def test_an_undeclared_cell_is_refused(self):
+        path = self.census([self.row("a"), self.row("b"), self.row("c")])
+        self.assertIn("not declared", record_run.verify_grid_problem(path, self.expected()))
+
+    def test_a_duplicated_cell_is_refused(self):
+        path = self.census([self.row("a"), self.row("a"), self.row("b")])
+        self.assertIn("twice", record_run.verify_grid_problem(path, self.expected()))
+
+    def test_a_census_without_a_key_column_is_refused(self):
+        path = self.dir / "bad.csv"
+        path.write_text("family,status\na,ok\n")
+        self.assertIn("no n, batch, dtype, row", record_run.verify_grid_problem(path, self.expected()))
+
+    def test_an_arm_that_wrote_no_census_is_refused(self):
+        self.assertIn("no verify census", record_run.verify_grid_problem(None, self.expected()))
+
+
 class VendorIdentityTest(unittest.TestCase):
     def test_vendor_identity_falls_back_to_plain_info(self):
         """A harness whose `info` takes no arguments is still usable (older campaign CLIs)."""

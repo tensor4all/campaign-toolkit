@@ -144,7 +144,7 @@ implementation of all of it:
 
 | what | v1 (as found) | v2 contract |
 | --- | --- | --- |
-| `verify` arguments | `--threads --n --batch --dtype --family` | plus `--regime LABEL --csv PATH`, and a final `all comparisons within tolerance` line on success |
+| `verify` arguments | `--threads --n --batch --dtype --family` | plus `--regime LABEL --csv PATH`, the census below, and on success either the final `all comparisons within tolerance` line (an arm that compared against a reference CSV) or a census whose every declared cell is present once and `ok` (an arm with no reference comparison to report on) |
 | verification census | none | one CSV row per (regime, family, dtype, order, shape, batch, engine row, budget) with `status` and `note`, including declared skips |
 | `run` statistics | one reduced number per row | `--statistic best\|median`, `--reps M`, `--prime-ms MS`, and the chronological calls in a `samples_ms` column |
 | thread budgets | the harness' own choice | per-row `pool_threads` (the harness's own pool; `rayon_threads` is accepted as the historical name) and `vendor_threads` columns that echo the requested budget |
