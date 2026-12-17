@@ -841,6 +841,57 @@ def skipped_of(csv_paths):
     return seen
 
 
+def declared_verify_cells(population, shapes, dtypes, engines):
+    """`(family, shape, batch, dtype, row)` for every cell one verify request names.
+
+    It is exactly the product the recorder passes as `--family`, `--n`, `--batch`, `--dtype` and
+    `--rows`, so a census carrying a different set measured something other than what was asked.
+    """
+    return {(family, str(shape), str(batch), dtype, engine)
+            for family in population["families"]
+            for shape in shapes
+            for batch in population["batch"]
+            for dtype in dtypes
+            for engine in engines}
+
+
+def verify_grid_problem(csv_path, expected):
+    """Why a verify census is not the declared grid, or None when it is.
+
+    An arm with no reference comparison has no tolerance verdict to print, so the grid itself is
+    its correctness evidence: every declared cell present exactly once and every row `ok`. A row
+    that is `skipped`/`failed` and a cell that is missing, extra or duplicated are each reported,
+    because a shorter or shifted grid must never read as a clean one.
+    """
+    if csv_path is None:
+        return "the arm wrote no verify census to check"
+    try:
+        with open(csv_path, newline="") as handle:
+            reader = csv.DictReader(handle)
+            columns = ("family", "n", "batch", "dtype", "row", "status")
+            missing = [c for c in columns if c not in (reader.fieldnames or [])]
+            if missing:
+                return f"{csv_path.name} has no {', '.join(missing)} column"
+            rows = list(reader)
+    except OSError as exc:
+        return f"{csv_path.name} cannot be read ({exc})"
+    seen = {}
+    for row in rows:
+        cell = tuple(row.get(c) or "" for c in columns[:-1])
+        if cell in seen:
+            return f"cell {cell} is reported twice"
+        if row.get("status") != "ok":
+            return f"cell {cell} is {row.get('status')!r}, not ok"
+        seen[cell] = row
+    absent = expected - set(seen)
+    if absent:
+        return f"{len(absent)} declared cell(s) are absent, e.g. {sorted(absent)[0]}"
+    undeclared = set(seen) - expected
+    if undeclared:
+        return f"{len(undeclared)} cell(s) are not declared, e.g. {sorted(undeclared)[0]}"
+    return None
+
+
 def failed_cell(stem, regime, threads, repeat, result, run_dir):
     """The record of a timing cell whose command failed (#163): status, how it ended, where it is archived.
 
@@ -1563,7 +1614,19 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             if r.returncode != 0 or "MISMATCH" in r.stdout:
                 sys.exit(f"ERROR: verify failed for {population['regime']} {t}T (see {out}); nothing published")
             if "all comparisons within tolerance" not in r.stdout:
-                sys.exit(f"ERROR: verify did not report a clean grid for {population['regime']} {t}T")
+                # An arm with no reference CSV has nothing to compare against and so nothing to
+                # print a verdict about; its evidence is the v2 census. A suite that declares
+                # `--reference-csv` keeps the verdict line, so a reference check that silently did
+                # not run cannot pass as a clean grid (#28).
+                if "--reference-csv" in verify_args:
+                    problem = "it declared a reference comparison, which reported no verdict"
+                else:
+                    problem = verify_grid_problem(
+                        run_dir / f'{stem}.csv' if write_verify_csv else None,
+                        declared_verify_cells(population, population_n, dtypes, engines))
+                if problem is not None:
+                    sys.exit(f"ERROR: verify did not report a clean grid for "
+                             f"{population['regime']} {t}T: {problem}")
             if write_verify_csv:
                 csv_path = run_dir / f'{stem}.csv'
                 if cross_arm and not csv_path.exists():
