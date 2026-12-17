@@ -31,6 +31,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import pathlib
 import platform
@@ -45,7 +46,7 @@ import time
 import yaml
 
 from . import allocation, descriptor, diagnostics, hostinfo, observer_audit, frequency, quiet_cell
-from . import link_preflight
+from . import link_preflight, timing_evidence
 from .campaign import (canonical_engines, check_cpu_sets, collector_engines, cpu_sets_for,
                        engines_for_arm, populations, provider_of, same_populations, threads_for,
                        vendor_engines)
@@ -841,31 +842,61 @@ def skipped_of(csv_paths):
     return seen
 
 
-def declared_verify_cells(population, shapes, dtypes, engines):
-    """`(family, shape, batch, dtype, row)` for every cell one verify request names.
+def verify_population_shapes(population, narrow_n):
+    """Shapes one population's verify runs on after optional `verify.n` narrowing.
 
-    It is exactly the product the recorder passes as `--family`, `--n`, `--batch`, `--dtype` and
-    `--rows`, so a census carrying a different set measured something other than what was asked.
+    A population the narrowed grid does not name keeps its own shapes: a canary with one shape
+    is not what the narrowing is for, and an empty list would ask the harness for no shape at
+    all (`invalid shape ""`).
     """
-    return {(family, str(shape), str(batch), dtype, engine)
-            for family in population["families"]
-            for shape in shapes
-            for batch in population["batch"]
-            for dtype in dtypes
-            for engine in engines}
+    narrow = {str(v) for v in (narrow_n or ())}
+    return [n for n in population["n"] if str(n) in narrow] or list(population["n"])
 
 
-def declares_reference_csv(*arg_lists):
-    """Whether a verify argv asks for a reference comparison.
+def declared_verify_cells(population, shapes, dtypes, engines, threads, order=None):
+    """The canonical `timing_evidence.BASE` grid one verify invocation covers.
 
-    `--reference-csv PATH` and `--reference-csv=PATH` are the same request, and an arm handed a
-    reference file has a verdict to print whatever a campaign put the flag in.
+    Delegates directly to `timing_evidence.expected_cells` so square, non-square (`MxN`),
+    3-axis (`MxKxN`), `gemm` (`k=m`), `regime`, `order` and `threads` expansion share one
+    source of truth with v2 evidence validation.
     """
-    return any(argument == "--reference-csv" or argument.startswith("--reference-csv=")
-               for arguments in arg_lists for argument in arguments)
+    run_spec = {
+        "populations": [{**population, "n": list(shapes)}],
+        "dtypes": list(dtypes),
+        "engines": list(engines),
+    }
+    if order:
+        run_spec["order"] = list(order)
+    counts = [threads] if isinstance(threads, (int, str)) else list(threads)
+    return timing_evidence.expected_cells({
+        "run_spec": run_spec,
+        "threads": {"counts": counts},
+    })
 
 
-def verify_gate_problem(stdout, verify_args, harness_args, csv_path, expected):
+def declares_reference_csv(*arg_lists, recorded_env=None):
+    """Whether a verify invocation asks for a reference comparison.
+
+    `--reference-csv PATH` and `--reference-csv=PATH` are the same request, whether passed in
+    `verify_args` or `harness_args`, and a non-empty `REFERENCE_CSV` / `*_REFERENCE_CSV` variable
+    (or `--reference-csv` token) in `recorded_env` declares one as well.
+    """
+    if any(argument == "--reference-csv" or argument.startswith("--reference-csv=")
+           for arguments in arg_lists for argument in arguments):
+        return True
+    for name, value in (recorded_env or {}).items():
+        if not isinstance(value, str) or not value.strip():
+            continue
+        if name == "REFERENCE_CSV" or name.endswith("_REFERENCE_CSV"):
+            return True
+        if any(tok == "--reference-csv" or tok.startswith("--reference-csv=")
+               for tok in value.split()):
+            return True
+    return False
+
+
+def verify_gate_problem(stdout, verify_args, harness_args, csv_path, expected, *,
+                        recorded_env=None, collector_skips=None, harness_env=None):
     """Why a verify did not leave a clean grid, or None when it did.
 
     An arm that compared against a reference file says so on its verdict line, and that is the
@@ -875,47 +906,83 @@ def verify_gate_problem(stdout, verify_args, harness_args, csv_path, expected):
     """
     if "all comparisons within tolerance" in stdout:
         return None
-    if declares_reference_csv(verify_args, harness_args):
+    if declares_reference_csv(verify_args, harness_args, recorded_env=recorded_env):
         return "it declared a reference comparison, which reported no verdict"
-    return verify_grid_problem(csv_path, expected)
+    return verify_grid_problem(
+        csv_path, expected,
+        collector_skips=collector_skips, harness_env=harness_env)
 
 
-def verify_grid_problem(csv_path, expected):
-    """Why a verify census is not the declared grid, or None when it is.
+def verify_grid_problem(csv_path, expected, *, collector_skips=None, harness_env=None):
+    """Why a verify census is not the canonical declared grid, or None when it is.
 
-    An arm with no reference comparison has no tolerance verdict to print, so the grid itself is
-    its correctness evidence: every declared cell present exactly once and every row `ok`. A row
-    that is `skipped`/`failed` and a cell that is missing, extra or duplicated are each reported,
-    because a shorter or shifted grid must never read as a clean one.
+    An arm with no reference comparison has no tolerance verdict to print, so the v2 census is its
+    correctness evidence, checked against the same canonical `timing_evidence.BASE` grid
+    (`timing_evidence.expected_cells`) and skip/omission rules (`collector.skipped_families`,
+    `*_CELL_OMIT`) that `timing_evidence.validate` enforces before publication.
 
-    The compared columns are the axes the request itself names; `m`, `k`, `order` and the thread
-    budget are derived from the declaration, so the run's own evidence check
-    (`timing_evidence.validate`) compares them on the full key before anything is published. What
-    this gate owns is the early abort: a wrong grid stops the run before the timing pass.
+    Every `(base, note)` row must appear at most once, every expected 10-tuple base cell must be
+    present with no undeclared cells, every row must have `status` in `('ok', 'skipped')` (with
+    declared skips carrying their declared reason in `note` and undeclared skips refused), and any
+    diagnostic column (`sum`, `sum_sq`, `max_abs`, `weighted`) present on an `ok` row must carry a
+    finite number.
     """
     if csv_path is None:
         return "the arm wrote no verify census to check"
     try:
+        omissions = timing_evidence.declared_omissions({"harness_env": harness_env or {}})
+    except ValueError as exc:
+        return str(exc)
+    skips = dict(collector_skips or {})
+    try:
         with open(csv_path, newline="") as handle:
             reader = csv.DictReader(handle)
-            columns = ("family", "n", "batch", "dtype", "row", "status")
-            missing = [c for c in columns if c not in (reader.fieldnames or [])]
+            fieldnames = reader.fieldnames or []
+            required = [
+                c for c in timing_evidence.BASE
+                if c not in ("order", "k")
+                or any(cell[timing_evidence.BASE.index(c)] for cell in expected)
+            ] + ["status"]
+            missing = [c for c in required if c not in fieldnames]
             if missing:
                 return f"{csv_path.name} has no {', '.join(missing)} column"
             seen = set()
             for row in reader:
-                cell = tuple(row.get(c) or "" for c in columns[:-1])
-                if cell in seen:
-                    return f"cell {cell} is reported twice"
-                if row.get("status") != "ok":
-                    return f"cell {cell} is {row.get('status')!r}, not ok"
-                seen.add(cell)
+                key = tuple(row.get(c) or "" for c in timing_evidence.BASE) + (row.get("note") or "",)
+                base, note = key[:-1], key[-1]
+                if key in seen:
+                    return f"cell {key} is reported twice"
+                status = row.get("status")
+                if status not in ("ok", "skipped"):
+                    return f"cell {key} has disallowed status {status!r}"
+                family = base[1]
+                if family in skips:
+                    reason = skips[family]
+                    if status != "skipped" or reason not in note:
+                        return (f"collector-skipped family {family!r} cell {base} must be "
+                                f"skipped with declared reason {reason!r} in its note")
+                elif status == "skipped":
+                    omit_reason = timing_evidence.omitted_reason(base, omissions)
+                    if omit_reason is None:
+                        return f"cell {base} is skipped without a declared skip or omission"
+                    if omit_reason not in note:
+                        return (f"declared omission cell {base} does not carry the declared "
+                                f"reason {omit_reason!r} in its note {note!r}")
+                else:
+                    for col in diagnostics.DIAGNOSTICS:
+                        raw = row.get(col)
+                        if raw is not None and str(raw).strip() != "":
+                            val = diagnostics.number(row, col)
+                            if val is None or not math.isfinite(val):
+                                return f"cell {key} has non-finite diagnostic {col}={raw!r}"
+                seen.add(key)
     except OSError as exc:
         return f"{csv_path.name} cannot be read ({exc})"
-    absent = expected - seen
+    bases = {key[:-1] for key in seen}
+    absent = expected - bases
     if absent:
         return f"{len(absent)} declared cell(s) are absent, e.g. {sorted(absent)[0]}"
-    undeclared = seen - expected
+    undeclared = bases - expected
     if undeclared:
         return f"{len(undeclared)} cell(s) are not declared, e.g. {sorted(undeclared)[0]}"
     return None
@@ -1609,12 +1676,12 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             sys.exit(f"ERROR: verify.n names {sorted(unknown)}, which the declaration does not "
                      f"cover; a check may narrow the grid, never widen it")
     verify_threads = [t for t in threads if str(t) == str(verify_budget)] if verify_budget is not None else threads
+    harness_env = {name: env.get(name) for name in d.recorded_env} if d.recorded_env else {}
+    verify_ref_env = {**harness_env, **(dict(collector_cfg.get("env") or {}) if collector_cfg else {})}
+    collector_skips = dict(collector_cfg.get("skipped_families") or {}) if collector_cfg else {}
     verified_n = []
     for population in covered:
-        # A population the narrowed grid does not name keeps its own shapes: a canary with one shape
-        # is not what the narrowing is for, and an empty list would ask the harness for no shape at
-        # all (`invalid shape ""`).
-        population_n = ([n for n in population["n"] if str(n) in narrow_n] or list(population["n"]))
+        population_n = verify_population_shapes(population, narrow_n)
         verified_n.append({"regime": population["regime"], "shapes": [str(n) for n in population_n]})
         for t in verify_threads:
             stem = f"verify-{population['regime']}-{t}t"
@@ -1645,7 +1712,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             problem = verify_gate_problem(
                 r.stdout, verify_args, harness_args,
                 run_dir / f'{stem}.csv' if write_verify_csv else None,
-                declared_verify_cells(population, population_n, dtypes, engines))
+                declared_verify_cells(population, population_n, dtypes, engines, t, order=order),
+                recorded_env=verify_ref_env,
+                collector_skips=collector_skips,
+                harness_env=harness_env)
             if problem is not None:
                 sys.exit(f"ERROR: verify did not report a clean grid for "
                          f"{population['regime']} {t}T: {problem}")
