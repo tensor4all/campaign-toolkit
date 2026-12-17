@@ -318,7 +318,8 @@ def _toolchain(run_dir):
 
 
 def _power(run_dir):
-    """`boost off, governor performance` from the manifest's `host.power`, '' when unrecorded."""
+    """`boost off, governor performance` (or `turbo off`/`turbo on` on Intel) from the manifest's
+    `host.power`, '' when unrecorded."""
     power = ((_load_yaml(pathlib.Path(run_dir) / 'run.yaml').get('host') or {}).get('power') or {})
     parts = []
     boost = hostinfo.boost_text(power)
