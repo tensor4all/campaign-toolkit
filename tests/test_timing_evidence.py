@@ -782,6 +782,36 @@ class TimingEvidenceTest(unittest.TestCase):
         self.assertEqual(timing_evidence.declared_omissions(
             {'harness_env': {'FBENCH_CELL_OMITS': None, 'FBENCH_CELL_OMIT': ''}}), [])
 
+    def test_a_campaign_without_order_or_k_renders_a_declared_omission(self):
+        """A CSV with neither `order` nor `k` (tlinalg-benchmark's csv_columns) is reportable.
+
+        `timing_evidence.cell()` reads a cell's base with `.get`; `best_per_case` indexed the
+        same columns directly, so a declared omission raised KeyError before a page was
+        rendered (campaign-toolkit#176).
+        """
+        fixture = pathlib.Path(__file__).parent / 'fixture'
+        shutil.copytree(fixture / 'benchmarks', self.root / 'benchmarks')
+        descriptor.set_root(self.root)
+        rows = [
+            {'regime': 'small', 'family': 'mul', 'dtype': 'f64', 'm': '2', 'n': '2',
+             'batch': '1', 'row': 'candidate', 'threads': '1', 'status': 'ok', 'note': '',
+             'samples_ms': json.dumps([1, 3]), 'total_ms': '2', 'per_item_us': '2000',
+             'pool_threads': '1', 'vendor_threads': '1', 'repeat': 'run0'},
+            {'regime': 'small', 'family': 'mul', 'dtype': 'f64', 'm': '4', 'n': '4',
+             'batch': '1', 'row': 'vendor', 'threads': '1', 'status': 'skipped',
+             'note': 'a 1-thread run does not measure the pool row', 'samples_ms': '',
+             'total_ms': '', 'per_item_us': '', 'pool_threads': '1', 'vendor_threads': '1',
+             'repeat': 'run0'},
+        ]
+        omissions = timing_evidence.declared_omissions(
+            {'harness_env': {'FBENCH_CELL_OMIT':
+                             '*|4|1|vendor=a 1-thread run does not measure the pool row'}})
+        best, skipped, _, _ = report_run.best_per_case(rows, {'version': 2, 'repetitions': 2},
+                                                       omissions)
+        # the declared omission is dropped, not turned into a "not applicable" skip
+        self.assertEqual(skipped, {})
+        self.assertEqual([(key[0], int(key[-1])) for key in best], [('small', 1)])
+
     def _omitted_render_fixture(self, note=True):
         """The checked-shape fixture (vendor omitted at mul|2) with a note-carrying skipped row."""
         manifest = copy.deepcopy(self.manifest)
