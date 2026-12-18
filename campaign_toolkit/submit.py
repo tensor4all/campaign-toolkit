@@ -1136,7 +1136,7 @@ def verify_binary_dependencies(
         f"links=$(LC_ALL=C ldd {quoted} 2>&1) || {{ printf '%s\\n' \"$links\" >&2; exit 1; }}",
         "if [[ $links =~ '=>'[[:space:]]+'not found' ]]; then printf '%s\\n' \"$links\" >&2; exit 1; fi",
         shlex.join([entries.get("python", spec.python), "-c", "import sys; print(sys.version)"]),
-        f"{quoted} --version",
+        f"timeout --kill-after=2s 10s {quoted} --version </dev/null",
     ])
     result = ssh_runner(_remote_shell_cmd(spec, " && ".join(statements)))
     if result.returncode:
