@@ -1440,5 +1440,60 @@ class SubmitDryRunTest(unittest.TestCase):
         )
 
 
+class BinaryDependencyProbeTest(unittest.TestCase):
+    """`--version` is the probe; a binary without that flag falls back to `info`."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="submit-dep-probe-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        ldd = self.tmp / "ldd"
+        ldd.write_text("#!/bin/sh\necho 'libc.so.6 => /lib/libc.so.6'\n")
+        ldd.chmod(0o755)
+        self._path = mock.patch.dict(os.environ, {"PATH": f"{self.tmp}:{os.environ['PATH']}"})
+        self._path.start()
+        self.addCleanup(self._path.stop)
+
+    def _binary(self, name, body):
+        path = self.tmp / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+        return path
+
+    def _verify(self, binary):
+        resolved = {
+            "entries": [
+                submit.ResolvedPath("binary", str(binary), "--binary"),
+                submit.ResolvedPath("python", sys.executable, "--python"),
+            ],
+            "workdir": None,
+        }
+        submit.verify_binary_dependencies(submit.JobSpec(), resolved, ssh_runner=submit.default_runner)
+
+    def test_unsupported_version_flag_falls_back_to_info(self):
+        binary = self._binary(
+            "fbench",
+            "case \"$1\" in\n"
+            "  info) exit 0;;\n"
+            "  --version) echo 'error: unrecognized argument --version' >&2; "
+            "echo 'usage: fbench info|verify|run' >&2; exit 2;;\n"
+            "esac\nexit 2",
+        )
+        self._verify(binary)
+
+    def test_supported_version_failing_nonzero_still_fails(self):
+        binary = self._binary("bench", "echo 'bench --version boom' >&2; exit 3")
+        with self.assertRaisesRegex(submit.SubmitError, "version check failed"):
+            self._verify(binary)
+
+    def test_exit_2_without_unsupported_flag_marker_still_fails(self):
+        binary = self._binary("bench", "echo 'internal error' >&2; exit 2")
+        with self.assertRaisesRegex(submit.SubmitError, "internal error"):
+            self._verify(binary)
+
+    def test_missing_binary_still_fails(self):
+        with self.assertRaisesRegex(submit.SubmitError, "version check failed"):
+            self._verify(self.tmp / "missing-bench")
+
+
 if __name__ == "__main__":
     unittest.main()

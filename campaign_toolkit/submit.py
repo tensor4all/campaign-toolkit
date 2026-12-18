@@ -1137,11 +1137,28 @@ def verify_binary_dependencies(
         statements.append(f"cd {shlex.quote(resolved['workdir'])}")
     statements.extend(f"export {k}={shlex.quote(v)}" for k, v in _job_export_env(spec, resolved).items())
     quoted = shlex.quote(binary)
+    version_probe = f"timeout --kill-after=2s 10s {quoted} --version </dev/null"
+    info_probe = f"timeout --kill-after=2s 10s {quoted} info </dev/null"
+    # A benchmark that predates `--version` (fbench answers only info|verify|run) rejects
+    # it the way an unknown flag is rejected: exit 2 plus a usage/unrecognized-argument
+    # marker. That pair is the only case that falls back to `info`. A supported
+    # `--version` that fails (any other status, or exit 2 without such a marker), a
+    # missing binary (127), a permission error (126) and a timeout (124/137) stay fatal.
+    probe = (
+        "probe_status=0; "
+        f"probe_out=$({version_probe} 2>&1) || probe_status=$?; "
+        'if [ "$probe_status" -ne 0 ]; then '
+        'if [ "$probe_status" -eq 2 ] && printf \'%s\' "$probe_out" '
+        "| grep -Eqi 'unrecognized|unexpected|unknown|usage|invalid'; then "
+        f"info_out=$({info_probe} 2>&1) || "
+        '{ printf \'%s\\n\' "$probe_out" "$info_out" >&2; exit 1; }; '
+        'else printf \'%s\\n\' "$probe_out" >&2; exit 1; fi; fi'
+    )
     statements.extend([
         f"links=$(LC_ALL=C ldd {quoted} 2>&1) || {{ printf '%s\\n' \"$links\" >&2; exit 1; }}",
         "if [[ $links =~ '=>'[[:space:]]+'not found' ]]; then printf '%s\\n' \"$links\" >&2; exit 1; fi",
         shlex.join([entries.get("python", spec.python), "-c", "import sys; print(sys.version)"]),
-        f"timeout --kill-after=2s 10s {quoted} --version </dev/null",
+        "{ " + probe + "; }",
     ])
     result = ssh_runner(_remote_shell_cmd(spec, " && ".join(statements)))
     if result.returncode:

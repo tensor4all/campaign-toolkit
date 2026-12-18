@@ -677,7 +677,10 @@ preflight first and submits only after every check passes):
    `ERROR: <checkout>/benchmarks/scripts/pinned.sh: requires boundary protocol b1; update this script in its owning repository before measuring (found b0, required b1; checkout <checkout>)`.
    This check always runs for plain calls, `--dry-run`, and `--submit` alike and cannot be skipped.
 4. **Link preflight**: under the resolved job environment on the target, runs `ldd` on the
-   configured benchmark binary and checks that Python starts and the binary accepts `--version`.
+   configured benchmark binary and checks that Python starts and the binary answers a version
+   probe: `--version` (exit 0), or `info` (exit 0) when `--version` is rejected as an unknown
+   flag (exit 2 with a usage/unrecognized-argument marker). A binary that supports `--version`
+   but fails it, a missing binary, a permission error and a timeout all still fail.
    If configured, `campaign_toolkit.link_preflight` also runs the build probes and prints
    `[link] preflight PASS (0 missing)`.
 5. **Exact `sbatch` preview**: prints `[would submit] env K=V ... sbatch --time=...` when exported environment overrides are present (otherwise `[would submit] sbatch --time=...`) and exits `0` without
