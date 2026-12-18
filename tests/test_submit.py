@@ -128,6 +128,8 @@ class FakeCluster:
                 stderr=self.pinned_script_stderr,
             )
         joined = " ".join(cmd)
+        if "links=$(LC_ALL=C ldd " in joined:
+            return submit.CommandResult(returncode=0)
         if "campaign_toolkit.link_preflight" in joined:
             self.link_preflight_calls.append(list(cmd))
             return submit.CommandResult(
@@ -165,6 +167,55 @@ def base_cli_args(*extra: str) -> list[str]:
 
 
 class SubmitDryRunTest(unittest.TestCase):
+    def test_missing_ssh_route_fails_without_local_fallback(self):
+        fake = FakeCluster()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            code = submit.main(["--campaign", "camp", "--script", "job.sbatch"],
+                               ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner, stderr=err)
+        self.assertEqual(code, 2)
+        self.assertIn("missing target SSH route", err.getvalue())
+        self.assertEqual(fake.ssh_calls, [])
+        self.assertEqual(fake.sbatch_calls, [])
+
+    def test_actual_binary_preflight_on_target(self):
+        for failure in (None, "libmkl_rt.so", "host unreachable"):
+            with self.subTest(failure=failure):
+                fake = FakeCluster()
+                probe_calls = []
+
+                def ssh_runner(cmd):
+                    command = " ".join(cmd)
+                    if failure == "host unreachable":
+                        return submit.CommandResult(255, stderr=failure)
+                    if "links=$(LC_ALL=C ldd " in command:
+                        probe_calls.append(command)
+                        script = shlex.split(cmd[-1])[-1]
+                        script = script.replace(shlex.quote(SYNTHETIC_PATHS["binary"]), "/bin/true")
+                        script = script.replace(shlex.quote(SYNTHETIC_PATHS["python"]), shlex.quote(sys.executable))
+                        script = " && ".join(script.split(" && ")[1:])  # skip the synthetic target cwd
+                        ldd_output = f"{failure} => not found" if failure else "libc.so.6 => /lib/libc.so.6"
+                        return submit.default_runner([
+                            "bash", "-c", f"ldd() {{ printf '%s\\n' {shlex.quote(ldd_output)}; }}; {script}",
+                        ])
+                    return fake.ssh_runner(cmd)
+
+                out, err = io.StringIO(), io.StringIO()
+                code = submit.main(["--dry-run", *base_cli_args()], ssh_runner=ssh_runner,
+                                   sbatch_runner=fake.sbatch_runner, stdout=out, stderr=err)
+                self.assertEqual(fake.sbatch_calls, [])
+                if failure != "host unreachable":
+                    self.assertEqual(len(probe_calls), 1)
+                    self.assertIn(SYNTHETIC_PATHS["binary"] + " --version", probe_calls[0])
+                if failure:
+                    self.assertNotEqual(code, 0)
+                    self.assertIn(failure, err.getvalue())
+                    self.assertIn("evo2", err.getvalue())
+                    self.assertNotIn("[would submit]", out.getvalue())
+                else:
+                    self.assertEqual(code, 0, err.getvalue())
+                    self.assertIn("[would submit] sbatch", out.getvalue())
+
     def test_all_paths_present_exact_output_and_never_submits(self):
         fake = FakeCluster()
         out, err = io.StringIO(), io.StringIO()
@@ -613,7 +664,7 @@ class SubmitDryRunTest(unittest.TestCase):
         (tmp / "benchmarks" / "campaign.yaml").write_text(
             yaml.safe_dump({"measured": {"extern_dir": "bin/../measured checkout"}})
         )
-        (tmp / "bin" / "bench").write_text("")
+        shutil.copy2("/bin/true", tmp / "bin" / "bench")
         (tmp / "profile.toml").write_text("name = 'fixture'\n")
         (tmp / "job.sbatch").write_text("#!/bin/sh\n")
 
@@ -934,7 +985,7 @@ class SubmitDryRunTest(unittest.TestCase):
             req_lib,
         ):
             d.mkdir(parents=True)
-        (workdir / "bin" / "bench").write_text("")
+        shutil.copy2("/bin/true", workdir / "bin" / "bench")
         (workdir / "benchmarks" / "scripts" / "pinned.sh").write_text(
             "#!/usr/bin/env bash\n# boundary-protocol: b1\n",
             encoding="utf-8",
@@ -1050,7 +1101,7 @@ class SubmitDryRunTest(unittest.TestCase):
         req_lib = tmp / "required" / "lib"
         for d in (home, workdir / "bin", workdir / "benchmarks" / "scripts", req_toolkit, req_mkl, req_lib):
             d.mkdir(parents=True)
-        (workdir / "bin" / "bench").write_text("")
+        shutil.copy2("/bin/true", workdir / "bin" / "bench")
         (workdir / "benchmarks" / "scripts" / "pinned.sh").write_text(
             "#!/usr/bin/env bash\n# boundary-protocol: b1\n",
             encoding="utf-8",
