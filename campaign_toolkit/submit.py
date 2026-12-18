@@ -1139,9 +1139,9 @@ def verify_binary_dependencies(
     quoted = shlex.quote(binary)
     version_probe = f"timeout --kill-after=2s 10s {quoted} --version </dev/null"
     info_probe = f"timeout --kill-after=2s 10s {quoted} info </dev/null"
-    # A benchmark that predates `--version` (fbench answers only info|verify|run) rejects
-    # it the way an unknown flag is rejected: exit 2 plus a usage/unrecognized-argument
-    # marker. That pair is the only case that falls back to `info`. A supported
+    # A benchmark that predates `--version` (it implements only its own subcommands)
+    # rejects it the way an unknown flag is rejected: exit 2 plus a usage/unrecognized-
+    # argument marker. That pair is the only case that falls back to `info`. A supported
     # `--version` that fails (any other status, or exit 2 without such a marker), a
     # missing binary (127), a permission error (126) and a timeout (124/137) stay fatal.
     probe = (
