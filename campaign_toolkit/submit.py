@@ -136,6 +136,7 @@ class JobSpec:
     nodes: int | None = None
     ntasks: int | None = None
     cpus_per_task: int | None = None
+    gres: str | None = None
     mem: str | None = None
     exclusive: bool = False
     output: str | None = None
@@ -1126,7 +1127,11 @@ def verify_binary_dependencies(
     entries = {entry.role: entry.path for entry in resolved["entries"]}
     binary = entries.get("binary")
     if not binary:
-        return
+        raise SubmitError(
+            f"no benchmark binary configured for dependency/link preflight on {spec.host or 'local host'} "
+            "(pass --binary or set binary in the repository config)",
+            exit_code=2,
+        )
     statements = []
     if resolved.get("workdir"):
         statements.append(f"cd {shlex.quote(resolved['workdir'])}")
@@ -1241,6 +1246,8 @@ def build_sbatch_argv(
         argv.append(f"--ntasks={spec.ntasks}")
     if spec.cpus_per_task is not None:
         argv.append(f"--cpus-per-task={spec.cpus_per_task}")
+    if spec.gres:
+        argv.append(f"--gres={spec.gres}")
     if spec.mem:
         argv.append(f"--mem={spec.mem}")
     if spec.exclusive:
@@ -1378,14 +1385,16 @@ def run_submit(
     protocol_result = verify_boundary_protocol(spec, resolved, ssh_runner=ssh_runner)
     verify_binary_dependencies(spec, resolved, ssh_runner=ssh_runner)
     link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
+    export_kv = _job_export_env(spec, resolved)
     sbatch_argv = build_sbatch_argv(spec, resolved=resolved)
-    sbatch_line = format_sbatch_line(sbatch_argv)
+    sbatch_exec_argv = _sbatch_exec_argv(sbatch_argv, export_kv)
+    sbatch_line = format_sbatch_line(sbatch_exec_argv)
     report = format_dry_run_report(
         spec,
         entries,
         verified,
         link_result,
-        sbatch_argv,
+        sbatch_exec_argv,
         boundary_protocol=protocol_result,
         include_dry_footer=not is_submit,
     )
@@ -1400,12 +1409,11 @@ def run_submit(
             "boundary_protocol": protocol_result,
             "link_preflight": link_result,
             "sbatch_argv": sbatch_argv,
+            "sbatch_exec_argv": sbatch_exec_argv,
             "sbatch_line": sbatch_line,
             "text": report,
         }
 
-    export_kv = _job_export_env(spec, resolved)
-    sbatch_exec_argv = _sbatch_exec_argv(sbatch_argv, export_kv)
     resolved_workdir = resolved.get("workdir")
     if spec.host:
         sbatch_exec_line = format_sbatch_line(sbatch_exec_argv)
@@ -1430,6 +1438,7 @@ def run_submit(
         "boundary_protocol": protocol_result,
         "link_preflight": link_result,
         "sbatch_argv": sbatch_argv,
+        "sbatch_exec_argv": sbatch_exec_argv,
         "sbatch_line": sbatch_line,
         "job_id": job_id,
         "stdout": res.stdout,
@@ -1492,7 +1501,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--host", "--ssh-route", dest="host", default=None,
                     help="target SSH host/route (e.g. evo2 or evo2_vpn); pass --local for local execution")
     ap.add_argument("--local", action="store_true",
-                    help="run locally without SSH (overrides --host / CAMPAIGN_SUBMIT_HOST)")
+                    help="run locally without SSH (overrides --host and repository config route)")
     ap.add_argument("--ssh-bin", default=None, help="ssh executable (default: ssh)")
     ap.add_argument("--ssh-identity", default=None,
                     help="optional SSH identity key path (-i PATH; env: CAMPAIGN_SUBMIT_SSH_KEY)")
@@ -1537,6 +1546,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("-N", "--nodes", type=int, default=None, help="Slurm --nodes")
     ap.add_argument("-n", "--ntasks", type=int, default=None, help="Slurm --ntasks")
     ap.add_argument("-c", "--cpus-per-task", type=int, default=None, help="Slurm --cpus-per-task")
+    ap.add_argument("--gres", default=None, help="Slurm --gres (e.g. gpu:1)")
     ap.add_argument("--mem", default=None, help="Slurm --mem")
     ap.add_argument("--exclusive", action="store_true", default=None, help="Slurm --exclusive")
     ap.add_argument("-o", "--output", default=None, help="Slurm --output")
@@ -1560,8 +1570,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def spec_from_args(args: argparse.Namespace) -> JobSpec:
-    """Merge optional YAML config with CLI flags into a ``JobSpec``."""
-    cfg = load_config_file(args.config) if args.config else {}
+    """Merge optional YAML config with CLI flags into a ``JobSpec``.
+
+    With no ``--config``, a repository's committed ``benchmarks/submit.yaml`` in the
+    current directory is the default job/route config, so the measuring target is
+    resolved from the repository rather than the calling host.
+    """
+    config_path = args.config
+    if config_path is None:
+        default_config = pathlib.Path.cwd() / "benchmarks" / "submit.yaml"
+        if default_config.is_file():
+            config_path = str(default_config)
+    cfg = load_config_file(config_path) if config_path else {}
 
     def pick(cli_val: Any, key: str, default: Any = None) -> Any:
         if cli_val is not None:
@@ -1600,11 +1620,14 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
     if args.local:
         host = None
     else:
-        env_host = os.environ.get("CAMPAIGN_SUBMIT_SSH_ROUTE") or os.environ.get("CAMPAIGN_SUBMIT_HOST") or None
         cfg_host = cfg.get("ssh_route") if cfg.get("ssh_route") is not None else cfg.get("host")
-        host = args.host if args.host is not None else (cfg_host if cfg_host is not None else env_host)
+        host = args.host if args.host is not None else cfg_host
         if not host or not str(host).strip():
-            raise SubmitError("missing target SSH route (configure ssh_route, pass --ssh-route, or use --local)", exit_code=2)
+            raise SubmitError(
+                "missing target SSH route (set ssh_route in benchmarks/submit.yaml or --config, "
+                "pass --ssh-route, or use --local)",
+                exit_code=2,
+            )
 
     ssh_identity = pick(
         args.ssh_identity,
@@ -1648,6 +1671,7 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         nodes=pick(args.nodes, "nodes"),
         ntasks=pick(args.ntasks, "ntasks"),
         cpus_per_task=pick(args.cpus_per_task, "cpus_per_task"),
+        gres=pick(args.gres, "gres"),
         mem=pick(args.mem, "mem"),
         exclusive=exclusive,
         output=pick(args.output, "output"),

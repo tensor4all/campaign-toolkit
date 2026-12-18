@@ -214,7 +214,7 @@ class SubmitDryRunTest(unittest.TestCase):
                     self.assertNotIn("[would submit]", out.getvalue())
                 else:
                     self.assertEqual(code, 0, err.getvalue())
-                    self.assertIn("[would submit] sbatch", out.getvalue())
+                    self.assertIn("sbatch --time=00:30:00", out.getvalue())
 
     def test_all_paths_present_exact_output_and_never_submits(self):
         fake = FakeCluster()
@@ -248,7 +248,12 @@ class SubmitDryRunTest(unittest.TestCase):
             "[link] LINK PREFLIGHT OK",
             "[link] preflight PASS (0 missing)",
             (
-                "[would submit] sbatch --time=00:30:00 --job-name=gemm-152 --dependency=afterok:141 "
+                "[would submit] env "
+                f"PYTHONPATH={SYNTHETIC_PATHS['toolkit_root']} "
+                f"MKLROOT={SYNTHETIC_PATHS['mkl']} "
+                f"LD_LIBRARY_PATH={SYNTHETIC_PATHS['ld_dir']} "
+                "CARGO_BUILD_JOBS=4 "
+                "sbatch --time=00:30:00 --job-name=gemm-152 --dependency=afterok:141 "
                 f"--chdir={SYNTHETIC_PATHS['workdir']} "
                 f"--export=ALL,PYTHONPATH={SYNTHETIC_PATHS['toolkit_root']},"
                 f"MKLROOT={SYNTHETIC_PATHS['mkl']},"
@@ -688,7 +693,7 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("[local] existence: all 5 paths present", proc.stdout)
         self.assertIn(f"[protocol] {measured / 'benchmarks' / 'scripts' / 'pinned.sh'}  b1 (required b1)  ok", proc.stdout)
-        self.assertIn("[would submit] sbatch --time=00:30:00", proc.stdout)
+        self.assertIn("sbatch --time=00:30:00", proc.stdout)
         self.assertNotIn("--partition", proc.stdout)
         self.assertIn("[dry run] nothing submitted — re-run with --submit to enqueue.", proc.stdout)
 
