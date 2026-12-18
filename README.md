@@ -685,7 +685,7 @@ preflight first and submits only after every check passes):
    `--partition` (using the default `perf` partition); longer limits include
    `--partition=<partition>` (default `bench`).
 
-From a worker without the benchmark toolchain, pass `--ssh-route` (or set `ssh_route` in the job YAML passed with `--config`); use `--local` only to check the calling host.
+From a slot that is not the measuring host, commit the target route and job fields in `benchmarks/submit.yaml` (loaded by default; or pass `--config PATH`); the route comes from that repository config, never the slot's environment or hostname, and `--local` only checks the calling host.
 
 ```bash
 python3 scripts/submit.py --campaign my-campaign --dry-run --ssh-route evo2 \
