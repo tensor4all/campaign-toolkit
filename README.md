@@ -680,7 +680,7 @@ preflight first and submits only after every check passes):
    configured benchmark binary and checks that Python starts and the binary accepts `--version`.
    If configured, `campaign_toolkit.link_preflight` also runs the build probes and prints
    `[link] preflight PASS (0 missing)`.
-5. **Exact `sbatch` preview**: prints `[would submit] sbatch --time=...` and exits `0` without
+5. **Exact `sbatch` preview**: prints `[would submit] env K=V ... sbatch --time=...` when exported environment overrides are present (otherwise `[would submit] sbatch --time=...`) and exits `0` without
    submitting. Time limits of 30 minutes or less (`<= 30m`, default `--time=00:30:00`) omit
    `--partition` (using the default `perf` partition); longer limits include
    `--partition=<partition>` (default `bench`).
