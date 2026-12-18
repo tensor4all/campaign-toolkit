@@ -91,7 +91,7 @@ def best_per_case(rows, policy=None, omissions=()):
         key = (row["regime"], case_name(row, variants=v2), row["dtype"],
                *(row[a] for a in axes), int(row["threads"]))
         if row["status"] == "skipped":
-            if omissions and omitted_reason(tuple(row[c] for c in BASE), omissions) is not None:
+            if omissions and omitted_reason(tuple(row.get(c, '') for c in BASE), omissions) is not None:
                 continue
             skipped.setdefault((row["regime"], int(row["threads"])), set()).add(
                 f"{row['family']}/{row['m']}x{row['n']}")
