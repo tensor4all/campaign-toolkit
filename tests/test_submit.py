@@ -1481,12 +1481,24 @@ class BinaryDependencyProbeTest(unittest.TestCase):
         self._verify(binary)
 
     def test_supported_version_failing_nonzero_still_fails(self):
-        binary = self._binary("bench", "echo 'bench --version boom' >&2; exit 3")
+        binary = self._binary(
+            "bench",
+            "case \"$1\" in\n"
+            "  info) exit 0;;\n"
+            "  --version) echo 'error: invalid state' >&2; exit 3;;\n"
+            "esac\nexit 1",
+        )
         with self.assertRaisesRegex(submit.SubmitError, "version check failed"):
             self._verify(binary)
 
     def test_exit_2_without_unsupported_flag_marker_still_fails(self):
-        binary = self._binary("bench", "echo 'internal error' >&2; exit 2")
+        binary = self._binary(
+            "bench",
+            "case \"$1\" in\n"
+            "  info) exit 0;;\n"
+            "  --version) echo 'internal error' >&2; exit 2;;\n"
+            "esac\nexit 1",
+        )
         with self.assertRaisesRegex(submit.SubmitError, "internal error"):
             self._verify(binary)
 
