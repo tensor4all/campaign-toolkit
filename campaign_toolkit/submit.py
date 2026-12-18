@@ -1119,6 +1119,34 @@ def _job_export_env(spec: JobSpec, resolved: dict[str, Any] | None) -> dict[str,
     return export_kv
 
 
+def verify_binary_dependencies(
+    spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner,
+) -> None:
+    """Check the actual benchmark, not just the optional build-probe executables."""
+    entries = {entry.role: entry.path for entry in resolved["entries"]}
+    binary = entries.get("binary")
+    if not binary:
+        return
+    statements = []
+    if resolved.get("workdir"):
+        statements.append(f"cd {shlex.quote(resolved['workdir'])}")
+    statements.extend(f"export {k}={shlex.quote(v)}" for k, v in _job_export_env(spec, resolved).items())
+    quoted = shlex.quote(binary)
+    statements.extend([
+        f"links=$(LC_ALL=C ldd {quoted} 2>&1) || {{ printf '%s\\n' \"$links\" >&2; exit 1; }}",
+        "if [[ $links =~ '=>'[[:space:]]+'not found' ]]; then printf '%s\\n' \"$links\" >&2; exit 1; fi",
+        shlex.join([entries.get("python", spec.python), "-c", "import sys; print(sys.version)"]),
+        f"timeout --kill-after=2s 10s {quoted} --version </dev/null",
+    ])
+    result = ssh_runner(_remote_shell_cmd(spec, " && ".join(statements)))
+    if result.returncode:
+        detail = "\n".join(part.strip() for part in (result.stderr, result.stdout) if part.strip())
+        raise SubmitError(
+            f"benchmark dependency/version check failed for {binary} on {spec.host or 'local host'}: "
+            f"{detail or f'exit {result.returncode}'}"
+        )
+
+
 def run_remote_link_preflight(
     spec: JobSpec,
     resolved: dict[str, Any],
@@ -1348,6 +1376,7 @@ def run_submit(
     entries: list[ResolvedPath] = resolved["entries"]
     verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
     protocol_result = verify_boundary_protocol(spec, resolved, ssh_runner=ssh_runner)
+    verify_binary_dependencies(spec, resolved, ssh_runner=ssh_runner)
     link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
     sbatch_argv = build_sbatch_argv(spec, resolved=resolved)
     sbatch_line = format_sbatch_line(sbatch_argv)
@@ -1461,7 +1490,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--config", default=None,
                     help="optional YAML job/route config (CLI flags override config values)")
     ap.add_argument("--host", "--ssh-route", dest="host", default=None,
-                    help="target SSH host/route (e.g. evo2 or evo2_vpn); omit or pass --local for local execution")
+                    help="target SSH host/route (e.g. evo2 or evo2_vpn); pass --local for local execution")
     ap.add_argument("--local", action="store_true",
                     help="run locally without SSH (overrides --host / CAMPAIGN_SUBMIT_HOST)")
     ap.add_argument("--ssh-bin", default=None, help="ssh executable (default: ssh)")
@@ -1574,8 +1603,8 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         env_host = os.environ.get("CAMPAIGN_SUBMIT_SSH_ROUTE") or os.environ.get("CAMPAIGN_SUBMIT_HOST") or None
         cfg_host = cfg.get("ssh_route") if cfg.get("ssh_route") is not None else cfg.get("host")
         host = args.host if args.host is not None else (cfg_host if cfg_host is not None else env_host)
-        if host is None and campaign:
-            host = "evo2"
+        if not host or not str(host).strip():
+            raise SubmitError("missing target SSH route (configure ssh_route, pass --ssh-route, or use --local)", exit_code=2)
 
     ssh_identity = pick(
         args.ssh_identity,

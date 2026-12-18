@@ -676,16 +676,19 @@ preflight first and submits only after every check passes):
    `record_run`'s message, naming both versions and the checkout path:
    `ERROR: <checkout>/benchmarks/scripts/pinned.sh: requires boundary protocol b1; update this script in its owning repository before measuring (found b0, required b1; checkout <checkout>)`.
    This check always runs for plain calls, `--dry-run`, and `--submit` alike and cannot be skipped.
-4. **Link preflight**: runs `campaign_toolkit.link_preflight` on the target host under the
-   resolved environment, prints its output and `[link] preflight PASS (0 missing)`, and fails
-   closed on any missing or wrongly resolved shared library.
+4. **Link preflight**: under the resolved job environment on the target, runs `ldd` on the
+   configured benchmark binary and checks that Python starts and the binary accepts `--version`.
+   If configured, `campaign_toolkit.link_preflight` also runs the build probes and prints
+   `[link] preflight PASS (0 missing)`.
 5. **Exact `sbatch` preview**: prints `[would submit] sbatch --time=...` and exits `0` without
    submitting. Time limits of 30 minutes or less (`<= 30m`, default `--time=00:30:00`) omit
    `--partition` (using the default `perf` partition); longer limits include
    `--partition=<partition>` (default `bench`).
 
+From a worker without the benchmark toolchain, pass `--ssh-route` (or set `ssh_route` in the job YAML passed with `--config`); use `--local` only to check the calling host.
+
 ```bash
-python3 scripts/submit.py --campaign my-campaign --dry-run \
+python3 scripts/submit.py --campaign my-campaign --dry-run --ssh-route evo2 \
   --toolkit-root '$HOME/work/campaign-toolkit' \
   --profile evo2-zen5-16c \
   --binary bin/benchbin \
