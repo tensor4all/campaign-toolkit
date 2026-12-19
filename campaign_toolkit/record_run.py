@@ -55,7 +55,7 @@ from .campaign import (canonical_engines, check_cpu_sets, collector_engines, cpu
 
 def _merge_csv_parts(parts, dest, selected):
     """Merge harness CSV part files, keeping only rows of the exact selected cells."""
-    fieldnames = None
+    fieldnames = []
     rows = []
     seen = set()
     for path in parts:
@@ -63,8 +63,9 @@ def _merge_csv_parts(parts, dest, selected):
             continue
         with open(path, newline="") as handle:
             reader = csv.DictReader(handle)
-            if fieldnames is None:
-                fieldnames = reader.fieldnames or []
+            for name in reader.fieldnames or []:
+                if name not in fieldnames:
+                    fieldnames.append(name)
             for row in reader:
                 if not any(cell_selector.row_matches(cell, row) for cell in selected):
                     continue
@@ -78,15 +79,41 @@ def _merge_csv_parts(parts, dest, selected):
             pathlib.Path(path).unlink()
         except FileNotFoundError:
             pass
-    if fieldnames is None:
+    if not fieldnames:
         return False
     dest = pathlib.Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with dest.open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
     return True
+
+
+def _consolidate_sidecars(parts, final_csv):
+    """Move the first harness-written ``<part>.affinity`` beside the merged CSV; drop the rest."""
+    final_sidecar = pathlib.Path(str(final_csv) + ".affinity")
+    moved = False
+    for part in parts:
+        sidecar = pathlib.Path(str(part) + ".affinity")
+        if not sidecar.is_file():
+            continue
+        if not moved:
+            os.replace(sidecar, final_sidecar)
+            moved = True
+        else:
+            try:
+                sidecar.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _drop_sidecars(parts):
+    for part in parts:
+        try:
+            pathlib.Path(str(part) + ".affinity").unlink()
+        except FileNotFoundError:
+            pass
 
 
 def sh(cmd, **kw):
@@ -1398,7 +1425,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                      "--dtypes/--threads; the selector is the exact grid")
         try:
             requested = cell_selector.parse_selector(args.cells)
-            declared_full_cells = cell_selector.declared_cells(suite, collector_name or arm, args.profile, d)
+            declared_full_cells = cell_selector.declared_cells(suite, collector_name or arm, args.profile)
             selected_cells = cell_selector.select_cells(requested, declared_full_cells)
         except cell_selector.CellSelectionError as exc:
             sys.exit(f"ERROR: {exc}")
@@ -1978,13 +2005,14 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                         continue
                 measured_spec = cpu_sets[str(t)]
                 observer = frequency_observer(profile, t, measured_spec) if is_pinned else None
-                sampler = (frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
-                           if is_pinned else None)
-                # Every sampler in one run is constructed with the same interval; the last one is
-                # the interval the manifest records (last wins, and they agree today).
-                if sampler:
-                    sampling_interval = sampler.interval
+                sampler = None
                 if selected_cells is None:
+                    sampler = (frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
+                               if is_pinned else None)
+                    # Every sampler in one run is constructed with the same interval; the last one is
+                    # the interval the manifest records (last wins, and they agree today).
+                    if sampler:
+                        sampling_interval = sampler.interval
                     run_env = collector_env_for_threads(
                         {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv')},
                         collector_cfg, t)
@@ -2015,11 +2043,18 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                     stdout_parts, stderr_parts = [], []
                     collected_samples = []
                     first_bad = None
+                    combined_pin_error = None
+                    used_any_aperf = False
                     for index, invocation in enumerate(invocations):
                         part_csv = run_dir / f".{stem}.part{index}.csv"
                         part_paths.append(part_csv)
                         run_env = collector_env_for_threads(
                             {**env, 'PINNED_CSV': str(part_csv)}, collector_cfg, t)
+                        invocation_sampler = (
+                            frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
+                            if is_pinned else None)
+                        if invocation_sampler is not None:
+                            sampling_interval = invocation_sampler.interval
                         try:
                             part = frequency.run_pinned(
                                 [str(pinned), measured_spec, "--", *cmd_prefix, "run", *harness_args,
@@ -2034,33 +2069,43 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                                  *(['--statistic', 'median', '--rotate-rows', str(rep % len(engines))]
                                    if v2 else []),
                                  "--csv", str(part_csv)],
-                                sampler=sampler, env=run_env, capture_output=True, text=True)
+                                sampler=invocation_sampler, env=run_env, capture_output=True, text=True)
                         except RuntimeError as exc:
                             sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
                                      "boundary evidence is invalid, run aborted without publication")
                         except OSError as exc:
                             sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
                                      "run aborted without publication")
-                        if sampler is not None:
-                            collected_samples.extend(sampler.samples)
+                        if invocation_sampler is not None:
+                            collected_samples.extend(invocation_sampler.samples)
+                            if invocation_sampler.pin_error and combined_pin_error is None:
+                                combined_pin_error = invocation_sampler.pin_error
+                            if getattr(invocation_sampler, "used_aperf_mperf", False):
+                                used_any_aperf = True
+                            sampler = invocation_sampler
                         stdout_parts.append(part.stdout or "")
                         stderr_parts.append(part.stderr or "")
                         if part.returncode != 0 and first_bad is None:
                             first_bad = part
                     if sampler is not None:
                         sampler.samples = collected_samples
+                        sampler.pin_error = combined_pin_error
+                        sampler.used_aperf_mperf = used_any_aperf
                     r = subprocess.CompletedProcess(
                         first_bad.args if first_bad is not None else [],
                         first_bad.returncode if first_bad is not None else 0,
                         "".join(stdout_parts), "".join(stderr_parts))
                     if r.returncode == 0:
-                        _merge_csv_parts(part_paths, run_dir / f"{stem}.csv", cells_group)
+                        final_csv = run_dir / f"{stem}.csv"
+                        _merge_csv_parts(part_paths, final_csv, cells_group)
+                        _consolidate_sidecars(part_paths, final_csv)
                     else:
                         for part_path in part_paths:
                             try:
                                 part_path.unlink()
                             except FileNotFoundError:
                                 pass
+                        _drop_sidecars(part_paths)
                 cell_frequency = frequency.summarise(sampler.samples) if sampler else None
                 sample_file = run_dir / f"{stem}.freq.csv"
                 if sampler:
@@ -2162,7 +2207,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     # The bound (#163): one failed cell is a hole, recorded and carried on the page; when *every*
     # timing cell of the run failed there is nothing to publish and the cause is the build or the
     # environment, not a cell, so the run stops here with the archives kept.
-    cells_total = args.aa * len(covered) * len(threads)
+    if selected_cells is not None:
+        cells_total = args.aa * len({(c["regime"], str(c["threads"])) for c in selected_cells})
+    else:
+        cells_total = args.aa * len(covered) * len(threads)
     if failed_cells and len(failed_cells) == cells_total:
         sys.exit(f"ERROR: all {cells_total} timing cell(s) failed; that is a build or environment "
                  f"problem, not one bad cell, so nothing is recorded. Archives: "

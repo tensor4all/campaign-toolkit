@@ -55,8 +55,8 @@ def _normalize_item(item):
     if missing:
         raise CellSelectionError(f"cell {item!r} is missing axis/axes {', '.join(missing)}")
     order = str(item.get("order") if item.get("order") is not None else "").strip()
-    if order in ("-", "*"):
-        order = "" if order == "-" else order
+    if order == "-":
+        order = ""
     out = {
         "regime": str(item["regime"]).strip(),
         "family": str(item["family"]).strip(),
@@ -152,7 +152,7 @@ def record_cell(cell):
     return out
 
 
-def declared_cells(suite, arm, profile, d):
+def declared_cells(suite, arm, profile):
     """Every cell the suite currently declares for this arm and profile, in declaration order."""
     from . import campaign
 
@@ -196,11 +196,6 @@ def select_cells(requested, declared):
         if not matches:
             unknown.append(format_label(item))
             continue
-        if len({m.get("batch") for m in matches}) > 1:
-            raise CellSelectionError(
-                f"cell {format_label(item)} is declared in more than one batch; "
-                "the six-axis selector cannot choose between them"
-            )
         selected.extend(matches)
     if unknown:
         raise CellSelectionError(

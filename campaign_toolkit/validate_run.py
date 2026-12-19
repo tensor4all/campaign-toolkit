@@ -214,7 +214,7 @@ def check_declaration(manifest, suite, spec, errors):
     if recorded_cells is not None:
         try:
             declared_full = cells.declared_cells(
-                suite, arm, manifest["target_profile"], None)
+                suite, arm, manifest["target_profile"])
         except (KeyError, ValueError, descriptor.DescriptorError) as exc:
             errors.append(f"run_spec.cells cannot be checked against the declaration: {exc}")
             declared_full = []
@@ -225,17 +225,17 @@ def check_declaration(manifest, suite, spec, errors):
         recorded_keys = set()
         for recorded_cell in recorded_cells:
             key = cells.cell_key(recorded_cell)
-            if key in seen_cells:
+            batch = int(recorded_cell.get("batch", 1))
+            if key + (batch,) in seen_cells:
                 errors.append(f"run_spec.cells names cell {key} twice")
                 continue
-            seen_cells.add(key)
+            seen_cells.add(key + (batch,))
             matches = by_key.get(key)
             if not matches:
                 errors.append(f"run_spec.cells contains {key}, which the suite does not declare "
                               "for this profile and arm")
                 continue
-            batch = recorded_cell.get("batch", 1)
-            if not any(int(m.get("batch", 1)) == int(batch) for m in matches):
+            if not any(int(m.get("batch", 1)) == batch for m in matches):
                 errors.append(f"run_spec.cells cell {key} names batch {batch}, which the "
                               "declaration does not give it")
                 continue

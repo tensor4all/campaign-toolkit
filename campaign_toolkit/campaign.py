@@ -387,9 +387,11 @@ def coverage_of(suite: dict, manifest: dict) -> str:
     recorded_cells = rs.get("cells")
     cells_subset = True
     cells_full = False
-    if recorded_cells:
-        declared_full = cells.declared_cells(
-            suite, arm, manifest.get("target_profile"), None)
+    if recorded_cells is not None:
+        try:
+            declared_full = cells.declared_cells(suite, arm, manifest.get("target_profile"))
+        except KeyError:
+            return "declaration-changed"
         recorded_keys = {
             cells.cell_key(c) + (int(c.get("batch", 1)),) for c in recorded_cells
         }
@@ -409,7 +411,7 @@ def coverage_of(suite: dict, manifest: dict) -> str:
             and rs.get("dtypes") == spec["dtypes"]
             and rs.get("order", []) == spec.get("order", [])
             and recorded == declared_engines
-            and (cells_full if recorded_cells else True))
+            and (cells_full if recorded_cells is not None else True))
     # A run that lost a cell (#163) is published with the cell marked, but it did not cover the grid.
     return "full" if full and not manifest.get("failed_cells") else "partial"
 

@@ -61,7 +61,7 @@ class SelectorUnitTest(unittest.TestCase):
                                  "n": ["4", "8"], "batch": [1]}],
             }],
         }
-        declared = cells.declared_cells(suite, None, "fixture-cpu", None)
+        declared = cells.declared_cells(suite, None, "fixture-cpu")
         self.assertEqual(len(declared), 2 * 2 * 2 * 2 * 2)
         requested = cells.parse_selector([
             "small/mul/4/c64/f/4T",

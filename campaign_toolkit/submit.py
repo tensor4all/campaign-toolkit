@@ -1075,8 +1075,6 @@ def verify_boundary_protocol(
         )
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-        if defer_state:
-            return defer("missing", detail)
         raise SubmitError(
             f"{base_msg} (found missing, required {req_label}; checkout {checkout}; "
             f"read failed on {target_label}: {detail})",

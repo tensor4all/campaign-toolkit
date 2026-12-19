@@ -1263,34 +1263,36 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertEqual(fake.sbatch_calls, [])
 
     def test_boundary_protocol_missing_file_fails_before_sbatch_argv(self):
-        fake = FakeCluster(
-            pinned_script_rc=1,
-            pinned_script_stderr=f"cat: {SYNTHETIC_PATHS['pinned_script']}: No such file or directory\n",
-        )
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(
-            submit,
-            "build_sbatch_argv",
-            side_effect=AssertionError("build_sbatch_argv must not be called on missing pinned.sh"),
-        ):
-            code = submit.main(
-                ["--submit", *base_cli_args()],
-                ssh_runner=fake.ssh_runner,
-                sbatch_runner=fake.sbatch_runner,
-                stdout=out,
-                stderr=err,
-            )
-        self.assertEqual(code, 1)
-        self.assertEqual(out.getvalue(), "")
-        self.assertIn(
-            f"{SYNTHETIC_PATHS['pinned_script']}: requires boundary protocol b1; "
-            "update this script in its owning repository before measuring",
-            err.getvalue(),
-        )
-        self.assertIn(f"found missing, required b1; checkout {SYNTHETIC_PATHS['workdir']}", err.getvalue())
-        self.assertIn("No such file or directory", err.getvalue())
-        self.assertEqual(fake.link_preflight_calls, [])
-        self.assertEqual(fake.sbatch_calls, [])
+        for mode_args in (["--dry-run"], ["--submit"]):
+            with self.subTest(mode=mode_args):
+                fake = FakeCluster(
+                    pinned_script_rc=1,
+                    pinned_script_stderr=f"cat: {SYNTHETIC_PATHS['pinned_script']}: No such file or directory\n",
+                )
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch.object(
+                    submit,
+                    "build_sbatch_argv",
+                    side_effect=AssertionError("build_sbatch_argv must not be called on missing pinned.sh"),
+                ):
+                    code = submit.main(
+                        [*mode_args, *base_cli_args()],
+                        ssh_runner=fake.ssh_runner,
+                        sbatch_runner=fake.sbatch_runner,
+                        stdout=out,
+                        stderr=err,
+                    )
+                self.assertEqual(code, 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn(
+                    f"{SYNTHETIC_PATHS['pinned_script']}: requires boundary protocol b1; "
+                    "update this script in its owning repository before measuring",
+                    err.getvalue(),
+                )
+                self.assertIn(f"found missing, required b1; checkout {SYNTHETIC_PATHS['workdir']}", err.getvalue())
+                self.assertIn("No such file or directory", err.getvalue())
+                self.assertEqual(fake.link_preflight_calls, [])
+                self.assertEqual(fake.sbatch_calls, [])
 
     def test_boundary_protocol_b1_passes_in_plain_dry_run_and_submit(self):
         for mode_args, expect_submit in (([], False), (["--dry-run"], False), (["--submit"], True)):

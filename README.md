@@ -689,12 +689,12 @@ preflight first and submits only after every check passes):
 3. **Boundary-protocol verification (`BatchMode=yes`)**: reads the target checkout's
    `benchmarks/scripts/pinned.sh` on the target host over the same `BatchMode=yes` route, parses
    its `# boundary-protocol: b<N>` header, and compares it against the toolkit's own
-   `benchmarks/scripts/pinned.sh` header (`b1`). A missing file, missing header, or older protocol
+   `benchmarks/scripts/pinned.sh` header (`b1`). A missing header or older protocol
    (e.g. `b0`) is the pre-record state on a dry run: the dry run prints the protocol line as
    `deferred to record time` and still prints the `sbatch` line, because `record_run` enforces the
-   boundary protocol when the run is recorded. An explicit `--submit` fails closed before link
-   preflight or `sbatch` assembly with `record_run`'s message, naming both versions and the
-   checkout path:
+   boundary protocol when the run is recorded. A missing file or a failed read still fails the
+   dry run; an explicit `--submit` fails closed on any of these before link preflight or `sbatch`
+   assembly with `record_run`'s message, naming both versions and the checkout path:
    `ERROR: <checkout>/benchmarks/scripts/pinned.sh: requires boundary protocol b1; update this script in its owning repository before measuring (found b0, required b1; checkout <checkout>)`.
 4. **Link preflight**: under the resolved job environment on the target, runs `ldd` on the
    configured benchmark binary and checks that Python starts and the binary answers a version
