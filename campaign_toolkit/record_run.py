@@ -46,10 +46,74 @@ import time
 import yaml
 
 from . import allocation, descriptor, diagnostics, hostinfo, observer_audit, frequency, quiet_cell
+from . import cells as cell_selector
 from . import link_preflight, timing_evidence
 from .campaign import (canonical_engines, check_cpu_sets, collector_engines, cpu_sets_for,
                        engines_for_arm, populations, provider_of, same_populations, threads_for,
                        vendor_engines)
+
+
+def _merge_csv_parts(parts, dest, selected):
+    """Merge harness CSV part files, keeping only rows of the exact selected cells."""
+    fieldnames = []
+    rows = []
+    seen = set()
+    for path in parts:
+        if not pathlib.Path(path).is_file():
+            continue
+        with open(path, newline="") as handle:
+            reader = csv.DictReader(handle)
+            for name in reader.fieldnames or []:
+                if name not in fieldnames:
+                    fieldnames.append(name)
+            for row in reader:
+                if not any(cell_selector.row_matches(cell, row) for cell in selected):
+                    continue
+                key = tuple(sorted((k, v or "") for k, v in row.items()))
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append(row)
+    for path in parts:
+        try:
+            pathlib.Path(path).unlink()
+        except FileNotFoundError:
+            pass
+    if not fieldnames:
+        return False
+    dest = pathlib.Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    return True
+
+
+def _consolidate_sidecars(parts, final_csv):
+    """Move the first harness-written ``<part>.affinity`` beside the merged CSV; drop the rest."""
+    final_sidecar = pathlib.Path(str(final_csv) + ".affinity")
+    moved = False
+    for part in parts:
+        sidecar = pathlib.Path(str(part) + ".affinity")
+        if not sidecar.is_file():
+            continue
+        if not moved:
+            os.replace(sidecar, final_sidecar)
+            moved = True
+        else:
+            try:
+                sidecar.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _drop_sidecars(parts):
+    for part in parts:
+        try:
+            pathlib.Path(str(part) + ".affinity").unlink()
+        except FileNotFoundError:
+            pass
 
 
 def sh(cmd, **kw):
@@ -849,8 +913,7 @@ def verify_population_shapes(population, narrow_n):
     is not what the narrowing is for, and an empty list would ask the harness for no shape at
     all (`invalid shape ""`).
     """
-    narrow = {str(v) for v in (narrow_n or ())}
-    return [n for n in population["n"] if str(n) in narrow] or list(population["n"])
+    return timing_evidence.narrow_verify_shapes(population["n"], narrow_n)
 
 
 def declared_verify_cells(population, shapes, dtypes, engines, threads, order=None):
@@ -1245,6 +1308,11 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                          "rather than implied to be the whole grid.")
     ap.add_argument("--threads", default=None, help="override, comma separated")
     ap.add_argument("--dtypes", default=None)
+    ap.add_argument("--cells", "--cell", dest="cells", action="append", default=None, metavar="SPEC",
+                    help="exact cell selector over (regime, family, shape, dtype, order, threads): "
+                         "repeatable JSON/YAML list or file, key=value pairs, or slash shorthand "
+                         "regime/family/shape/dtype/order/threads; drives verification and timing "
+                         "and is recorded in run.yaml")
     ap.add_argument("--engines", default=None,
                     help="which engine rows to declare as this run's own, for a report. It does not "
                          "select what the harness measures: the binary measures the rows it was "
@@ -1345,36 +1413,83 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             sys.exit(f"ERROR: unknown vendor arm {arm!r}; this campaign knows {list(d.vendor_providers)}")
     # What this arm is declared to measure: a suite may narrow one arm to some families.
     declared = populations(suite, collector_name or arm)
-    covered = declared
-    if args.regimes:
-        wanted = set(args.regimes.split(","))
-        covered = [p for p in declared if p["regime"] in wanted]
-    if args.families:
-        wanted = set(args.families.split(","))
-        declared_families = {f for p in declared for f in p["families"]}
-        unknown = wanted - declared_families
-        if unknown:
-            sys.exit(f"ERROR: {sorted(unknown)} are not declared by this suite")
-        covered = [dict(p, families=[f for f in p["families"] if f in wanted]) for p in covered]
-        covered = [p for p in covered if p["families"]]
-    if args.shapes:
-        wanted = set(args.shapes.split(","))
-        declared_shapes = {s for p in declared for s in p["n"]}
-        unknown = wanted - declared_shapes
-        if unknown:
-            sys.exit(f"ERROR: {sorted(unknown)} are not declared by this suite")
-        covered = [dict(p, n=[s for s in p["n"] if s in wanted]) for p in covered]
-        covered = [p for p in covered if p["n"]]
     # The profile's own budgets when the suite scopes some to it (`profile_threads`).
     declared_threads = threads_for(suite, args.profile)
-    threads = [int(t) for t in args.threads.split(",")] if args.threads else declared_threads
+    selected_cells = None
+    declared_full_cells = None
+    selector_full = None
+    if args.cells:
+        if any((args.regimes, args.families, args.shapes, args.threads, args.dtypes)):
+            sys.exit("ERROR: --cells cannot be combined with --regimes/--families/--shapes/"
+                     "--dtypes/--threads; the selector is the exact grid")
+        try:
+            requested = cell_selector.parse_selector(args.cells)
+            declared_full_cells = cell_selector.declared_cells(suite, collector_name or arm, args.profile)
+            selected_cells = cell_selector.select_cells(requested, declared_full_cells)
+            cell_selector.check_complete_orders(selected_cells, declared_full_cells)
+        except cell_selector.CellSelectionError as exc:
+            sys.exit(f"ERROR: {exc}")
+        covered = []
+        ordered_regimes = list(dict.fromkeys(p["regime"] for p in declared))
+        for regime in ordered_regimes:
+            chosen = [c for c in selected_cells if c["regime"] == regime]
+            if not chosen:
+                continue
+            families, shapes, batches = [], [], []
+            for pop in declared:
+                if pop["regime"] != regime:
+                    continue
+                for family in pop["families"]:
+                    if family not in families and any(c["family"] == family for c in chosen):
+                        families.append(family)
+                for shape in pop["n"]:
+                    if shape not in shapes and any(c["shape"] == shape for c in chosen):
+                        shapes.append(shape)
+                for batch in pop["batch"]:
+                    if batch not in batches and any(c.get("batch") == batch for c in chosen):
+                        batches.append(batch)
+            covered.append({"regime": regime, "families": families, "n": shapes, "batch": batches})
+        threads = [int(t) for t in declared_threads
+                   if any(str(c["threads"]) == str(t) for c in selected_cells)]
+        dtypes = [str(v) for v in spec["dtypes"]
+                  if any(str(c["dtype"]) == str(v) for c in selected_cells)]
+        order = ([str(v) for v in spec.get("order", [])
+                  if any(str(c["order"]) == str(v) for c in selected_cells)]
+                 if "order" in spec else [])
+        selected_keys = {(c["regime"], c["family"], c["shape"], c["dtype"], c["order"],
+                          str(c["threads"]), c.get("batch")) for c in selected_cells}
+        full_keys = {(c["regime"], c["family"], c["shape"], c["dtype"], c["order"],
+                      str(c["threads"]), c.get("batch")) for c in declared_full_cells}
+        selector_full = selected_keys == full_keys
+    else:
+        covered = declared
+        if args.regimes:
+            wanted = set(args.regimes.split(","))
+            covered = [p for p in declared if p["regime"] in wanted]
+        if args.families:
+            wanted = set(args.families.split(","))
+            declared_families = {f for p in declared for f in p["families"]}
+            unknown = wanted - declared_families
+            if unknown:
+                sys.exit(f"ERROR: {sorted(unknown)} are not declared by this suite")
+            covered = [dict(p, families=[f for f in p["families"] if f in wanted]) for p in covered]
+            covered = [p for p in covered if p["families"]]
+        if args.shapes:
+            wanted = set(args.shapes.split(","))
+            declared_shapes = {s for p in declared for s in p["n"]}
+            unknown = wanted - declared_shapes
+            if unknown:
+                sys.exit(f"ERROR: {sorted(unknown)} are not declared by this suite")
+            covered = [dict(p, n=[s for s in p["n"] if s in wanted]) for p in covered]
+            covered = [p for p in covered if p["n"]]
+        threads = [int(t) for t in args.threads.split(",")] if args.threads else declared_threads
+        dtypes = args.dtypes.split(",") if args.dtypes else spec["dtypes"]
+        # A declared case axis -- the memory order, in the campaigns that declare one. It is part
+        # of a cell's identity, so it is recorded and it is part of the coverage comparison.
+        order = spec.get("order", [])
     if not covered or not threads:
         sys.exit("ERROR: the selected regimes/families/shapes leave no population or thread row; "
                  "nothing would be measured")
-    dtypes = args.dtypes.split(",") if args.dtypes else spec["dtypes"]
-    # A declared case axis -- the memory order, in the campaigns that declare one. It is part
-    # of a cell's identity, so it is recorded and it is part of the coverage comparison.
-    order = spec.get("order", [])
     # The engines this arm is expected to measure: for an external collector, only its own rows;
     # otherwise the measured provider's rows plus this arm's own vendor row.
     engines = args.engines.split(",") if args.engines else engines_for_arm(suite, vendor=arm, collector=collector_name)
@@ -1660,15 +1775,29 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     cross_arm = verify_arm_plan is not None
     full_tensor_below = verify_arm_plan[1] if cross_arm else 0
     write_verify_csv = v2 or cross_arm
-    declared_n = {str(n) for population in covered for n in population["n"]}
+    # `verify.n` and `verify.threads` name values from the suite declaration; an exact
+    # subset intersects them with what it selected instead of rejecting a declared value it
+    # did not select.  Thus the declaration is the bound for `verify.n` (never widen), while
+    # a selected shape/thread outside the narrowing keeps the selection's own values.
+    declared_n = {str(n) for population in declared for n in population["n"]}
     # `verify.threads` names the one budget the verify runs at (#28): correctness does not need
     # every measured budget, and the widest one covers the most threaded code paths. The cells at
     # the other budgets are timed only, and the run records and prints that.
     verify_budget = verify_grid.get("threads")
-    if verify_budget is not None and str(verify_budget) not in {str(t) for t in threads}:
-        sys.exit(f"ERROR: verify.threads is {verify_budget}, which is not a measured budget "
+    if verify_budget is not None and str(verify_budget) not in {str(t) for t in declared_threads}:
+        sys.exit(f"ERROR: verify.threads is {verify_budget}, which is not a declared thread budget "
+                 f"({', '.join(str(t) for t in declared_threads)}); a check may narrow the grid, "
+                 f"never widen it")
+    try:
+        verify_budget = timing_evidence.apply_verify_grid_threads(
+            verify_grid, threads, exact_subset=selected_cells is not None)
+    except ValueError as exc:
+        sys.exit(f"ERROR: {exc} "
                  f"({', '.join(str(t) for t in threads)}); a check cannot run at a budget the run "
                  f"does not measure")
+    recorded_verify_grid = dict(verify_grid)
+    if verify_budget is None:
+        recorded_verify_grid.pop("threads", None)
     narrow_n = {str(v) for v in verify_grid.get("n", [])}
     if narrow_n:
         unknown = narrow_n - declared_n
@@ -1681,38 +1810,104 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     collector_skips = dict(collector_cfg.get("skipped_families") or {}) if collector_cfg else {}
     verified_n = []
     for population in covered:
-        population_n = verify_population_shapes(population, narrow_n)
+        if selected_cells is not None:
+            regime_cells = [c for c in selected_cells if c["regime"] == population["regime"]]
+            selected_shapes = list(dict.fromkeys(c["shape"] for c in regime_cells))
+            population_n = timing_evidence.narrow_verify_shapes(selected_shapes, narrow_n)
+        else:
+            population_n = verify_population_shapes(population, narrow_n)
         verified_n.append({"regime": population["regime"], "shapes": [str(n) for n in population_n]})
         for t in verify_threads:
             stem = f"verify-{population['regime']}-{t}t"
             out = run_dir / f"{stem}.txt"
             guard = run_dir / f"{stem}.guard"
-            verify_env = collector_env_for_threads(
-                {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv') if write_verify_csv else ''},
-                collector_cfg, t)
-            if cross_arm and full_tensor_below > 0:
-                verify_env['BENCH_FULL_TENSOR_BELOW'] = str(full_tensor_below)
-            r = subprocess.run([str(pinned), cpu_sets[str(t)], "--", *cmd_prefix, "verify",
-                                *harness_args, *verify_args,
-                                "--threads", str(t),
-                                "--n", ",".join(population_n),
-                                "--batch", ",".join(str(b) for b in population["batch"]),
-                                "--dtype", ",".join(dtypes),
-                                "--family", ",".join(population["families"]),
-                                "--rows", ",".join(engines),
-                                *(['--regime', population['regime'], '--csv', str(run_dir / f'{stem}.csv')]
-                                  if write_verify_csv else [])],
-                               env=verify_env,
-                               capture_output=True, text=True)
-            out.write_text(r.stdout)
-            guard.write_text(r.stderr)
-            guards.append(guard.name)
-            if r.returncode != 0 or "MISMATCH" in r.stdout:
-                sys.exit(f"ERROR: verify failed for {population['regime']} {t}T (see {out}); nothing published")
+            if selected_cells is not None:
+                cells_group = [c for c in selected_cells
+                               if c["regime"] == population["regime"]
+                               and str(c["threads"]) == str(t)
+                               and c["shape"] in population_n]
+                if not cells_group:
+                    continue
+                invocations = cell_selector.group_for_invocation(cells_group)
+                part_paths = []
+                stdout_parts, stderr_parts = [], []
+                first_bad = None
+                for index, invocation in enumerate(invocations):
+                    part_csv = run_dir / f".{stem}.part{index}.csv"
+                    if write_verify_csv:
+                        part_paths.append(part_csv)
+                    verify_env = collector_env_for_threads(
+                        {**env, 'PINNED_CSV': str(part_csv) if write_verify_csv else ''},
+                        collector_cfg, t)
+                    if cross_arm and full_tensor_below > 0:
+                        verify_env['BENCH_FULL_TENSOR_BELOW'] = str(full_tensor_below)
+                    part = subprocess.run(
+                        [str(pinned), cpu_sets[str(t)], "--", *cmd_prefix, "verify",
+                         *harness_args, *verify_args,
+                         "--threads", str(t),
+                         "--n", ",".join(invocation["shapes"]),
+                         "--batch", str(invocation["batch"]),
+                         "--dtype", invocation["dtype"],
+                         "--family", invocation["family"],
+                         "--rows", ",".join(engines),
+                         *(['--regime', population['regime'], '--csv', str(part_csv)]
+                           if write_verify_csv else [])],
+                        env=verify_env, capture_output=True, text=True)
+                    stdout_parts.append(part.stdout or "")
+                    stderr_parts.append(part.stderr or "")
+                    if part.returncode != 0 or "MISMATCH" in (part.stdout or ""):
+                        if first_bad is None or first_bad.returncode == 0:
+                            first_bad = part
+                r = subprocess.CompletedProcess(
+                    first_bad.args if first_bad is not None else [],
+                    first_bad.returncode if first_bad is not None else 0,
+                    "".join(stdout_parts), "".join(stderr_parts))
+                out.write_text(r.stdout)
+                guard.write_text(r.stderr)
+                guards.append(guard.name)
+                if r.returncode != 0 or "MISMATCH" in r.stdout:
+                    sys.exit(f"ERROR: verify failed for {population['regime']} {t}T (see {out}); nothing published")
+                if write_verify_csv:
+                    csv_path = run_dir / f'{stem}.csv'
+                    if not _merge_csv_parts(part_paths, csv_path, cells_group):
+                        if cross_arm:
+                            lock.close()
+                            sys.exit(f"ERROR: verify did not write {csv_path}; nothing published")
+                    expected = timing_evidence.expected_cells({
+                        "run_spec": {"cells": cell_selector.selected_record_cells(cells_group),
+                                     "engines": list(engines)},
+                        "threads": {"counts": [t]},
+                    })
+                else:
+                    expected = declared_verify_cells(population, population_n, dtypes, engines, t, order=order)
+            else:
+                verify_env = collector_env_for_threads(
+                    {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv') if write_verify_csv else ''},
+                    collector_cfg, t)
+                if cross_arm and full_tensor_below > 0:
+                    verify_env['BENCH_FULL_TENSOR_BELOW'] = str(full_tensor_below)
+                r = subprocess.run([str(pinned), cpu_sets[str(t)], "--", *cmd_prefix, "verify",
+                                    *harness_args, *verify_args,
+                                    "--threads", str(t),
+                                    "--n", ",".join(population_n),
+                                    "--batch", ",".join(str(b) for b in population["batch"]),
+                                    "--dtype", ",".join(dtypes),
+                                    "--family", ",".join(population["families"]),
+                                    "--rows", ",".join(engines),
+                                    *(['--regime', population['regime'], '--csv', str(run_dir / f'{stem}.csv')]
+                                      if write_verify_csv else [])],
+                                   env=verify_env,
+                                   capture_output=True, text=True)
+                out.write_text(r.stdout)
+                guard.write_text(r.stderr)
+                guards.append(guard.name)
+                if r.returncode != 0 or "MISMATCH" in r.stdout:
+                    sys.exit(f"ERROR: verify failed for {population['regime']} {t}T (see {out}); nothing published")
+                expected = declared_verify_cells(population, population_n, dtypes, engines, t, order=order)
             problem = verify_gate_problem(
                 r.stdout, verify_args, harness_args,
                 run_dir / f'{stem}.csv' if write_verify_csv else None,
-                declared_verify_cells(population, population_n, dtypes, engines, t, order=order),
+                expected,
                 recorded_env=verify_ref_env,
                 collector_skips=collector_skips,
                 harness_env=harness_env)
@@ -1812,38 +2007,116 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         for population in covered:
             for t in threads:
                 stem = f"run{rep}-{population['regime']}-{t}t"
+                cells_group = None
+                if selected_cells is not None:
+                    cells_group = [c for c in selected_cells
+                                   if c["regime"] == population["regime"]
+                                   and str(c["threads"]) == str(t)]
+                    if not cells_group:
+                        continue
                 measured_spec = cpu_sets[str(t)]
                 observer = frequency_observer(profile, t, measured_spec) if is_pinned else None
-                sampler = (frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
-                           if is_pinned else None)
-                # Every sampler in one run is constructed with the same interval; the last one is
-                # the interval the manifest records (last wins, and they agree today).
-                if sampler:
-                    sampling_interval = sampler.interval
-                run_env = collector_env_for_threads(
-                    {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv')},
-                    collector_cfg, t)
-                try:
-                    r = frequency.run_pinned(
-                        [str(pinned), measured_spec, "--", *cmd_prefix, "run", *harness_args,
-                         "--threads", str(t),
-                         "--n", ",".join(population["n"]),
-                         "--batch", ",".join(str(b) for b in population["batch"]),
-                         "--dtype", ",".join(dtypes),
-                         "--family", ",".join(population["families"]),
-                         "--regime", population["regime"],
-                         "--rows", ",".join(engines),
-                         "--reps", str(args.reps), "--prime-ms", str(args.prime_ms),
-                         *(['--statistic', 'median', '--rotate-rows', str(rep % len(engines))]
-                           if v2 else []),
-                         "--csv", str(run_dir / f"{stem}.csv")],
-                        sampler=sampler, env=run_env, capture_output=True, text=True)
-                except RuntimeError as exc:
-                    sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
-                             "boundary evidence is invalid, run aborted without publication")
-                except OSError as exc:
-                    sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
-                             "run aborted without publication")
+                sampler = None
+                if selected_cells is None:
+                    sampler = (frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
+                               if is_pinned else None)
+                    # Every sampler in one run is constructed with the same interval; the last one is
+                    # the interval the manifest records (last wins, and they agree today).
+                    if sampler:
+                        sampling_interval = sampler.interval
+                    run_env = collector_env_for_threads(
+                        {**env, 'PINNED_CSV': str(run_dir / f'{stem}.csv')},
+                        collector_cfg, t)
+                    try:
+                        r = frequency.run_pinned(
+                            [str(pinned), measured_spec, "--", *cmd_prefix, "run", *harness_args,
+                             "--threads", str(t),
+                             "--n", ",".join(population["n"]),
+                             "--batch", ",".join(str(b) for b in population["batch"]),
+                             "--dtype", ",".join(dtypes),
+                             "--family", ",".join(population["families"]),
+                             "--regime", population["regime"],
+                             "--rows", ",".join(engines),
+                             "--reps", str(args.reps), "--prime-ms", str(args.prime_ms),
+                             *(['--statistic', 'median', '--rotate-rows', str(rep % len(engines))]
+                               if v2 else []),
+                             "--csv", str(run_dir / f"{stem}.csv")],
+                            sampler=sampler, env=run_env, capture_output=True, text=True)
+                    except RuntimeError as exc:
+                        sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
+                                 "boundary evidence is invalid, run aborted without publication")
+                    except OSError as exc:
+                        sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
+                                 "run aborted without publication")
+                else:
+                    invocations = cell_selector.group_for_invocation(cells_group)
+                    part_paths = []
+                    stdout_parts, stderr_parts = [], []
+                    collected_samples = []
+                    first_bad = None
+                    combined_pin_error = None
+                    used_any_aperf = False
+                    for index, invocation in enumerate(invocations):
+                        part_csv = run_dir / f".{stem}.part{index}.csv"
+                        part_paths.append(part_csv)
+                        run_env = collector_env_for_threads(
+                            {**env, 'PINNED_CSV': str(part_csv)}, collector_cfg, t)
+                        invocation_sampler = (
+                            frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
+                            if is_pinned else None)
+                        if invocation_sampler is not None:
+                            sampling_interval = invocation_sampler.interval
+                        try:
+                            part = frequency.run_pinned(
+                                [str(pinned), measured_spec, "--", *cmd_prefix, "run", *harness_args,
+                                 "--threads", str(t),
+                                 "--n", ",".join(invocation["shapes"]),
+                                 "--batch", str(invocation["batch"]),
+                                 "--dtype", invocation["dtype"],
+                                 "--family", invocation["family"],
+                                 "--regime", population["regime"],
+                                 "--rows", ",".join(engines),
+                                 "--reps", str(args.reps), "--prime-ms", str(args.prime_ms),
+                                 *(['--statistic', 'median', '--rotate-rows', str(rep % len(engines))]
+                                   if v2 else []),
+                                 "--csv", str(part_csv)],
+                                sampler=invocation_sampler, env=run_env, capture_output=True, text=True)
+                        except RuntimeError as exc:
+                            sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
+                                     "boundary evidence is invalid, run aborted without publication")
+                        except OSError as exc:
+                            sys.exit(f"ERROR: cell {stem}, {pinned.resolve()}: {exc}; "
+                                     "run aborted without publication")
+                        if invocation_sampler is not None:
+                            collected_samples.extend(invocation_sampler.samples)
+                            if invocation_sampler.pin_error and combined_pin_error is None:
+                                combined_pin_error = invocation_sampler.pin_error
+                            if getattr(invocation_sampler, "used_aperf_mperf", False):
+                                used_any_aperf = True
+                            sampler = invocation_sampler
+                        stdout_parts.append(part.stdout or "")
+                        stderr_parts.append(part.stderr or "")
+                        if part.returncode != 0 and first_bad is None:
+                            first_bad = part
+                    if sampler is not None:
+                        sampler.samples = collected_samples
+                        sampler.pin_error = combined_pin_error
+                        sampler.used_aperf_mperf = used_any_aperf
+                    r = subprocess.CompletedProcess(
+                        first_bad.args if first_bad is not None else [],
+                        first_bad.returncode if first_bad is not None else 0,
+                        "".join(stdout_parts), "".join(stderr_parts))
+                    if r.returncode == 0:
+                        final_csv = run_dir / f"{stem}.csv"
+                        _merge_csv_parts(part_paths, final_csv, cells_group)
+                        _consolidate_sidecars(part_paths, final_csv)
+                    else:
+                        for part_path in part_paths:
+                            try:
+                                part_path.unlink()
+                            except FileNotFoundError:
+                                pass
+                        _drop_sidecars(part_paths)
                 cell_frequency = frequency.summarise(sampler.samples) if sampler else None
                 sample_file = run_dir / f"{stem}.freq.csv"
                 if sampler:
@@ -1945,7 +2218,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     # The bound (#163): one failed cell is a hole, recorded and carried on the page; when *every*
     # timing cell of the run failed there is nothing to publish and the cause is the build or the
     # environment, not a cell, so the run stops here with the archives kept.
-    cells_total = args.aa * len(covered) * len(threads)
+    if selected_cells is not None:
+        cells_total = args.aa * len({(c["regime"], str(c["threads"])) for c in selected_cells})
+    else:
+        cells_total = args.aa * len(covered) * len(threads)
     if failed_cells and len(failed_cells) == cells_total:
         sys.exit(f"ERROR: all {cells_total} timing cell(s) failed; that is a build or environment "
                  f"problem, not one bad cell, so nothing is recorded. Archives: "
@@ -2162,16 +2438,16 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                                    external),
         **({"verification": {
             **({
-                "grid": verify_grid,
+                "grid": recorded_verify_grid,
                 **({"threads": int(verify_budget)} if verify_budget is not None else {}),
                 "populations": verified_n,
                 "timed_only": sorted({str(n) for population in covered for n in population["n"]}
                                      - {str(n) for v in verified_n for n in v["shapes"]},
                                      key=lambda v: [int(x) if x.isdigit() else 0 for x in v.split("x")]),
                 "status": "clean",
-            } if verify_grid else {}),
+            } if recorded_verify_grid else {}),
             **(cross_verification or {}),
-        }} if (verify_grid or cross_verification) else {}),
+        }} if (recorded_verify_grid or cross_verification) else {}),
         "invalidated_by": suite.get("invalidated_by", d.default_invalidated_by),
         "result_files": [pathlib.Path(c).name for c in csvs],
         **({"failed_cells": failed_cells} if failed_cells else {}),
@@ -2182,11 +2458,14 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             **({"order": order} if "order" in spec else {}),
             "engines": engines,
             "aa": args.aa,
+            **({"cells": cell_selector.selected_record_cells(selected_cells)}
+               if selected_cells is not None else {}),
             "covers_declared_suite": (threads == declared_threads
                                       and dtypes == spec["dtypes"]
                                       and order == spec.get("order", [])
                                       and covers_declared_engines(engines, suite, arm, collector_name)
-                                      and same_populations(covered, declared)),
+                                      and same_populations(covered, declared)
+                                      and (selector_full if selected_cells is not None else True)),
         },
     }
 

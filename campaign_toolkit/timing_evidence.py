@@ -7,6 +7,8 @@ import pathlib
 import re
 import statistics
 
+from . import cells as cell_identity
+
 
 BASE = ('regime', 'family', 'dtype', 'order', 'm', 'n', 'k', 'batch', 'row', 'threads')
 
@@ -28,19 +30,23 @@ def samples(row, repetitions):
 def expected_cells(manifest):
     spec = manifest['run_spec']
     expected = set()
+
+    def add(regime, family, dtype, order, shape, batch, threads):
+        m, n, k = cell_identity.shape_dims(shape, family)
+        for engine in spec['engines']:
+            expected.add(tuple(map(str, (regime, family, dtype, order, m, n, k,
+                                         batch, engine, threads))))
+
+    if spec.get('cells'):
+        for cell in spec['cells']:
+            add(cell['regime'], cell['family'], cell['dtype'], cell.get('order', ''),
+                cell['shape'], cell.get('batch', 1), cell['threads'])
+        return expected
     for pop in spec['populations']:
         for family, dtype, order, shape, batch, engine, threads in itertools.product(
                 pop['families'], spec['dtypes'], spec.get('order', ['']), pop['n'],
                 pop['batch'], spec['engines'], manifest['threads']['counts']):
-            dims = str(shape).split('x')
-            if len(dims) == 1:
-                m = n = dims[0]
-                k = m if family == 'gemm' else ''
-            elif len(dims) == 2:
-                m, n = dims
-                k = ''
-            else:
-                m, k, n = dims
+            m, n, k = cell_identity.shape_dims(shape, family)
             expected.add(tuple(map(str, (pop['regime'], family, dtype, order, m, n, k,
                                          batch, engine, threads))))
     return expected
@@ -50,11 +56,40 @@ def _match_policy(pattern, actual):
     return actual.startswith(pattern[:-1]) if pattern.endswith('*') else pattern == actual
 
 
-def _cell_shape(base):
-    m, n, k = base[4], base[5], base[6]
-    if k:
-        return f'{m}x{k}x{n}'
-    return n if m == n else f'{m}x{n}'
+def _shape_matches(pattern, family, m, n, k):
+    if str(pattern).endswith('*'):
+        return cell_identity.shape_from_dims(m, n, k, family).startswith(str(pattern)[:-1])
+    try:
+        return cell_identity.shape_dims(pattern, family) == (str(m), str(n), str(k))
+    except cell_identity.CellSelectionError:
+        return False
+
+
+def narrow_verify_shapes(shapes, narrow_n):
+    """Apply a verify grid's `n` list to one set of shapes.
+
+    Only values present in the selection narrow it; a set with none of the named
+    shapes keeps all its own shapes (the canary/population rule), never an empty grid.
+    """
+    narrow = {str(v) for v in (narrow_n or ())}
+    return [s for s in shapes if str(s) in narrow] or list(shapes)
+
+
+def apply_verify_grid_threads(grid, selected_threads, *, exact_subset=False):
+    """The verify thread budget that actually applies to a selection.
+
+    `verify.threads` applies only when that budget is among the selected threads.
+    An exact subset that excludes it verifies at its own selected budgets instead;
+    a whole run whose budget is outside its threads is a configuration error.
+    """
+    budget = (grid or {}).get('threads')
+    if budget is None:
+        return None
+    if str(budget) not in {str(t) for t in selected_threads}:
+        if exact_subset:
+            return None
+        raise ValueError('verification.grid.threads is not a measured budget')
+    return int(budget)
 
 
 class OmitRule(tuple):
@@ -106,11 +141,14 @@ def omitted_reason(base, omissions):
     """The declared omission reason for a 10-tuple base cell, or None if not declared omitted."""
     if not omissions:
         return None
-    regime, family, shape, row, threads = base[0], base[1], _cell_shape(base), base[8], base[9]
+    regime, family, row, threads = base[0], base[1], base[8], base[9]
+    m, n, k = base[4], base[5], base[6]
     for rule in omissions:
         fam_pat, shape_pat, thr_pat, row_pat, reason = rule
-        if (_match_policy(rule.regime, regime) and _match_policy(row_pat, row) and _match_policy(fam_pat, family)
-                and _match_policy(shape_pat, shape) and _match_policy(thr_pat, threads)):
+        if (_match_policy(rule.regime, regime) and _match_policy(row_pat, row)
+                and _match_policy(fam_pat, family)
+                and _shape_matches(shape_pat, family, m, n, k)
+                and _match_policy(thr_pat, threads)):
             return reason
     return None
 
@@ -168,14 +206,18 @@ def validate(manifest, run_dir):
     # implied by the timing grid, because recomputing every case can cost more than the run it
     # guards. A narrowed grid must be a subset of what the declaration covers - the recorder
     # refuses one that is not - so the census is compared with the cells it claims to have checked.
-    grid = (manifest.get('verification') or {}).get('grid') or {}
+    grid = dict((manifest.get('verification') or {}).get('grid') or {})
     narrowed = {str(v) for v in grid.get('n', [])}
     checked = all_expected
     # `verify.threads`: one verify budget; the cells at the other budgets are timed only (#28).
-    verify_budget = grid.get('threads')
-    if verify_budget is not None:
-        if str(verify_budget) not in {str(t) for t in manifest['threads']['counts']}:
-            raise ValueError('verification.grid.threads is not a measured budget')
+    # An exact subset applies it only when the selected threads include that budget; otherwise
+    # the subset verifies at its own budgets (the same rule the recorder applies).
+    exact_subset = bool(spec.get('cells'))
+    verify_budget = apply_verify_grid_threads(
+        grid, manifest['threads']['counts'], exact_subset=exact_subset)
+    if verify_budget is None:
+        grid.pop('threads', None)
+    else:
         checked = {k for k in all_expected if k[BASE.index('threads')] == str(verify_budget)}
     if narrowed:
         # The recorder narrows a population only if the narrowed shapes name some of it; a
@@ -184,19 +226,24 @@ def validate(manifest, run_dir):
         by_regime = {}
         for k in all_expected:
             by_regime.setdefault(k[0], set()).add(k[BASE.index('n')])
+        kept = {regime: set(narrow_verify_shapes(shapes, narrowed))
+                for regime, shapes in by_regime.items()}
         checked = {
             k for k in checked
-            if k[BASE.index('n')] in narrowed
-            or not (by_regime[k[0]] & narrowed)
+            if k[BASE.index('n')] in kept[k[0]]
         }
     if bases != checked:
         raise ValueError('verification census does not match the declared run grid')
     omissions = declared_omissions(manifest)
     # The process groups are the *declared* ones: the verify grid may be narrower than the timing
     # grid, and a run must still carry a timing file for every regime at every declared budget.
-    groups = {(str(pop['regime']), str(t))
-              for pop in manifest['run_spec']['populations']
-              for t in manifest['threads']['counts']}
+    if manifest['run_spec'].get('cells'):
+        groups = {(str(c['regime']), str(c['threads']))
+                  for c in manifest['run_spec']['cells']}
+    else:
+        groups = {(str(pop['regime']), str(t))
+                  for pop in manifest['run_spec']['populations']
+                  for t in manifest['threads']['counts']}
     seen_groups = set()
     # The notes an unverified cell carries are not compared with anything checked, but they must be
     # the same in every process set of its group: a variant timed in one set only would leave the

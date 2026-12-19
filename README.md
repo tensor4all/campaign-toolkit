@@ -546,6 +546,28 @@ to the campaign's page and to the campaign's own index. A campaign's pages are r
 from its `INDEX.md` and the `HISTORY.md` beside it, or from the single `All pages`
 table of an index generated before the history file existed.
 
+## Exact cell selector (`record_run --cells`)
+
+`record_run --cells SPEC` selects an exact subset of the declared grid over
+`(regime, family, shape, dtype, order, threads)` and drives both verification and timing
+on only those cells (each invocation passes exact `--family/--n/--dtype/--batch` and
+`--regime/--threads` filters; rows outside the selected cells are never recorded). The harness
+CLI has no `--order` invocation filter, so an invocation still runs every memory order the
+harness emits for the selected family/shape/dtype/batch/threads; to keep the selector's contract,
+a selection that leaves out a declared `order` of any selected cell is refused (select every
+declared order of the cells you select). `SPEC` is repeatable and may be:
+
+- a JSON/YAML file or inline JSON list of cell objects with the six axes (`regime`, `family`,
+  `shape`, `dtype`, `order`, `threads`; `order` may be empty);
+- `key=value` comma pairs (`regime=small,family=mul,shape=4,dtype=f64,order=c,threads=1`);
+- slash shorthand `regime/family/shape/dtype/order/threads` (`-` for an empty order,
+  `threads` may carry a `T` suffix).
+
+The selected cells are recorded in `run.yaml` under `run_spec.cells`; `run_spec.populations`,
+`dtypes`, `order` and `threads.counts` are their projection, and `covers_declared_suite` is true
+only when the selection is the whole declared grid. The selector cannot be combined with the
+coarse `--regimes/--families/--shapes/--dtypes/--threads` filters.
+
 ## Version-2 timing evidence
 
 A campaign can opt into `timing: {version: 2}` and optionally declare validated
@@ -671,11 +693,13 @@ preflight first and submits only after every check passes):
 3. **Boundary-protocol verification (`BatchMode=yes`)**: reads the target checkout's
    `benchmarks/scripts/pinned.sh` on the target host over the same `BatchMode=yes` route, parses
    its `# boundary-protocol: b<N>` header, and compares it against the toolkit's own
-   `benchmarks/scripts/pinned.sh` header (`b1`). On a missing file, missing header, or older
-   protocol (e.g. `b0`), this step fails closed before link preflight or `sbatch` assembly with
-   `record_run`'s message, naming both versions and the checkout path:
+   `benchmarks/scripts/pinned.sh` header (`b1`). A missing header or older protocol
+   (e.g. `b0`) is the pre-record state on a dry run: the dry run prints the protocol line as
+   `deferred to record time` and still prints the `sbatch` line, because `record_run` enforces the
+   boundary protocol when the run is recorded. A missing file or a failed read still fails the
+   dry run; an explicit `--submit` fails closed on any of these before link preflight or `sbatch`
+   assembly with `record_run`'s message, naming both versions and the checkout path:
    `ERROR: <checkout>/benchmarks/scripts/pinned.sh: requires boundary protocol b1; update this script in its owning repository before measuring (found b0, required b1; checkout <checkout>)`.
-   This check always runs for plain calls, `--dry-run`, and `--submit` alike and cannot be skipped.
 4. **Link preflight**: under the resolved job environment on the target, runs `ldd` on the
    configured benchmark binary and checks that Python starts and the binary answers a version
    probe: `--version` (exit 0), or `info` (exit 0) when `--version` is rejected as an unknown

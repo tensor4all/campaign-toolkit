@@ -13,7 +13,7 @@ import pathlib
 import subprocess
 import sys
 
-from . import descriptor, diagnostics, frequency, hostinfo, jsonschema_lite, quiet_cell
+from . import cells, descriptor, diagnostics, frequency, hostinfo, jsonschema_lite, quiet_cell
 from .campaign import (canonical_engines, collector_engines, collector_of_engines, engines_for_arm,
                        find_suite, load, populations, same_populations, threads_for,
                        vendor_engines, vendor_of_engines)
@@ -163,7 +163,10 @@ def check_declaration(manifest, suite, spec, errors):
     vendor_arm = vendor_of_engines(raw_engines)
     collector_arm = collector_of_engines(raw_engines)
     arm = collector_arm or vendor_arm
-    declared = {p["regime"]: p for p in populations(suite, arm)}
+    declared_list = populations(suite, arm)
+    declared = {}
+    for population in declared_list:
+        declared.setdefault(population["regime"], []).append(population)
     # A partial run is legitimate -- the campaign is not run in full on every
     # profile -- but for this vendor arm it may only be a subset of what the suite
     # declares, and the manifest has to say whether it covered the declaration.
@@ -176,21 +179,24 @@ def check_declaration(manifest, suite, spec, errors):
     if not covered:
         errors.append("run_spec.populations is empty: a run states what it covered")
     for population in covered:
-        want = declared.get(population.get("regime"))
-        if want is None:
+        candidates = declared.get(population.get("regime"))
+        if not candidates:
             errors.append(f"run_spec.populations names regime {population.get('regime')!r}, "
                           f"which the suite does not declare")
             continue
+        declared_families = {f for want in candidates for f in want["families"]}
+        declared_n = {n for want in candidates for n in want["n"]}
+        declared_batches = {b for want in candidates for b in want["batch"]}
         for family in population.get("families", []):
-            if family not in want["families"]:
+            if family not in declared_families:
                 errors.append(f"run_spec.populations[{population['regime']}] contains family "
                               f"{family!r}, which the suite does not declare for that regime")
         for n in population.get("n", []):
-            if n not in want["n"]:
+            if n not in declared_n:
                 errors.append(f"run_spec.populations[{population['regime']}] contains n {n!r}, "
                               f"which the suite does not declare for that regime")
         for batch in population.get("batch", []):
-            if batch not in want["batch"]:
+            if batch not in declared_batches:
                 errors.append(f"run_spec.populations[{population['regime']}] contains batch "
                               f"{batch!r}, which the suite does not declare for that regime")
     # Engines are compared under their current names: a run recorded under a historical engine
@@ -209,11 +215,51 @@ def check_declaration(manifest, suite, spec, errors):
             if v not in declared_values:
                 errors.append(f"run_spec.{key} contains {v!r}, which the suite does not declare "
                               f"for a run of this vendor arm")
-    covers = (same_populations(covered, populations(suite, arm))
+    recorded_cells = rs.get("cells")
+    cells_full = True
+    if recorded_cells is not None:
+        try:
+            declared_full = cells.declared_cells(
+                suite, arm, manifest["target_profile"])
+        except (KeyError, ValueError, descriptor.DescriptorError) as exc:
+            errors.append(f"run_spec.cells cannot be checked against the declaration: {exc}")
+            declared_full = []
+        by_key = {}
+        for declared_cell in declared_full:
+            by_key.setdefault(cells.cell_key(declared_cell), []).append(declared_cell)
+        seen_cells = set()
+        recorded_keys = set()
+        for recorded_cell in recorded_cells:
+            key = cells.cell_key(recorded_cell)
+            batch = int(recorded_cell.get("batch", 1))
+            if key + (batch,) in seen_cells:
+                errors.append(f"run_spec.cells names cell {key} twice")
+                continue
+            seen_cells.add(key + (batch,))
+            matches = by_key.get(key)
+            if not matches:
+                errors.append(f"run_spec.cells contains {key}, which the suite does not declare "
+                              "for this profile and arm")
+                continue
+            if not any(int(m.get("batch", 1)) == batch for m in matches):
+                errors.append(f"run_spec.cells cell {key} names batch {batch}, which the "
+                              "declaration does not give it")
+                continue
+            recorded_keys.add(key + (int(batch),))
+        full_keys = {
+            cells.cell_key(c) + (int(c.get("batch", 1)),) for c in declared_full
+        }
+        cells_full = recorded_keys == full_keys
+        try:
+            cells.check_complete_orders(recorded_cells, declared_full)
+        except (cells.CellSelectionError, KeyError, TypeError) as exc:
+            errors.append(f"run_spec.cells: {exc}")
+    covers = (same_populations(covered, declared_list)
               and manifest["threads"]["counts"] == threads_for(suite, manifest["target_profile"])
               and rs.get("dtypes") == spec["dtypes"]
               and rs.get("order", []) == spec.get("order", [])
-              and recorded_engines == declared_engines)
+              and recorded_engines == declared_engines
+              and cells_full)
     if rs.get("covers_declared_suite") != covers:
         errors.append(f"run_spec.covers_declared_suite should be {covers}")
     if collector_arm is not None:
@@ -234,7 +280,7 @@ def check_declaration(manifest, suite, spec, errors):
                     f"(order-insensitive) for {offending}: "
                     f"recorded {recorded_skips!r}, declared {declared_skips!r}"
                 )
-            arm_families = sorted({f for p in declared.values() for f in p["families"]})
+            arm_families = sorted({f for populations in declared.values() for p in populations for f in p["families"]})
             outside = sorted(set(recorded_skips) - set(arm_families))
             if outside:
                 errors.append(

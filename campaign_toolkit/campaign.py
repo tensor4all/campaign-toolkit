@@ -13,7 +13,7 @@ import pathlib
 
 import yaml
 
-from . import descriptor
+from . import cells, descriptor
 
 
 # One measured cell, as the harness's CSV and the report and comparison read it. A
@@ -114,9 +114,23 @@ def populations(suite: dict, vendor: "str | None" = None) -> list:
 
 
 def same_populations(covered: list, declared: list) -> bool:
-    def key(p):
-        return (p["regime"], tuple(p["families"]), tuple(p["n"]), tuple(p["batch"]))
-    return sorted(key(p) for p in covered) == sorted(key(p) for p in declared)
+    """Whether the covered populations equal the declared grid per regime.
+
+    A regime may be declared as several populations (a shape grid per family or
+    batch), while an exact-cell run records its selected populations merged per
+    regime. Compare the per-regime projection of families, shapes and batches so
+    both representations are judged against the same declared grid.
+    """
+    def axes(populations):
+        grouped = {}
+        for p in populations:
+            entry = grouped.setdefault(p["regime"], (set(), set(), set()))
+            entry[0].update(p.get("families", []))
+            entry[1].update(p.get("n", []))
+            entry[2].update(p.get("batch", []))
+        return {regime: tuple(frozenset(values) for values in entry)
+                for regime, entry in grouped.items()}
+    return axes(covered) == axes(declared)
 
 
 def declared_for(suite: dict, regime: str) -> list:
@@ -384,7 +398,23 @@ def coverage_of(suite: dict, manifest: dict) -> str:
     # A run recorded under a historical engine name covers the engine of its current name.
     recorded = canonical_engines(recorded_raw)
     declared_engines = canonical_engines(engines_for_arm(suite, vendor=vendor_arm, collector=collector_arm))
-    if not (subset
+    recorded_cells = rs.get("cells")
+    cells_subset = True
+    cells_full = False
+    if recorded_cells is not None:
+        try:
+            declared_full = cells.declared_cells(suite, arm, manifest.get("target_profile"))
+        except KeyError:
+            return "declaration-changed"
+        recorded_keys = {
+            cells.cell_key(c) + (int(c.get("batch", 1)),) for c in recorded_cells
+        }
+        full_keys = {
+            cells.cell_key(c) + (int(c.get("batch", 1)),) for c in declared_full
+        }
+        cells_subset = recorded_keys <= full_keys
+        cells_full = recorded_keys == full_keys
+    if not (subset and cells_subset
             and set(manifest["threads"]["counts"]) <= set(declared_threads)
             and set(rs.get("dtypes", [])) <= set(spec["dtypes"])
             and set(rs.get("order", [])) <= set(spec.get("order", []))
@@ -394,7 +424,8 @@ def coverage_of(suite: dict, manifest: dict) -> str:
             and manifest["threads"]["counts"] == declared_threads
             and rs.get("dtypes") == spec["dtypes"]
             and rs.get("order", []) == spec.get("order", [])
-            and recorded == declared_engines)
+            and recorded == declared_engines
+            and (cells_full if recorded_cells is not None else True))
     # A run that lost a cell (#163) is published with the cell marked, but it did not cover the grid.
     return "full" if full and not manifest.get("failed_cells") else "partial"
 
