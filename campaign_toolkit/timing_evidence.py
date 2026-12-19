@@ -28,6 +28,26 @@ def samples(row, repetitions):
 def expected_cells(manifest):
     spec = manifest['run_spec']
     expected = set()
+
+    def add(regime, family, dtype, order, shape, batch, threads):
+        dims = str(shape).split('x')
+        if len(dims) == 1:
+            m = n = dims[0]
+            k = m if family == 'gemm' else ''
+        elif len(dims) == 2:
+            m, n = dims
+            k = ''
+        else:
+            m, k, n = dims
+        for engine in spec['engines']:
+            expected.add(tuple(map(str, (regime, family, dtype, order, m, n, k,
+                                         batch, engine, threads))))
+
+    if spec.get('cells'):
+        for cell in spec['cells']:
+            add(cell['regime'], cell['family'], cell['dtype'], cell.get('order', ''),
+                cell['shape'], cell.get('batch', 1), cell['threads'])
+        return expected
     for pop in spec['populations']:
         for family, dtype, order, shape, batch, engine, threads in itertools.product(
                 pop['families'], spec['dtypes'], spec.get('order', ['']), pop['n'],
@@ -194,9 +214,13 @@ def validate(manifest, run_dir):
     omissions = declared_omissions(manifest)
     # The process groups are the *declared* ones: the verify grid may be narrower than the timing
     # grid, and a run must still carry a timing file for every regime at every declared budget.
-    groups = {(str(pop['regime']), str(t))
-              for pop in manifest['run_spec']['populations']
-              for t in manifest['threads']['counts']}
+    if manifest['run_spec'].get('cells'):
+        groups = {(str(c['regime']), str(c['threads']))
+                  for c in manifest['run_spec']['cells']}
+    else:
+        groups = {(str(pop['regime']), str(t))
+                  for pop in manifest['run_spec']['populations']
+                  for t in manifest['threads']['counts']}
     seen_groups = set()
     # The notes an unverified cell carries are not compared with anything checked, but they must be
     # the same in every process set of its group: a variant timed in one set only would leave the

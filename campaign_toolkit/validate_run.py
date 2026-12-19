@@ -13,7 +13,7 @@ import pathlib
 import subprocess
 import sys
 
-from . import descriptor, diagnostics, frequency, hostinfo, jsonschema_lite, quiet_cell
+from . import cells, descriptor, diagnostics, frequency, hostinfo, jsonschema_lite, quiet_cell
 from .campaign import (canonical_engines, collector_engines, collector_of_engines, engines_for_arm,
                        find_suite, load, populations, same_populations, threads_for,
                        vendor_engines, vendor_of_engines)
@@ -209,11 +209,47 @@ def check_declaration(manifest, suite, spec, errors):
             if v not in declared_values:
                 errors.append(f"run_spec.{key} contains {v!r}, which the suite does not declare "
                               f"for a run of this vendor arm")
+    recorded_cells = rs.get("cells")
+    cells_full = True
+    if recorded_cells is not None:
+        try:
+            declared_full = cells.declared_cells(
+                suite, arm, manifest["target_profile"], None)
+        except (KeyError, ValueError, descriptor.DescriptorError) as exc:
+            errors.append(f"run_spec.cells cannot be checked against the declaration: {exc}")
+            declared_full = []
+        by_key = {}
+        for declared_cell in declared_full:
+            by_key.setdefault(cells.cell_key(declared_cell), []).append(declared_cell)
+        seen_cells = set()
+        recorded_keys = set()
+        for recorded_cell in recorded_cells:
+            key = cells.cell_key(recorded_cell)
+            if key in seen_cells:
+                errors.append(f"run_spec.cells names cell {key} twice")
+                continue
+            seen_cells.add(key)
+            matches = by_key.get(key)
+            if not matches:
+                errors.append(f"run_spec.cells contains {key}, which the suite does not declare "
+                              "for this profile and arm")
+                continue
+            batch = recorded_cell.get("batch", 1)
+            if not any(int(m.get("batch", 1)) == int(batch) for m in matches):
+                errors.append(f"run_spec.cells cell {key} names batch {batch}, which the "
+                              "declaration does not give it")
+                continue
+            recorded_keys.add(key + (int(batch),))
+        full_keys = {
+            cells.cell_key(c) + (int(c.get("batch", 1)),) for c in declared_full
+        }
+        cells_full = recorded_keys == full_keys
     covers = (same_populations(covered, populations(suite, arm))
               and manifest["threads"]["counts"] == threads_for(suite, manifest["target_profile"])
               and rs.get("dtypes") == spec["dtypes"]
               and rs.get("order", []) == spec.get("order", [])
-              and recorded_engines == declared_engines)
+              and recorded_engines == declared_engines
+              and cells_full)
     if rs.get("covers_declared_suite") != covers:
         errors.append(f"run_spec.covers_declared_suite should be {covers}")
     if collector_arm is not None:

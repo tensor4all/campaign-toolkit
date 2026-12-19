@@ -1,0 +1,221 @@
+"""Exact cell selector tests (fixed fixture inputs, no real timing)."""
+import contextlib
+import csv
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from campaign_toolkit import campaign, cells, descriptor, record_run, validate_run  # noqa: E402
+from tests.frequency_fixture import patch_frequency  # noqa: E402
+
+FIXTURE = ROOT / "tests/fixture"
+SUITE_REL = "benchmarks/suites/fixture-kernels.yaml"
+RUN_A_REL = "data/results/fixture-cpu/fixture-kernels/20260101T000000Z"
+
+
+def git(cwd, *args):
+    env = dict(os.environ, GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+               GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+class SelectorUnitTest(unittest.TestCase):
+    def test_parse_exact_cells_json_file_pairs_and_shorthand(self):
+        self.assertEqual(cells.parse_selector(["small/mul/4/f64/c/1T"]), [{
+            "regime": "small", "family": "mul", "shape": "4", "dtype": "f64",
+            "order": "c", "threads": 1,
+        }])
+        pairs = cells.parse_selector(["regime=small,family=mul,shape=4,dtype=f64,order=-,threads=4"])
+        self.assertEqual(pairs[0]["order"], "")
+        self.assertEqual(pairs[0]["threads"], 4)
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        path = tmp / "cells.json"
+        path.write_text(json.dumps({"cells": [{
+            "regime": "small", "family": "solve", "shape": "8", "dtype": "c64",
+            "order": "f", "threads": "8T",
+        }]}))
+        self.assertEqual(cells.parse_selector([str(path)])[0]["threads"], 8)
+
+    def test_declared_cells_and_exact_subset_over_six_axes(self):
+        suite = {
+            "family_groups": {"core": ["mul", "solve"]},
+            "runs": [{
+                "threads": [1, 4],
+                "dtypes": ["f64", "c64"],
+                "order": ["c", "f"],
+                "engines": ["algo"],
+                "populations": [{"regime": "small", "groups": ["core"],
+                                 "n": ["4", "8"], "batch": [1]}],
+            }],
+        }
+        declared = cells.declared_cells(suite, None, "fixture-cpu", None)
+        self.assertEqual(len(declared), 2 * 2 * 2 * 2 * 2)
+        requested = cells.parse_selector([
+            "small/mul/4/c64/f/4T",
+            "small/solve/8/f64/c/1",
+        ])
+        chosen = cells.select_cells(requested, declared)
+        self.assertEqual([cells.cell_key(c) for c in chosen], [
+            ("small", "mul", "4", "c64", "f", "4"),
+            ("small", "solve", "8", "f64", "c", "1"),
+        ])
+        with self.assertRaisesRegex(cells.CellSelectionError, "not declared"):
+            cells.select_cells(cells.parse_selector(["small/mul/16/f64/c/1"]), declared)
+
+    def test_timing_evidence_expands_only_recorded_cells(self):
+        manifest = {
+            "run_spec": {
+                "cells": [
+                    {"regime": "small", "family": "mul", "shape": "4", "dtype": "f64",
+                     "order": "", "threads": 1},
+                ],
+                "engines": ["algo", "blas"],
+                "populations": [{"regime": "small", "families": ["mul"], "n": ["4"], "batch": [1]}],
+                "dtypes": ["f64"],
+            },
+            "threads": {"counts": [1]},
+        }
+        from campaign_toolkit import timing_evidence
+        expected = timing_evidence.expected_cells(manifest)
+        self.assertEqual(len(expected), 2)
+        self.assertTrue(all(cell[0] == "small" and cell[1] == "mul" for cell in expected))
+
+
+class SelectorRecordTest(unittest.TestCase):
+    def setUp(self):
+        patch_frequency(self)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name) / "campaign"
+        shutil.copytree(FIXTURE, self.root)
+        self.checkout = self.root / "extern/fixture-rs"
+        self.checkout.mkdir(parents=True)
+        git(self.checkout, "init", "-q")
+        (self.checkout / "README").write_text("fixture\n")
+        git(self.checkout, "add", "README")
+        git(self.checkout, "commit", "-q", "-m", "fixture")
+        rev = git(self.checkout, "rev-parse", "HEAD")
+        suite_path = self.root / SUITE_REL
+        sha = hashlib.sha256(suite_path.read_bytes()).hexdigest()
+        for path in self.root.rglob("*"):
+            if path.suffix in (".yaml", ".rev"):
+                path.write_text(path.read_text().replace("@COMMIT@", rev).replace("@SUITE_SHA@", sha))
+        descriptor.set_root(self.root)
+        self.original = campaign.load(self.root / RUN_A_REL / "run.yaml")
+        self.source_csv = self.root / RUN_A_REL / self.original["result_files"][0]
+        self.pin = {"FIXTURE_REV": rev, "FIXTURE_DIRTY": "false",
+                    "FIXTURE_DIR": str(self.checkout), "BUILD_FEATURES": "",
+                    "BIN_DIR": str(self.root)}
+        patcher = mock.patch.object(record_run, "ancestor_processes", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(record_run, "l3_domain", return_value={0})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(record_run, "require_commits_on_remote")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(record_run, "host_info", return_value=self.original["host"])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _record(self, cells_args):
+        original = self.original
+        calls = []
+
+        def process(args, **kwargs):
+            csv_name = None
+            if "--csv" in args:
+                csv_path = pathlib.Path(args[args.index("--csv") + 1])
+                csv_name = csv_path.name
+                shutil.copyfile(self.source_csv, csv_path)
+            calls.append((list(args), csv_name))
+            return subprocess.CompletedProcess(
+                args, 0, stdout="all comparisons within tolerance", stderr="")
+
+        def fake_run(args, *, sampler, env, **kwargs):
+            result = process(args, env=env, **kwargs)
+            if sampler is not None and result.returncode == 0:
+                sampler._pin_thread()
+                sampler.take()
+            return result
+
+        patches = (
+            mock.patch.object(record_run, "build", return_value=self.pin),
+            mock.patch.object(record_run, "boost_state", return_value={}),
+            mock.patch.object(record_run.observer_audit, "offenders", return_value=([], [], 0)),
+            mock.patch.object(record_run.os, "sched_getaffinity", create=True, return_value={8}),
+            mock.patch.object(record_run, "git", side_effect=lambda path, *args:
+                              original["library"]["commit"] if args[0] == "rev-parse" else ""),
+            mock.patch.object(record_run, "protocol_script",
+                              return_value=descriptor.current().profiles_file),
+            mock.patch.object(record_run, "vendor_identity", return_value={"vendor.name": "openblas"}),
+            mock.patch.object(record_run.subprocess, "run", side_effect=process),
+            mock.patch.object(descriptor, "run_module",
+                              return_value=subprocess.CompletedProcess([], 0, "", "")),
+            mock.patch.object(record_run.frequency, "run_pinned", side_effect=fake_run),
+        )
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            code = record_run.main([
+                "fixture-cpu", "fixture-kernels", "--label", "selected",
+                "--allow-local-commits", "--no-publish", *cells_args,
+            ], root=self.root)
+        run = sorted((self.root / RUN_A_REL).parent.glob("*-selected"))[-1]
+        return code, run, calls
+
+    def test_exact_non_cartesian_subset_drives_verify_and_timing_and_is_recorded(self):
+        code, run, calls = self._record([
+            "--cells", "small/mul/4/f64/-/1",
+            "--cells", "small/solve/8/f64/-/1",
+        ])
+        self.assertEqual(code, 0)
+        manifest = campaign.load(run / "run.yaml")
+        self.assertEqual(manifest["run_spec"]["cells"], [
+            {"regime": "small", "family": "mul", "shape": "4", "dtype": "f64",
+             "order": "", "threads": 1},
+            {"regime": "small", "family": "solve", "shape": "8", "dtype": "f64",
+             "order": "", "threads": 1},
+        ])
+        self.assertIs(manifest["run_spec"]["covers_declared_suite"], False)
+        with open(run / "run0-small-1t.csv", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual({(r["family"], r["n"]) for r in rows}, {("mul", "4"), ("solve", "8")})
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(validate_run.validate(str(run / "run.yaml")), [])
+        suite = campaign.load(self.root / SUITE_REL)
+        self.assertEqual(campaign.coverage_of(suite, manifest), "partial")
+        # Both verify and timing were split by family, never measuring the cross product.
+        verify_calls = [args for args, _ in calls if "verify" in args]
+        timing_calls = [args for args, _ in calls if "run" in args]
+        self.assertEqual(len(verify_calls), 2)
+        self.assertEqual(len(timing_calls), 2)
+        for args in verify_calls + timing_calls:
+            family = args[args.index("--family") + 1]
+            shapes = args[args.index("--n") + 1]
+            self.assertIn(family, ("mul", "solve"))
+            self.assertNotIn(",", shapes)
+
+    def test_selector_unknown_cell_or_combination_with_filters_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "not declared"):
+            self._record(["--cells", "small/mul/16/f64/-/1"])
+        with self.assertRaisesRegex(SystemExit, "cannot be combined"):
+            self._record(["--cells", "small/mul/4/f64/-/1", "--threads", "1"])
+
+
+if __name__ == "__main__":
+    unittest.main()

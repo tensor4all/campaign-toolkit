@@ -13,7 +13,7 @@ import pathlib
 
 import yaml
 
-from . import descriptor
+from . import cells, descriptor
 
 
 # One measured cell, as the harness's CSV and the report and comparison read it. A
@@ -384,7 +384,21 @@ def coverage_of(suite: dict, manifest: dict) -> str:
     # A run recorded under a historical engine name covers the engine of its current name.
     recorded = canonical_engines(recorded_raw)
     declared_engines = canonical_engines(engines_for_arm(suite, vendor=vendor_arm, collector=collector_arm))
-    if not (subset
+    recorded_cells = rs.get("cells")
+    cells_subset = True
+    cells_full = False
+    if recorded_cells:
+        declared_full = cells.declared_cells(
+            suite, arm, manifest.get("target_profile"), None)
+        recorded_keys = {
+            cells.cell_key(c) + (int(c.get("batch", 1)),) for c in recorded_cells
+        }
+        full_keys = {
+            cells.cell_key(c) + (int(c.get("batch", 1)),) for c in declared_full
+        }
+        cells_subset = recorded_keys <= full_keys
+        cells_full = recorded_keys == full_keys
+    if not (subset and cells_subset
             and set(manifest["threads"]["counts"]) <= set(declared_threads)
             and set(rs.get("dtypes", [])) <= set(spec["dtypes"])
             and set(rs.get("order", [])) <= set(spec.get("order", []))
@@ -394,7 +408,8 @@ def coverage_of(suite: dict, manifest: dict) -> str:
             and manifest["threads"]["counts"] == declared_threads
             and rs.get("dtypes") == spec["dtypes"]
             and rs.get("order", []) == spec.get("order", [])
-            and recorded == declared_engines)
+            and recorded == declared_engines
+            and (cells_full if recorded_cells else True))
     # A run that lost a cell (#163) is published with the cell marked, but it did not cover the grid.
     return "full" if full and not manifest.get("failed_cells") else "partial"
 

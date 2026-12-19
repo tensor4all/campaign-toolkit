@@ -1193,6 +1193,25 @@
             }
           }
         },
+        "cells": {
+          "description": "The exact selected cells over (regime, family, shape, dtype, order, threads), when a run was recorded with the exact cell selector. Each entry names one cell; the populations and axes above are its projection and `cells` is authoritative for the exact grid.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["regime", "family", "shape", "dtype", "order", "threads"],
+            "additionalProperties": false,
+            "properties": {
+              "regime": {"type": "string", "minLength": 1},
+              "family": {"type": "string", "minLength": 1},
+              "shape": {"type": "string", "pattern": "^[0-9]+(x[0-9]+){0,2}$"},
+              "dtype": {"type": "string", "minLength": 1},
+              "order": {"type": "string"},
+              "threads": {"type": "integer", "minimum": 1},
+              "batch": {"type": "integer", "minimum": 1}
+            }
+          }
+        },
         "dtypes": {
           "type": "array",
           "items": {
