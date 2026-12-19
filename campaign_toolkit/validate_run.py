@@ -280,7 +280,7 @@ def check_declaration(manifest, suite, spec, errors):
                     f"(order-insensitive) for {offending}: "
                     f"recorded {recorded_skips!r}, declared {declared_skips!r}"
                 )
-            arm_families = sorted({f for p in declared.values() for f in p["families"]})
+            arm_families = sorted({f for populations in declared.values() for p in populations for f in p["families"]})
             outside = sorted(set(recorded_skips) - set(arm_families))
             if outside:
                 errors.append(
