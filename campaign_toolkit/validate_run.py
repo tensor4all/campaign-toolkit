@@ -163,7 +163,10 @@ def check_declaration(manifest, suite, spec, errors):
     vendor_arm = vendor_of_engines(raw_engines)
     collector_arm = collector_of_engines(raw_engines)
     arm = collector_arm or vendor_arm
-    declared = {p["regime"]: p for p in populations(suite, arm)}
+    declared_list = populations(suite, arm)
+    declared = {}
+    for population in declared_list:
+        declared.setdefault(population["regime"], []).append(population)
     # A partial run is legitimate -- the campaign is not run in full on every
     # profile -- but for this vendor arm it may only be a subset of what the suite
     # declares, and the manifest has to say whether it covered the declaration.
@@ -176,21 +179,24 @@ def check_declaration(manifest, suite, spec, errors):
     if not covered:
         errors.append("run_spec.populations is empty: a run states what it covered")
     for population in covered:
-        want = declared.get(population.get("regime"))
-        if want is None:
+        candidates = declared.get(population.get("regime"))
+        if not candidates:
             errors.append(f"run_spec.populations names regime {population.get('regime')!r}, "
                           f"which the suite does not declare")
             continue
+        declared_families = {f for want in candidates for f in want["families"]}
+        declared_n = {n for want in candidates for n in want["n"]}
+        declared_batches = {b for want in candidates for b in want["batch"]}
         for family in population.get("families", []):
-            if family not in want["families"]:
+            if family not in declared_families:
                 errors.append(f"run_spec.populations[{population['regime']}] contains family "
                               f"{family!r}, which the suite does not declare for that regime")
         for n in population.get("n", []):
-            if n not in want["n"]:
+            if n not in declared_n:
                 errors.append(f"run_spec.populations[{population['regime']}] contains n {n!r}, "
                               f"which the suite does not declare for that regime")
         for batch in population.get("batch", []):
-            if batch not in want["batch"]:
+            if batch not in declared_batches:
                 errors.append(f"run_spec.populations[{population['regime']}] contains batch "
                               f"{batch!r}, which the suite does not declare for that regime")
     # Engines are compared under their current names: a run recorded under a historical engine
@@ -244,7 +250,11 @@ def check_declaration(manifest, suite, spec, errors):
             cells.cell_key(c) + (int(c.get("batch", 1)),) for c in declared_full
         }
         cells_full = recorded_keys == full_keys
-    covers = (same_populations(covered, populations(suite, arm))
+        try:
+            cells.check_complete_orders(recorded_cells, declared_full)
+        except (cells.CellSelectionError, KeyError, TypeError) as exc:
+            errors.append(f"run_spec.cells: {exc}")
+    covers = (same_populations(covered, declared_list)
               and manifest["threads"]["counts"] == threads_for(suite, manifest["target_profile"])
               and rs.get("dtypes") == spec["dtypes"]
               and rs.get("order", []) == spec.get("order", [])

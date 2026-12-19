@@ -51,6 +51,18 @@ class SelectorUnitTest(unittest.TestCase):
         }]}))
         self.assertEqual(cells.parse_selector([str(path)])[0]["threads"], 8)
 
+    def test_parse_long_inline_json_list_without_filesystem_probe(self):
+        inline = json.dumps([
+            {"regime": "small", "family": family, "shape": shape, "dtype": "f64",
+             "order": "c", "threads": 1}
+            for family, shape in (("mul", "4"), ("solve", "8"), ("dot", "16"))
+        ])
+        self.assertGreater(len(inline), 255)
+        parsed = cells.parse_selector([inline])
+        self.assertEqual(
+            [(c["family"], c["shape"]) for c in parsed],
+            [("mul", "4"), ("solve", "8"), ("dot", "16")])
+
     def test_declared_cells_and_exact_subset_over_six_axes(self):
         suite = {
             "family_groups": {"core": ["mul", "solve"]},
@@ -281,6 +293,27 @@ class SelectorRecordTest(unittest.TestCase):
             shapes = args[args.index("--n") + 1]
             self.assertIn(family, ("mul", "solve"))
             self.assertNotIn(",", shapes)
+
+    def test_two_populations_under_one_regime_reach_full_coverage(self):
+        code, run, calls = self._record(
+            [
+                "--cells", "small/mul/4/f64/-/1",
+                "--cells", "small/solve/8/f64/-/1",
+            ],
+            suite_updates={
+                "family_groups": {"mul": ["mul"], "solve": ["solve"]},
+                "runs0": {"populations": [
+                    {"regime": "small", "groups": ["mul"], "n": ["4"], "batch": [1]},
+                    {"regime": "small", "groups": ["solve"], "n": ["8"], "batch": [1]},
+                ]},
+            },
+        )
+        self.assertEqual(code, 0)
+        manifest = campaign.load(run / "run.yaml")
+        self.assertIs(manifest["run_spec"]["covers_declared_suite"], True)
+        self.assertEqual(validate_run.validate(str(run / "run.yaml")), [])
+        suite = campaign.load(self.root / SUITE_REL)
+        self.assertEqual(campaign.coverage_of(suite, manifest), "full")
 
     def test_verify_n_outside_exact_selection_does_not_abort_and_selection_verifies(self):
         code, run, calls = self._record(

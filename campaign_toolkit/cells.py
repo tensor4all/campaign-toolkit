@@ -82,13 +82,7 @@ def parse_selector(values):
             text = str(raw).strip()
             if not text:
                 continue
-            path = pathlib.Path(text)
-            if path.is_file():
-                if path.suffix.lower() == ".json":
-                    data = json.loads(path.read_text())
-                else:
-                    data = yaml.safe_load(path.read_text())
-            elif text.startswith(("[", "{")):
+            if text.startswith(("[", "{")):
                 try:
                     data = json.loads(text)
                 except json.JSONDecodeError:
@@ -101,7 +95,18 @@ def parse_selector(values):
                     key, value = pair.split("=", 1)
                     data[key.strip()] = value.strip()
             else:
-                data = text
+                path = pathlib.Path(text)
+                try:
+                    is_file = path.is_file()
+                except OSError:
+                    is_file = False
+                if is_file:
+                    if path.suffix.lower() == ".json":
+                        data = json.loads(path.read_text())
+                    else:
+                        data = yaml.safe_load(path.read_text())
+                else:
+                    data = text
             if isinstance(data, dict) and "cells" in data and len(data) == 1:
                 data = data["cells"]
             if isinstance(data, (str, dict)):
