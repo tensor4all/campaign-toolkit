@@ -463,6 +463,18 @@ class TimingEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'missing, unexpected or status-changed'):
             self.validate(manifest)
 
+    def test_exact_cells_verify_grid_applies_only_to_selected_values(self):
+        manifest = copy.deepcopy(self.manifest)
+        manifest['run_spec']['cells'] = [{
+            'regime': 'small', 'family': 'mul', 'shape': '2', 'dtype': 'f64',
+            'order': 'c', 'threads': 1,
+        }]
+        manifest['verification'] = {'grid': {'n': ['4'], 'threads': 2}}
+        self.validate(manifest)
+        # A grid naming a shape that is in the selection still narrows it to the named shapes.
+        manifest['verification'] = {'grid': {'n': ['2']}}
+        self.validate(manifest)
+
     def test_an_unverified_shape_is_compared_on_its_base_cell_not_on_a_guessed_note(self):
         # The checked n=2 emits a plain and an `api-inclusive` row; the unchecked n=4 emitting only
         # the plain row is still a complete run. Copying the checked shape's notes onto n=4 would

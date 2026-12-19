@@ -216,26 +216,62 @@ def format_label(cell):
             f"{cell.get('dtype')}/{cell.get('order') or '-'}/{cell.get('threads')}T")
 
 
-def shape_from_row(row):
-    """The declared shape name of a CSV row (`N`, `MxN` or `MxKxN`)."""
-    m, n, k = str(row.get("m", "")), str(row.get("n", "")), str(row.get("k", ""))
+def shape_dims(shape, family=""):
+    """Map a declared shape name to the CSV `(m, n, k)` columns for a family.
+
+    `N` is a scalar/normal shape (`m=n=N`, and `k=N` for `gemm`), `MxN` is a
+    two-index square/rectangular shape with no `k`, and `MxKxN` names all three
+    indices.  Filtering rows and validating v2 evidence both use this mapping.
+    """
+    parts = str(shape).split("x")
+    if len(parts) == 1:
+        m = n = parts[0]
+        k = m if family == "gemm" else ""
+    elif len(parts) == 2:
+        m, n = parts
+        k = ""
+    elif len(parts) == 3:
+        m, k, n = parts
+    else:
+        raise CellSelectionError(f"invalid shape {shape!r}: expected N, MxN or MxKxN")
+    return str(m), str(n), str(k)
+
+
+def row_dims(row):
+    """The CSV `(m, n, k)` identity of one row, as strings."""
+    return (str(row.get("m", "")), str(row.get("n", "")),
+            str(row.get("k", "")))
+
+
+def shape_from_dims(m, n, k, family=""):
+    """The canonical shape name of CSV dimensions (a scalar `gemm` reads as `N`)."""
+    m, n, k = str(m), str(n), str(k)
     if k:
+        if family == "gemm" and m == n == k:
+            return m
         return f"{m}x{k}x{n}"
     return n if m == n else f"{m}x{n}"
+
+
+def shape_from_row(row, family=None):
+    """The canonical declared shape name of a CSV row (`N`, `MxN` or `MxKxN`)."""
+    m, n, k = row_dims(row)
+    return shape_from_dims(m, n, k, family or "")
 
 
 def row_matches(cell, row):
     """Whether one CSV row belongs to an exact internal cell."""
     if str(row.get("regime", "")) != str(cell["regime"]):
         return False
-    if str(row.get("family", "")) != str(cell["family"]):
+    family = str(row.get("family", ""))
+    if family != str(cell["family"]):
         return False
     if str(row.get("dtype", "")) != str(cell["dtype"]):
         return False
     order = str(row.get("order") or "")
     if order != str(cell.get("order") or ""):
         return False
-    if shape_from_row(row) != str(cell["shape"]):
+    if row_dims(row) != shape_dims(cell["shape"], family):
         return False
     if str(row.get("threads", "")) != str(cell["threads"]):
         return False
@@ -243,6 +279,39 @@ def row_matches(cell, row):
         if str(row.get("batch")) != str(cell.get("batch", row.get("batch"))):
             return False
     return True
+
+
+def check_complete_orders(selected, declared):
+    """Refuse an exact selection that drops a declared order of a selected cell.
+
+    The harness invocation filters carry no `order` flag, so a harness that
+    emits several orders still runs every declared order for the selected
+    family/shape/dtype/threads/batch.  Keeping the "only those cells" contract
+    therefore means selecting all declared orders of every selected cell.
+    """
+    declared_orders = {}
+    for cell in declared:
+        key = (cell["regime"], cell["family"], cell["shape"], cell["dtype"],
+               str(cell["threads"]), int(cell.get("batch", 1)))
+        declared_orders.setdefault(key, set()).add(str(cell.get("order") or ""))
+    selected_orders = {}
+    for cell in selected:
+        key = (cell["regime"], cell["family"], cell["shape"], cell["dtype"],
+               str(cell["threads"]), int(cell.get("batch", 1)))
+        selected_orders.setdefault(key, set()).add(str(cell.get("order") or ""))
+    missing = []
+    for key, orders in selected_orders.items():
+        absent = sorted(declared_orders.get(key, set()) - orders)
+        if absent:
+            missing.append(f"{key[0]}/{key[1]}/{key[2]}/{key[3]}/{key[4]}T"
+                           f"{'/{key[5]}' if key[5] != 1 else ''}: {','.join(absent)!r}")
+    if missing:
+        raise CellSelectionError(
+            "exact selection cannot narrow the order axis: harness invocations do not "
+            "pass an order filter, so each selected cell must include every declared "
+            "order for its regime/family/shape/dtype/threads/batch (missing "
+            + "; ".join(missing) + ")"
+        )
 
 
 def group_for_invocation(cells):

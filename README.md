@@ -548,10 +548,14 @@ table of an index generated before the history file existed.
 
 ## Exact cell selector (`record_run --cells`)
 
-`record_run --cells SPEC` selects an arbitrary exact subset of the declared grid over
+`record_run --cells SPEC` selects an exact subset of the declared grid over
 `(regime, family, shape, dtype, order, threads)` and drives both verification and timing
-on only those cells (each invocation passes exact `--family/--n/--dtype/--batch` filters; rows
-outside the selected cells are never recorded). `SPEC` is repeatable and may be:
+on only those cells (each invocation passes exact `--family/--n/--dtype/--batch` and
+`--regime/--threads` filters; rows outside the selected cells are never recorded). The harness
+CLI has no `--order` invocation filter, so an invocation still runs every memory order the
+harness emits for the selected family/shape/dtype/batch/threads; to keep the selector's contract,
+a selection that leaves out a declared `order` of any selected cell is refused (select every
+declared order of the cells you select). `SPEC` is repeatable and may be:
 
 - a JSON/YAML file or inline JSON list of cell objects with the six axes (`regime`, `family`,
   `shape`, `dtype`, `order`, `threads`; `order` may be empty);

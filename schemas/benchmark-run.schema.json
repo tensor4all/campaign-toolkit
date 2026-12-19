@@ -1194,7 +1194,7 @@
           }
         },
         "cells": {
-          "description": "The exact selected cells over (regime, family, shape, dtype, order, threads), when a run was recorded with the exact cell selector. Each entry names one cell; the populations and axes above are its projection and `cells` is authoritative for the exact grid.",
+          "description": "The exact selected cells over (regime, family, shape, dtype, order, threads), when a run was recorded with the exact cell selector. Each entry names one cell; the populations and axes above are its projection and `cells` is authoritative for the exact grid. The harness CLI has no `--order` invocation filter, so a recorded selection includes every declared order of each selected regime/family/shape/dtype/threads/batch; the recorder refuses an order-narrowed selection.",
           "type": "array",
           "minItems": 1,
           "items": {

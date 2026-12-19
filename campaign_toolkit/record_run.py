@@ -913,8 +913,7 @@ def verify_population_shapes(population, narrow_n):
     is not what the narrowing is for, and an empty list would ask the harness for no shape at
     all (`invalid shape ""`).
     """
-    narrow = {str(v) for v in (narrow_n or ())}
-    return [n for n in population["n"] if str(n) in narrow] or list(population["n"])
+    return timing_evidence.narrow_verify_shapes(population["n"], narrow_n)
 
 
 def declared_verify_cells(population, shapes, dtypes, engines, threads, order=None):
@@ -1427,6 +1426,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             requested = cell_selector.parse_selector(args.cells)
             declared_full_cells = cell_selector.declared_cells(suite, collector_name or arm, args.profile)
             selected_cells = cell_selector.select_cells(requested, declared_full_cells)
+            cell_selector.check_complete_orders(selected_cells, declared_full_cells)
         except cell_selector.CellSelectionError as exc:
             sys.exit(f"ERROR: {exc}")
         covered = []
@@ -1775,15 +1775,29 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     cross_arm = verify_arm_plan is not None
     full_tensor_below = verify_arm_plan[1] if cross_arm else 0
     write_verify_csv = v2 or cross_arm
-    declared_n = {str(n) for population in covered for n in population["n"]}
+    # `verify.n` and `verify.threads` name values from the suite declaration; an exact
+    # subset intersects them with what it selected instead of rejecting a declared value it
+    # did not select.  Thus the declaration is the bound for `verify.n` (never widen), while
+    # a selected shape/thread outside the narrowing keeps the selection's own values.
+    declared_n = {str(n) for population in declared for n in population["n"]}
     # `verify.threads` names the one budget the verify runs at (#28): correctness does not need
     # every measured budget, and the widest one covers the most threaded code paths. The cells at
     # the other budgets are timed only, and the run records and prints that.
     verify_budget = verify_grid.get("threads")
-    if verify_budget is not None and str(verify_budget) not in {str(t) for t in threads}:
-        sys.exit(f"ERROR: verify.threads is {verify_budget}, which is not a measured budget "
+    if verify_budget is not None and str(verify_budget) not in {str(t) for t in declared_threads}:
+        sys.exit(f"ERROR: verify.threads is {verify_budget}, which is not a declared thread budget "
+                 f"({', '.join(str(t) for t in declared_threads)}); a check may narrow the grid, "
+                 f"never widen it")
+    try:
+        verify_budget = timing_evidence.apply_verify_grid_threads(
+            verify_grid, threads, exact_subset=selected_cells is not None)
+    except ValueError as exc:
+        sys.exit(f"ERROR: {exc} "
                  f"({', '.join(str(t) for t in threads)}); a check cannot run at a budget the run "
                  f"does not measure")
+    recorded_verify_grid = dict(verify_grid)
+    if verify_budget is None:
+        recorded_verify_grid.pop("threads", None)
     narrow_n = {str(v) for v in verify_grid.get("n", [])}
     if narrow_n:
         unknown = narrow_n - declared_n
@@ -1799,10 +1813,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         if selected_cells is not None:
             regime_cells = [c for c in selected_cells if c["regime"] == population["regime"]]
             selected_shapes = list(dict.fromkeys(c["shape"] for c in regime_cells))
-            if narrow_n and any(shape in narrow_n for shape in selected_shapes):
-                population_n = [shape for shape in selected_shapes if shape in narrow_n]
-            else:
-                population_n = selected_shapes
+            population_n = timing_evidence.narrow_verify_shapes(selected_shapes, narrow_n)
         else:
             population_n = verify_population_shapes(population, narrow_n)
         verified_n.append({"regime": population["regime"], "shapes": [str(n) for n in population_n]})
@@ -2427,16 +2438,16 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                                    external),
         **({"verification": {
             **({
-                "grid": verify_grid,
+                "grid": recorded_verify_grid,
                 **({"threads": int(verify_budget)} if verify_budget is not None else {}),
                 "populations": verified_n,
                 "timed_only": sorted({str(n) for population in covered for n in population["n"]}
                                      - {str(n) for v in verified_n for n in v["shapes"]},
                                      key=lambda v: [int(x) if x.isdigit() else 0 for x in v.split("x")]),
                 "status": "clean",
-            } if verify_grid else {}),
+            } if recorded_verify_grid else {}),
             **(cross_verification or {}),
-        }} if (verify_grid or cross_verification) else {}),
+        }} if (recorded_verify_grid or cross_verification) else {}),
         "invalidated_by": suite.get("invalidated_by", d.default_invalidated_by),
         "result_files": [pathlib.Path(c).name for c in csvs],
         **({"failed_cells": failed_cells} if failed_cells else {}),

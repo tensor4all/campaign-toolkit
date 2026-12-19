@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import yaml
+
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -75,6 +77,55 @@ class SelectorUnitTest(unittest.TestCase):
         with self.assertRaisesRegex(cells.CellSelectionError, "not declared"):
             cells.select_cells(cells.parse_selector(["small/mul/16/f64/c/1"]), declared)
 
+    def test_shape_identity_is_shared_between_filtering_and_evidence(self):
+        from campaign_toolkit import timing_evidence
+        scalar_gemm = {
+            "regime": "small", "family": "gemm", "shape": "4", "dtype": "f64",
+            "order": "", "threads": 1, "batch": 1,
+        }
+        row = {
+            "regime": "small", "family": "gemm", "dtype": "f64", "order": "",
+            "m": "4", "n": "4", "k": "4", "batch": "1", "threads": "1",
+        }
+        self.assertTrue(cells.row_matches(scalar_gemm, row))
+        evidence = timing_evidence.expected_cells({
+            "run_spec": {"cells": [scalar_gemm], "engines": ["algo"]},
+            "threads": {"counts": [1]},
+        })
+        self.assertIn(("small", "gemm", "f64", "", "4", "4", "4", "1", "algo", "1"),
+                      evidence)
+        square = {
+            "regime": "small", "family": "mul", "shape": "4x4", "dtype": "f64",
+            "order": "", "threads": 1, "batch": 1,
+        }
+        square_row = {
+            "regime": "small", "family": "mul", "dtype": "f64", "order": "",
+            "m": "4", "n": "4", "k": "", "batch": "1", "threads": "1",
+        }
+        self.assertTrue(cells.row_matches(square, square_row))
+        self.assertEqual({cell[4:7] for cell in timing_evidence.expected_cells({
+            "run_spec": {"cells": [square], "engines": ["algo"]},
+            "threads": {"counts": [1]},
+        })}, {("4", "4", "")})
+
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        part = tmp / "part.csv"
+        fields = ["regime", "family", "dtype", "order", "m", "n", "k", "batch",
+                  "row", "threads", "status", "note"]
+        with part.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields)
+            writer.writeheader()
+            writer.writerow(row | {"row": "algo", "status": "ok", "note": ""})
+            writer.writerow(row | {"row": "algo", "n": "8", "status": "ok", "note": ""})
+        dest = tmp / "dest.csv"
+        self.assertTrue(record_run._merge_csv_parts([part], dest, [scalar_gemm]))
+        with dest.open(newline="") as handle:
+            kept = list(csv.DictReader(handle))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual((kept[0]["family"], kept[0]["m"], kept[0]["n"], kept[0]["k"]),
+                         ("gemm", "4", "4", "4"))
+
     def test_timing_evidence_expands_only_recorded_cells(self):
         manifest = {
             "run_spec": {
@@ -132,7 +183,16 @@ class SelectorRecordTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _record(self, cells_args):
+    def _record(self, cells_args, suite_updates=None):
+        if suite_updates:
+            suite_path = self.root / SUITE_REL
+            suite = campaign.load(suite_path)
+            for key, value in suite_updates.items():
+                if key == "runs0":
+                    suite["runs"][0].update(value)
+                else:
+                    suite[key] = value
+            suite_path.write_text(yaml.safe_dump(suite, sort_keys=False))
         original = self.original
         calls = []
 
@@ -142,6 +202,18 @@ class SelectorRecordTest(unittest.TestCase):
                 csv_path = pathlib.Path(args[args.index("--csv") + 1])
                 csv_name = csv_path.name
                 shutil.copyfile(self.source_csv, csv_path)
+                if "--threads" in args:
+                    threads = args[args.index("--threads") + 1]
+                    with csv_path.open(newline="") as handle:
+                        reader = csv.DictReader(handle)
+                        fields = reader.fieldnames
+                        rows = list(reader)
+                    for item in rows:
+                        item["threads"] = threads
+                    with csv_path.open("w", newline="") as handle:
+                        writer = csv.DictWriter(handle, fieldnames=fields)
+                        writer.writeheader()
+                        writer.writerows(rows)
             calls.append((list(args), csv_name))
             return subprocess.CompletedProcess(
                 args, 0, stdout="all comparisons within tolerance", stderr="")
@@ -209,6 +281,41 @@ class SelectorRecordTest(unittest.TestCase):
             shapes = args[args.index("--n") + 1]
             self.assertIn(family, ("mul", "solve"))
             self.assertNotIn(",", shapes)
+
+    def test_verify_n_outside_exact_selection_does_not_abort_and_selection_verifies(self):
+        code, run, calls = self._record(
+            ["--cells", "small/mul/8/f64/-/1"],
+            suite_updates={"verify": {"n": ["4"]}},
+        )
+        self.assertEqual(code, 0)
+        verify_calls = [args for args, _ in calls if "verify" in args]
+        self.assertEqual(len(verify_calls), 1)
+        self.assertEqual(verify_calls[0][verify_calls[0].index("--n") + 1], "8")
+        manifest = campaign.load(run / "run.yaml")
+        self.assertEqual(manifest["verification"]["populations"],
+                         [{"regime": "small", "shapes": ["8"]}])
+
+    def test_verify_threads_outside_exact_selection_is_ignored(self):
+        code, run, calls = self._record(
+            ["--cells", "small/mul/8/f64/-/2T"],
+            suite_updates={
+                "runs0": {"threads": [1, 2], "cpu_sets": ["0", "0-1"]},
+                "verify": {"threads": 1},
+            },
+        )
+        self.assertEqual(code, 0)
+        verify_calls = [args for args, _ in calls if "verify" in args]
+        self.assertEqual(len(verify_calls), 1)
+        self.assertEqual(verify_calls[0][verify_calls[0].index("--threads") + 1], "2")
+        manifest = campaign.load(run / "run.yaml")
+        self.assertNotIn("verification", manifest)
+
+    def test_order_narrowed_selection_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "cannot narrow the order axis"):
+            self._record(
+                ["--cells", "small/mul/4/f64/c/1"],
+                suite_updates={"runs0": {"order": ["c", "f"]}},
+            )
 
     def test_selector_unknown_cell_or_combination_with_filters_is_refused(self):
         with self.assertRaisesRegex(SystemExit, "not declared"):
