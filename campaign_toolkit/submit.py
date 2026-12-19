@@ -1029,13 +1029,18 @@ def verify_boundary_protocol(
     *,
     ssh_runner: Runner = default_runner,
     toolkit_root: pathlib.Path | None = None,
+    defer_state: bool = False,
 ) -> dict[str, Any]:
     """Read the target checkout's ``benchmarks/scripts/pinned.sh`` on the target host and verify its header.
 
     Compares the target script's ``# boundary-protocol: b<N>`` header against the
-    toolkit's own ``benchmarks/scripts/pinned.sh`` header. Fails closed on missing
-    files, missing headers, or older protocol versions with ``record_run``'s message,
-    naming both versions and the checkout path.
+    toolkit's own ``benchmarks/scripts/pinned.sh`` header. For a submission
+    (``defer_state=False``) it fails closed on missing files, missing headers, or
+    older protocol versions with ``record_run``'s message, naming both versions
+    and the checkout path. A dry run passes ``defer_state=True``: the expected
+    pre-record state may still be stale (the recording step owns the check), so
+    a protocol mismatch is returned as a deferred result instead of failing the
+    dry run before ``sbatch``. An unreachable target or failed read still fails.
     """
     req_label, req_num = toolkit_boundary_protocol(toolkit_root=toolkit_root)
     checkout, pinned_path = _resolve_pinned_target(spec, resolved)
@@ -1044,6 +1049,20 @@ def verify_boundary_protocol(
         f"{pinned_path}: requires boundary protocol {req_label}; "
         "update this script in its owning repository before measuring"
     )
+
+    def defer(found: str, detail: str | None = None) -> dict[str, Any]:
+        msg = f"{base_msg} (found {found}, required {req_label}; checkout {checkout})"
+        if detail:
+            msg += f"; read failed on {target_label}: {detail}"
+        return {
+            "ok": False,
+            "deferred": True,
+            "checkout": checkout,
+            "path": pinned_path,
+            "found": found,
+            "required": req_label,
+            "message": msg,
+        }
 
     cmd = build_read_pinned_cmd(spec, pinned_path)
     res = ssh_runner(cmd)
@@ -1056,6 +1075,8 @@ def verify_boundary_protocol(
         )
     if res.returncode != 0:
         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        if defer_state:
+            return defer("missing", detail)
         raise SubmitError(
             f"{base_msg} (found missing, required {req_label}; checkout {checkout}; "
             f"read failed on {target_label}: {detail})",
@@ -1064,18 +1085,23 @@ def verify_boundary_protocol(
 
     parsed = parse_boundary_protocol(res.stdout)
     if parsed is None:
+        if defer_state:
+            return defer("missing")
         raise SubmitError(
             f"{base_msg} (found missing, required {req_label}; checkout {checkout})",
             exit_code=1,
         )
     found_label, found_num = parsed
     if found_num < req_num:
+        if defer_state:
+            return defer(found_label)
         raise SubmitError(
             f"{base_msg} (found {found_label}, required {req_label}; checkout {checkout})",
             exit_code=1,
         )
     return {
         "ok": True,
+        "deferred": False,
         "checkout": checkout,
         "path": pinned_path,
         "found": found_label,
@@ -1348,10 +1374,17 @@ def format_dry_run_report(
     lines.append(f"[{target_tag}] existence: all {count} {noun} present")
 
     if boundary_protocol is not None:
-        lines.append(
-            f"[protocol] {boundary_protocol['path']}  "
-            f"{boundary_protocol['found']} (required {boundary_protocol['required']})  ok"
-        )
+        if boundary_protocol.get("deferred"):
+            lines.append(
+                f"[protocol] {boundary_protocol['path']}  "
+                f"{boundary_protocol['found']} (required {boundary_protocol['required']})  "
+                "deferred to record time"
+            )
+        else:
+            lines.append(
+                f"[protocol] {boundary_protocol['path']}  "
+                f"{boundary_protocol['found']} (required {boundary_protocol['required']})  ok"
+            )
 
     if link_result.get("ran"):
         lp_text = (link_result.get("text") or "").strip()
@@ -1399,7 +1432,9 @@ def run_submit(
     resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
     entries: list[ResolvedPath] = resolved["entries"]
     verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
-    protocol_result = verify_boundary_protocol(spec, resolved, ssh_runner=ssh_runner)
+    protocol_result = verify_boundary_protocol(
+        spec, resolved, ssh_runner=ssh_runner, defer_state=not is_submit,
+    )
     verify_binary_dependencies(spec, resolved, ssh_runner=ssh_runner)
     link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
     export_kv = _job_export_env(spec, resolved)

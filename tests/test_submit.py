@@ -1171,65 +1171,96 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertNotIn("/old/py", job_env["PYTHONPATH"])
         self.assertEqual(job_env["UNRELATED_LOCAL_VAR"], "keep-local")
 
-    def test_boundary_protocol_missing_header_fails_before_sbatch_argv(self):
+    def test_boundary_protocol_missing_header_is_deferred_in_dry_run_and_fails_submit(self):
         expected_err = (
             f"ERROR: {SYNTHETIC_PATHS['pinned_script']}: requires boundary protocol b1; "
             "update this script in its owning repository before measuring "
             f"(found missing, required b1; checkout {SYNTHETIC_PATHS['workdir']})\n"
         )
-        for mode_args in ([], ["--dry-run"], ["--submit"]):
+        for mode_args in ([], ["--dry-run"]):
             with self.subTest(mode=mode_args):
                 fake = FakeCluster(pinned_script_content="#!/usr/bin/env bash\nset -euo pipefail\n")
                 out, err = io.StringIO(), io.StringIO()
-                with mock.patch.object(
-                    submit,
-                    "build_sbatch_argv",
-                    side_effect=AssertionError("build_sbatch_argv must not be called on protocol failure"),
-                ):
-                    code = submit.main(
-                        [*mode_args, *base_cli_args()],
-                        ssh_runner=fake.ssh_runner,
-                        sbatch_runner=fake.sbatch_runner,
-                        stdout=out,
-                        stderr=err,
-                    )
-                self.assertEqual(code, 1)
-                self.assertEqual(out.getvalue(), "")
-                self.assertEqual(err.getvalue(), expected_err)
+                code = submit.main(
+                    [*mode_args, *base_cli_args()],
+                    ssh_runner=fake.ssh_runner,
+                    sbatch_runner=fake.sbatch_runner,
+                    stdout=out,
+                    stderr=err,
+                )
+                self.assertEqual(code, 0, err.getvalue())
+                self.assertEqual(err.getvalue(), "")
+                self.assertIn(
+                    f"[protocol] {SYNTHETIC_PATHS['pinned_script']}  missing "
+                    "(required b1)  deferred to record time",
+                    out.getvalue(),
+                )
+                self.assertIn("[would submit] ", out.getvalue())
                 self.assertEqual(len(fake.pinned_script_calls), 1)
                 self.assertEqual(fake.pinned_script_calls[0][:4], ["ssh", "-o", "BatchMode=yes", "evo2"])
-                self.assertEqual(fake.link_preflight_calls, [])
                 self.assertEqual(fake.sbatch_calls, [])
+        fake = FakeCluster(pinned_script_content="#!/usr/bin/env bash\nset -euo pipefail\n")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            submit,
+            "build_sbatch_argv",
+            side_effect=AssertionError("build_sbatch_argv must not be called on protocol failure"),
+        ):
+            code = submit.main(
+                ["--submit", *base_cli_args()],
+                ssh_runner=fake.ssh_runner,
+                sbatch_runner=fake.sbatch_runner,
+                stdout=out,
+                stderr=err,
+            )
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), expected_err)
+        self.assertEqual(fake.link_preflight_calls, [])
+        self.assertEqual(fake.sbatch_calls, [])
 
-    def test_boundary_protocol_b0_fails_before_sbatch_argv(self):
+    def test_boundary_protocol_stale_b0_fixture_does_not_fail_dry_run(self):
+        # Regression: a stale target pinned.sh (b0) is the pre-record state; the dry run
+        # must still resolve, check the link and print the sbatch line without submitting.
+        fake = FakeCluster(pinned_script_content="#!/usr/bin/env bash\n# boundary-protocol: b0\n")
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--dry-run", *base_cli_args()],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=fake.sbatch_runner,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(err.getvalue(), "")
+        self.assertIn(
+            f"[protocol] {SYNTHETIC_PATHS['pinned_script']}  b0 (required b1)  deferred to record time",
+            out.getvalue(),
+        )
+        self.assertIn("sbatch --time=00:30:00", out.getvalue())
+        self.assertEqual(fake.sbatch_calls, [])
+        self.assertEqual(len(fake.link_preflight_calls), 1)
+
+        # The explicit --submit gate still fails closed on the stale protocol.
         expected_err = (
             f"ERROR: {SYNTHETIC_PATHS['pinned_script']}: requires boundary protocol b1; "
             "update this script in its owning repository before measuring "
             f"(found b0, required b1; checkout {SYNTHETIC_PATHS['workdir']})\n"
         )
-        for mode_args in ([], ["--dry-run"], ["--submit"]):
-            with self.subTest(mode=mode_args):
-                fake = FakeCluster(pinned_script_content="#!/usr/bin/env bash\n# boundary-protocol: b0\n")
-                out, err = io.StringIO(), io.StringIO()
-                with mock.patch.object(
-                    submit,
-                    "build_sbatch_argv",
-                    side_effect=AssertionError("build_sbatch_argv must not be called on protocol failure"),
-                ):
-                    code = submit.main(
-                        [*mode_args, *base_cli_args()],
-                        ssh_runner=fake.ssh_runner,
-                        sbatch_runner=fake.sbatch_runner,
-                        stdout=out,
-                        stderr=err,
-                    )
-                self.assertEqual(code, 1)
-                self.assertEqual(out.getvalue(), "")
-                self.assertEqual(err.getvalue(), expected_err)
-                self.assertEqual(len(fake.pinned_script_calls), 1)
-                self.assertEqual(fake.pinned_script_calls[0][:4], ["ssh", "-o", "BatchMode=yes", "evo2"])
-                self.assertEqual(fake.link_preflight_calls, [])
-                self.assertEqual(fake.sbatch_calls, [])
+        fake = FakeCluster(pinned_script_content="#!/usr/bin/env bash\n# boundary-protocol: b0\n")
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--submit", *base_cli_args()],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=fake.sbatch_runner,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), expected_err)
+        self.assertEqual(fake.link_preflight_calls, [])
+        self.assertEqual(fake.sbatch_calls, [])
 
     def test_boundary_protocol_missing_file_fails_before_sbatch_argv(self):
         fake = FakeCluster(
@@ -1243,7 +1274,7 @@ class SubmitDryRunTest(unittest.TestCase):
             side_effect=AssertionError("build_sbatch_argv must not be called on missing pinned.sh"),
         ):
             code = submit.main(
-                ["--dry-run", *base_cli_args()],
+                ["--submit", *base_cli_args()],
                 ssh_runner=fake.ssh_runner,
                 sbatch_runner=fake.sbatch_runner,
                 stdout=out,
