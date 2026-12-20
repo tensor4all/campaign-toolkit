@@ -363,9 +363,9 @@ class StackFilesTest(unittest.TestCase):
         self.assertTrue(commits["tcontract-v1"].startswith("0df08df"))
         self.assertTrue(commits["cpueinsum"].startswith("124aa12"))
         self.assertTrue(commits["einsum-corpus"].startswith("753c0b3"))
-        self.assertTrue(commits["tenferro"].startswith("52861eea"))
-        self.assertIsNone(libs["tenferro"]["version"])
-        self.assertIsNone(libs["tenferro"]["tag"])
+        self.assertEqual(commits["tenferro"], "4a9a7fdca885c1717fdf5a7c7c6246920e796dcd")
+        self.assertEqual(libs["tenferro"]["version"], "0.15.1")
+        self.assertEqual(libs["tenferro"]["tag"], "v0.15.1")
         self.assertTrue(commits["tensor4all-rs"].startswith("12f14b9"))
         self.assertEqual(libs["faer-upstream"]["tag"], "faer-v0.24.4")
 
