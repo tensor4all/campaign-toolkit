@@ -21,9 +21,10 @@
 #
 # State: colmat 0.35.0 (v0.35.0, colmat-rs#392), the releases of
 # 2026-10-30, tenferro-rs 0.15.1 (v0.15.1, tenferro-rs#3255), tensor4all-rs main, whose own git
-# dependency stays on tenferro v0.8.0, and tcontract-rs main (untagged, at the zqcbench harness
-# merge, which is in no release). Every declared tag and crates.io source commit is checked with
-# `python -m campaign_toolkit.stack --remote`; tcontract-rs main has no remote tag.
+# dependency stays on tenferro v0.8.0, and tcontract-rs main (untagged, at the canonical ZQCBench
+# seed manifest and L2 controls, which are in no release). Every declared tag and crates.io source
+# commit is checked with `python -m campaign_toolkit.stack --remote`; tcontract-rs main has no
+# remote tag.
 schema_version: 1
 
 libraries:
@@ -52,8 +53,8 @@ libraries:
     crate: tcontract
     version: null
     tag: null
-    commit: 807183f57ce77622f0af197b8c4fa3dced9a84c5
-    note: "tcontract-rs main at the zqcbench harness merge (tensor4all/tcontract-rs#199, merge 807183f): the qcbench and zqcbench harnesses are in no release yet - v0.12.0 (abf8c72) predates them - so the campaign measures this main head until a release contains them"
+    commit: 89a7abc7dde89a01c9e64399bb76e65b4f87e5a5
+    note: "tcontract-rs main at 89a7abc7: the canonical ZQCBench seed manifest (tensor4all/tcontract-rs#263) and L2 diagnostic controls (tensor4all/tcontract-rs#275) are in no release yet - v0.23.0 (c773b3c0) predates them - so the campaign measures this main head until a release contains them. The qcbench and zqcbench harnesses have been in releases since v0.13.0 (tag commit ca44b476), which descends from the zqcbench harness merge 807183f (tensor4all/tcontract-rs#199). Previous entry was 807183f, at which the timing-v2 pages were measured"
   tcontract-v1:
     repo: https://github.com/tensor4all/tcontract-rs
     crate: tcontract

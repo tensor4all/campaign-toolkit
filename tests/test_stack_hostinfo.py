@@ -357,7 +357,7 @@ class StackFilesTest(unittest.TestCase):
         self.assertEqual(libs["colmat"]["version"], "0.35.0")
         self.assertEqual(libs["colmat"]["tag"], "v0.35.0")
         self.assertTrue(commits["tlinalg"].startswith("53d1f0d"))
-        self.assertTrue(commits["tcontract"].startswith("807183f"))
+        self.assertTrue(commits["tcontract"].startswith("89a7abc7"))
         self.assertIsNone(libs["tcontract"]["version"])
         self.assertIsNone(libs["tcontract"]["tag"])
         self.assertTrue(commits["tcontract-v1"].startswith("0df08df"))
