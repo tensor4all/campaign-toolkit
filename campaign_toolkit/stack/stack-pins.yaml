@@ -22,9 +22,9 @@
 # State: colmat 0.35.0 (v0.35.0, colmat-rs#392), the releases of
 # 2026-10-30, tenferro-rs 0.15.1 (v0.15.1, tenferro-rs#3255), tensor4all-rs main, whose own git
 # dependency stays on tenferro v0.8.0, and tcontract-rs main (untagged, at the canonical ZQCBench
-# seed manifest and L2 controls, which are in no release). Every declared tag and crates.io source
-# commit is checked with `python -m campaign_toolkit.stack --remote`; tcontract-rs main has no
-# remote tag.
+# seed manifest, L2 diagnostic controls, and the boundary-protocol-b1 recording fix). Every declared
+# tag and crates.io source commit is checked with `python -m campaign_toolkit.stack --remote`;
+# tcontract-rs main has no remote tag.
 schema_version: 1
 
 libraries:
@@ -53,8 +53,8 @@ libraries:
     crate: tcontract
     version: null
     tag: null
-    commit: 89a7abc7dde89a01c9e64399bb76e65b4f87e5a5
-    note: "tcontract-rs main at 89a7abc7: the canonical ZQCBench seed manifest (tensor4all/tcontract-rs#263) and L2 diagnostic controls (tensor4all/tcontract-rs#275) are in no release yet - v0.23.0 (c773b3c0) predates them - so the campaign measures this main head until a release contains them. The qcbench and zqcbench harnesses have been in releases since v0.13.0 (tag commit ca44b476), which descends from the zqcbench harness merge 807183f (tensor4all/tcontract-rs#199). Previous entry was 807183f, at which the timing-v2 pages were measured"
+    commit: 76963cb932707376ca7acec4fb64b33767edb2e7
+    note: "tcontract-rs main at 76963cb9 carries the canonical ZQCBench seed manifest (tensor4all/tcontract-rs#263), L2 diagnostic controls (tensor4all/tcontract-rs#275), and the boundary-protocol-b1 recording fix (tensor4all/tcontract-rs#279). The qcbench and zqcbench harnesses have been in releases since v0.13.0 (tag commit ca44b476), which descends from the zqcbench harness merge 807183f (tensor4all/tcontract-rs#199). The new work being pinned is the relevant unrecorded boundary-protocol-b1 recording fix; v0.23.0 (c773b3c0) predates #263 and #275. Previous entry was 89a7abc7"
   tcontract-v1:
     repo: https://github.com/tensor4all/tcontract-rs
     crate: tcontract
