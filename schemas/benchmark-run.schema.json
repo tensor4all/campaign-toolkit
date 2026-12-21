@@ -269,6 +269,7 @@
         }
       }
     },
+    "mode": {"const": "unrecorded-cpufreq"},
     "pre_release": {
       "type": "boolean",
       "description": "A pre-release run is candidate evidence only and must not be published. Absent in older runs."

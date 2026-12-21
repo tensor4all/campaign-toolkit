@@ -24,6 +24,7 @@ then run every `interval` seconds while the cell is computing.
 from __future__ import annotations
 
 import csv
+from contextlib import suppress
 import ctypes
 import hashlib
 import os
@@ -113,6 +114,22 @@ def _int(path) -> int | None:
 def scaling_cur_freq(root, cpu) -> int | None:
     """One CPU's current frequency in kHz, or None when the host exposes no such file."""
     return _int(pathlib.Path(root) / f"{CPU}/cpu{cpu}/cpufreq/scaling_cur_freq")
+
+
+PROC_CPUINFO = pathlib.Path("/proc/cpuinfo")
+
+
+def cpuinfo_mhz():
+    """Read reported MHz by logical CPU; this is not effective-clock evidence."""
+    values = {}
+    for block in (_text(PROC_CPUINFO) or "").split("\n\n"):
+        fields = {key.strip(): value.strip() for key, sep, value in
+                  (line.partition(":") for line in block.splitlines()) if sep}
+        with suppress(KeyError, ValueError):
+            mhz = float(fields["cpu MHz"])
+            if 0 < mhz < float("inf"):
+                values[str(int(fields["processor"]))] = mhz
+    return values
 
 
 def base_freq_khz(root, cpu) -> int | None:
@@ -486,19 +503,22 @@ def run_pinned(args, *, sampler, env, **kwargs):
     return result
 
 
-def write_samples(path, samples) -> None:
+def write_samples(path, samples, *, mode=None) -> None:
     """Write the raw samples as `<csv>.freq.csv`: one line per measured CPU per sample."""
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(SAMPLE_FIELDS))
+        fields = SAMPLE_FIELDS + (("mode", "proc_cpuinfo_mhz") if mode else ())
+        writer = csv.DictWriter(handle, fieldnames=fields)
         writer.writeheader()
         for index, sample in enumerate(samples):
             temp = "" if sample["temp_max_c"] is None else sample["temp_max_c"]
             for cpu, value in sample["freq_khz"].items():
                 writer.writerow({"timestamp_unix": sample["timestamp"], "sample": index,
                                  "cpu": cpu, "freq_khz": "" if value is None else value,
-                                 "temp_max_c": temp})
+                                 "temp_max_c": temp,
+                                 **({"mode": mode, "proc_cpuinfo_mhz":
+                                     sample.get("proc_cpuinfo_mhz", {}).get(cpu)} if mode else {})})
 
 
 def _cell(stats, key):
@@ -523,7 +543,7 @@ def wanted_columns(columns) -> list[tuple[str, str]]:
     return [(key, columns[key]) for key in SAMPLE_STATS if columns.get(key)]
 
 
-def annotate_csv(path, stats, columns) -> bool:
+def annotate_csv(path, stats, columns, *, mode=None) -> bool:
     """Add the campaign's declared sample columns to one cell's CSV.
 
     `columns` maps a statistic (`freq_khz_min`, `freq_khz_mean`, `temp_max_c`) to the column
@@ -535,7 +555,7 @@ def annotate_csv(path, stats, columns) -> bool:
     """
     path = pathlib.Path(path)
     wanted = wanted_columns(columns)
-    if not wanted or not path.exists():
+    if (not wanted and not mode) or not path.exists():
         return False
     with open(path, newline="") as handle:
         reader = csv.DictReader(handle)
@@ -546,7 +566,11 @@ def annotate_csv(path, stats, columns) -> bool:
     for _key, name in wanted:
         if name not in fields:
             fields.append(name)
+    if mode and "mode" not in fields:
+        fields.append("mode")
     for row in rows:
+        if mode:
+            row["mode"] = mode
         for key, name in wanted:
             if not str(row.get(name) or "").strip():
                 row[name] = _cell(stats, key)
@@ -573,7 +597,8 @@ class Sampler:
     """
 
     def __init__(self, cpus, observer=None, interval=DEFAULT_INTERVAL_S, root=None,
-                 clock=time.time, sample=None, aperf_mperf=None):
+                 clock=time.time, sample=None, aperf_mperf=None, mode=None):
+        self.mode = mode
         self.cpus = tuple(sorted(cpus))
         self.observer = tuple(sorted(observer or ()))
         self.interval = interval
@@ -643,7 +668,8 @@ class Sampler:
             freqs[str(cpu)] = value
         temps = hwmon_temps(self.root)
         return {"timestamp": now, "freq_khz": freqs,
-                "temp_max_c": max(temps) if temps else None}
+                "temp_max_c": max(temps) if temps else None,
+                **({"proc_cpuinfo_mhz": cpuinfo_mhz()} if self.mode else {})}
 
     def source_description(self) -> str:
         """Human-readable description of the sampling source actually used."""

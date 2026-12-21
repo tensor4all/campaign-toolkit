@@ -51,6 +51,8 @@ def publish(run_dir):
     _suite_file, suite = find_suite(manifest["suite_id"])
     if suite is None:
         sys.exit(f"ERROR: {manifest['suite_id']!r} has no declaration; nothing to publish against")
+    if manifest.get("mode") == "unrecorded-cpufreq":
+        sys.exit("ERROR: unrecorded-cpufreq rows are diagnostic and cannot be published")
     if manifest.get("local_commits_allowed"):
         sys.exit(f"ERROR: {run_dir}/run.yaml was recorded with --allow-local-commits: a commit it "
                  f"records may exist only locally, so the run is a probe and is never published")

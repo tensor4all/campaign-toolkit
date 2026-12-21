@@ -224,7 +224,7 @@ class FixtureCampaignTest(unittest.TestCase):
         profiles.write_text(yaml.safe_dump(declared))
 
     def _record_with_frequency(self, label, min_freq=None, observer='1-7', sysfs=None, aa=1,
-                               regimes=None):
+                               regimes=None, mode_args=()):
         """Record one 1T cell with the profile above, and a fake topology so it is host-independent."""
         original = campaign.load(self.root / RUN_A_REL / 'run.yaml')
         source_csv = self.root / RUN_A_REL / original['result_files'][0]
@@ -250,7 +250,7 @@ class FixtureCampaignTest(unittest.TestCase):
             code = record_run.main(['fixture-cpu', 'fixture-kernels', '--threads', '1',
                                     '--label', label, '--allow-local-commits',
                                     *(['--aa', str(aa)] if aa != 1 else []),
-                                    *(['--regimes', regimes] if regimes else [])], root=self.root)
+                                    *(['--regimes', regimes] if regimes else []), *mode_args], root=self.root)
         run = sorted((self.root / RUN_A_REL).parent.glob(f'*-{label}'))[-1]
         return code, run
 
@@ -532,9 +532,30 @@ exit 74
         with self.assertRaisesRegex(SystemExit, 'nothing would be measured'):
             self._record_with_frequency('empty', regimes='no-such-regime')
 
+    def test_absent_cpufreq_requires_opt_in_and_marks_diagnostic_rows(self):
+        empty = pathlib.Path(self.tmp.name) / 'no-cpufreq'
+        with self.assertRaisesRegex(SystemExit, '^2$'):
+            self._record_with_frequency('refused', sysfs=empty)
+        self.assertFalse(list((self.root / RUN_A_REL).parent.glob('*-refused')))
+        cpuinfo = empty / 'cpuinfo'
+        empty.mkdir()
+        cpuinfo.write_text('processor : 0\ncpu MHz : 1996.154\n')
+        mode = 'unrecorded-cpufreq'
+        with mock.patch.object(frequency, 'PROC_CPUINFO', cpuinfo):
+            code, run = self._record_with_frequency('opt-in', sysfs=empty, mode_args=['--mode', mode])
+        self.assertEqual(code, 0)
+        self.assertEqual(campaign.load(run / 'run.yaml')['mode'], mode)
+        for path in run.glob('run*.csv'):
+            with path.open(newline='') as handle:
+                for row in csv.DictReader(handle):
+                    self.assertEqual(row['mode'], mode)
+                    if path.name.endswith('.freq.csv'):
+                        self.assertEqual(row['proc_cpuinfo_mhz'], '1996.154')
+                        self.assertEqual(row['freq_khz'], '')
+
     def test_missing_frequency_files_are_null_and_the_run_still_validates(self):
         empty = pathlib.Path(self.tmp.name) / 'no-sysfs'
-        empty.mkdir()
+        (empty / frequency.CPU / 'cpu0/cpufreq').mkdir(parents=True)
         code, run = self._record_with_frequency('nosysfs', sysfs=empty)
         self.assertEqual(code, 0)
         row = campaign.load(run / 'run.yaml')['threads']['frequency']['rows']['1']
@@ -703,7 +724,7 @@ exit 74
         self.assertNotIn("below its profile's `min_freq_khz`", report)
         # Contrast: a row whose cell succeeded on a host with unreadable sysfs still trips unmeasured.
         empty = pathlib.Path(self.tmp.name) / 'no-sysfs-guard'
-        empty.mkdir()
+        (empty / frequency.CPU / 'cpu0/cpufreq').mkdir(parents=True)
         code_unmeasured, run_unmeasured = self._record_with_frequency(
             'unmeasured', min_freq=2_500_000, sysfs=empty)
         self.assertEqual(code_unmeasured, 1)

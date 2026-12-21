@@ -1334,6 +1334,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                     help="directory (or verify-*.csv file) for an arm declared in suite.verify.arms "
                          "(#29); repeatable, overrides the arm's verify_dir.")
     ap.add_argument("--label", default=None, help="suffix for the run directory")
+    ap.add_argument('--mode', choices=['unrecorded-cpufreq'],
+                    help='record diagnostic rows on a pinned host with no cpufreq sysfs; never publish')
     ap.add_argument('--no-publish', action='store_true',
                     help='retain and validate run artifacts without publishing a result page')
     ap.add_argument('--pre-release', action='store_true',
@@ -1544,6 +1546,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         print(f"warning: profile {args.profile!r} is unpinned: no CPU affinity, observer split or "
               f"idle gate applies, and the manifest records threads.pinned: false", file=sys.stderr)
     require_boost_disabled()
+    cpu_root = pathlib.Path(frequency.SYSFS_ROOT) / frequency.CPU
+    missing_cpufreq = is_pinned and not (any(cpu_root.glob('cpu[0-9]*/cpufreq')) or (cpu_root / 'cpufreq').exists())
+    if bool(args.mode) != missing_cpufreq:
+        ap.error('--mode unrecorded-cpufreq is required for (and only for) pinned hosts without cpufreq sysfs')
     require_numa_recorded(profile)
     if args.reps < 1 or args.aa < 1 or args.prime_ms < 1:
         sys.exit('ERROR: repetitions, process sets and priming must be positive')
@@ -2017,9 +2023,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                 measured_spec = cpu_sets[str(t)]
                 observer = frequency_observer(profile, t, measured_spec) if is_pinned else None
                 sampler = None
+                sampler_options = {"mode": args.mode} if args.mode else {}
                 if selected_cells is None:
-                    sampler = (frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
-                               if is_pinned else None)
+                    sampler = (frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"],
+                                                 **sampler_options) if is_pinned else None)
                     # Every sampler in one run is constructed with the same interval; the last one is
                     # the interval the manifest records (last wins, and they agree today).
                     if sampler:
@@ -2062,8 +2069,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                         run_env = collector_env_for_threads(
                             {**env, 'PINNED_CSV': str(part_csv)}, collector_cfg, t)
                         invocation_sampler = (
-                            frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"])
-                            if is_pinned else None)
+                            frequency.Sampler(parse_cpu_list(measured_spec), observer=observer["cpus"],
+                                              **sampler_options) if is_pinned else None)
                         if invocation_sampler is not None:
                             sampling_interval = invocation_sampler.interval
                         try:
@@ -2120,7 +2127,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                 cell_frequency = frequency.summarise(sampler.samples) if sampler else None
                 sample_file = run_dir / f"{stem}.freq.csv"
                 if sampler:
-                    frequency.write_samples(sample_file, sampler.samples)
+                    frequency.write_samples(sample_file, sampler.samples, mode=args.mode)
                 if is_pinned:
                     row = frequency_rows.setdefault(str(t), {
                         "cpus": measured_spec,
@@ -2195,8 +2202,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                     # `frequency.wanted_columns` is the same declaration `annotate_csv` reads, so
                     # the two cannot drift. A skip is collected and reported once (below): a
                     # systematic problem would otherwise print one warning per cell.
-                    if (frequency.wanted_columns(row_sample_columns)
-                            and not frequency.annotate_csv(cell_csv, cell_frequency, row_sample_columns)):
+                    if (args.mode or frequency.wanted_columns(row_sample_columns)) and not (
+                            frequency.annotate_csv(cell_csv, cell_frequency, row_sample_columns, mode=args.mode)):
+                        if args.mode:
+                            sys.exit(f'ERROR: cannot mark diagnostic CSV {cell_csv.name}')
                         unannotated_csvs.append(cell_csv.name)
                 if quiet_session is not None and quiet_session.enable_ram:
                     quiet_session.check_budget()
@@ -2396,6 +2405,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         **({"harness_env": {name: env.get(name) for name in d.recorded_env}} if d.recorded_env else {}),
         **({"local_commits_allowed": True} if args.allow_local_commits else {}),
         **({"pre_release": True} if args.pre_release else {}),
+        **({"mode": args.mode} if args.mode else {}),
         **({'toolkit': toolkit,
             'binary': {'path': str(binary), 'sha256': binary_sha256}} if v2 else {}),
         # Under v2 this is the timing_evidence successful-verification census; under v1 it is
@@ -2495,7 +2505,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         and outer_services
         and os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE")
     )
-    want_publish = not (args.no_publish or args.allow_local_commits)
+    want_publish = not (args.no_publish or args.allow_local_commits or args.mode)
     if quiet_session is not None and os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE"):
         with open(os.environ["CAMPAIGN_QUIET_RUN_DIRS_FILE"], "a") as handle:
             publish_flag = "1" if (defer_outer_publish and want_publish) else "0"
