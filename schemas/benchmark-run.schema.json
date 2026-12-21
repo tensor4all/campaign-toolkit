@@ -270,6 +270,10 @@
       }
     },
     "mode": {"const": "unrecorded-cpufreq"},
+    "diagnostic_only": {
+      "type": "boolean",
+      "description": "Present (true) only when a diagnostic-mode run could not show the host's governor is `performance` and boost is off. Such a row is diagnostic evidence and `publish_report` refuses to publish it."
+    },
     "pre_release": {
       "type": "boolean",
       "description": "A pre-release run is candidate evidence only and must not be published. Absent in older runs."

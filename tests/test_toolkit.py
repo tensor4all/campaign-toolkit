@@ -544,7 +544,12 @@ exit 74
         with mock.patch.object(frequency, 'PROC_CPUINFO', cpuinfo):
             code, run = self._record_with_frequency('opt-in', sysfs=empty, mode_args=['--mode', mode])
         self.assertEqual(code, 0)
-        self.assertEqual(campaign.load(run / 'run.yaml')['mode'], mode)
+        manifest = campaign.load(run / 'run.yaml')
+        self.assertEqual(manifest['mode'], mode)
+        self.assertIs(manifest['diagnostic_only'], True)
+        self.assertEqual(validate_run.validate(str(run / 'run.yaml')), [])
+        with self.assertRaisesRegex(SystemExit, 'diagnostic_only'):
+            publish_report.main([str(run)], root=self.root)
         for path in run.glob('run*.csv'):
             with path.open(newline='') as handle:
                 for row in csv.DictReader(handle):
@@ -552,6 +557,30 @@ exit 74
                     if path.name.endswith('.freq.csv'):
                         self.assertEqual(row['proc_cpuinfo_mhz'], '1996.154')
                         self.assertEqual(row['freq_khz'], '')
+
+    def test_diagnostic_mode_refuses_boost_on_and_non_performance_governor(self):
+        sysfs = pathlib.Path(self.tmp.name) / 'boost-on'
+        no_turbo = sysfs / frequency.CPU / 'intel_pstate/no_turbo'
+        no_turbo.parent.mkdir(parents=True)
+        no_turbo.write_text('0\n')
+        with self.assertRaisesRegex(SystemExit, 'boost/turbo is on'):
+            self._record_with_frequency('boost-refused', sysfs=sysfs,
+                                        mode_args=['--mode', 'unrecorded-cpufreq'])
+        self.assertFalse(list((self.root / RUN_A_REL).parent.glob('*-boost-refused')))
+        # A readable governor other than performance is refused; performance plus turbo off
+        # needs neither refusal nor a diagnostic marker.
+        gov_root = pathlib.Path(self.tmp.name) / 'governor'
+        governor = gov_root / frequency.CPU / 'cpu0/cpufreq/scaling_governor'
+        governor.parent.mkdir(parents=True)
+        governor.write_text('powersave\n')
+        no_turbo = gov_root / frequency.CPU / 'intel_pstate/no_turbo'
+        no_turbo.parent.mkdir(parents=True)
+        no_turbo.write_text('1\n')
+        refusals, diagnostic = record_run.power_gate(gov_root)
+        self.assertTrue(any("governor is 'powersave'" in reason for reason in refusals), refusals)
+        self.assertEqual(diagnostic, [])
+        governor.write_text('performance\n')
+        self.assertEqual(record_run.power_gate(gov_root), ([], []))
 
     def test_missing_frequency_files_are_null_and_the_run_still_validates(self):
         empty = pathlib.Path(self.tmp.name) / 'no-sysfs'

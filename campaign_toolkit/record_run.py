@@ -410,6 +410,29 @@ def boost_state():
     return hostinfo.power_state()
 
 
+def power_gate(root):
+    """Judge whether a diagnostic-mode host's power state permits a measurement row.
+
+    Returns `(refusals, diagnostic_reasons)`. A readable governor other than `performance` or a
+    readable boost switch that is on is refused: the operator can change it, so no row is
+    recorded. Missing evidence (no cpufreq governor, or no boost switch proving boost off) is
+    something the host cannot change, so the row is recorded with `diagnostic_only: true` instead.
+    """
+    state = hostinfo.power_state(str(root))
+    governor = state.get("governor")
+    decision = hostinfo.boost_decision(state)
+    refusals, diagnostic = [], []
+    if governor is not None and governor != "performance":
+        refusals.append(f"governor is {governor!r}, not 'performance'")
+    if decision["disabled"] is False:
+        refusals.append("CPU boost/turbo is on (" + ", ".join(decision["on"]) + ")")
+    if governor is None:
+        diagnostic.append("no cpufreq governor was readable")
+    if decision["disabled"] is None:
+        diagnostic.append("boost-off is not verified (no cpufreq/boost or intel_pstate/no_turbo)")
+    return refusals, diagnostic
+
+
 def require_boost_disabled(state=None):
     """Refuse to measure while a boost switch is on: frequency is part of the measurement.
 
@@ -1550,6 +1573,16 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     missing_cpufreq = is_pinned and not (any(cpu_root.glob('cpu[0-9]*/cpufreq')) or (cpu_root / 'cpufreq').exists())
     if bool(args.mode) != missing_cpufreq:
         ap.error('--mode unrecorded-cpufreq is required for (and only for) pinned hosts without cpufreq sysfs')
+    diagnostic_only = False
+    if args.mode:
+        refusals, diagnostic = power_gate(frequency.SYSFS_ROOT)
+        if refusals:
+            sys.exit('ERROR: --mode unrecorded-cpufreq refuses a measurement row: '
+                     + '; '.join(refusals))
+        if diagnostic:
+            diagnostic_only = True
+            print('warning: --mode unrecorded-cpufreq records a diagnostic_only row: '
+                  + '; '.join(diagnostic), file=sys.stderr)
     require_numa_recorded(profile)
     if args.reps < 1 or args.aa < 1 or args.prime_ms < 1:
         sys.exit('ERROR: repetitions, process sets and priming must be positive')
@@ -2406,6 +2439,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         **({"local_commits_allowed": True} if args.allow_local_commits else {}),
         **({"pre_release": True} if args.pre_release else {}),
         **({"mode": args.mode} if args.mode else {}),
+        **({"diagnostic_only": True} if diagnostic_only else {}),
         **({'toolkit': toolkit,
             'binary': {'path': str(binary), 'sha256': binary_sha256}} if v2 else {}),
         # Under v2 this is the timing_evidence successful-verification census; under v1 it is
