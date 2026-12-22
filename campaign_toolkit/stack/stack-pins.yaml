@@ -54,8 +54,8 @@ libraries:
     crate: tcontract
     version: null
     tag: null
-    commit: 10f9aa173901e9feb3b6ea6d9b3d0d1dab71921d
-    note: "tcontract-rs main at 10f9aa17 carries the canonical ZQCBench seed manifest (tensor4all/tcontract-rs#263), L2 diagnostic controls (tensor4all/tcontract-rs#275), boundary protocol b1 (tensor4all/tcontract-rs#279), and the ZQCBench routine-vs-heavy tier/corpus update (tensor4all/tcontract-rs#283). The qcbench and zqcbench harnesses have been in releases since v0.13.0 (tag commit ca44b476), which descends from the zqcbench harness merge 807183f (tensor4all/tcontract-rs#199). The new work being pinned is the unrecorded tier/corpus update; v0.23.0 (c773b3c0) is the prior release boundary and predates #263, #275, #279, and #283. Previous entry was 76963cb9"
+    commit: 56abe0d754e399e1a91e343ea57bef6048788f25
+    note: "tcontract-rs main at 56abe0d7 carries the canonical ZQCBench seed manifest (tensor4all/tcontract-rs#263), L2 diagnostic controls (tensor4all/tcontract-rs#275), boundary protocol b1 (tensor4all/tcontract-rs#279), and the ZQCBench routine-vs-heavy tier/corpus update (tensor4all/tcontract-rs#283, squash-merged from same-tree source head 10f9aa17). The qcbench and zqcbench harnesses have been in releases since v0.13.0 (tag commit ca44b476), which descends from the zqcbench harness merge 807183f (tensor4all/tcontract-rs#199). The new work being pinned is the unrecorded tier/corpus update; v0.23.0 (c773b3c0) is the prior release boundary and predates #263, #275, #279, and #283. Previous entry was 76963cb9"
   tcontract-v1:
     repo: https://github.com/tensor4all/tcontract-rs
     crate: tcontract
