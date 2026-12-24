@@ -249,6 +249,8 @@ def warn_if_measured_cpus_span_l3_domains(cpu_sets):
 # during the cells is. The sample is short, deterministic, and taken before the build.
 OBSERVER_SAMPLE_SECONDS = 0.5
 OBSERVER_BUSY_FRACTION = 0.01
+OBSERVER_RETRY_SECONDS = 5
+OBSERVER_RETRY_LIMIT_SECONDS = 60
 
 
 def _proc_field(pid, prefix):
@@ -367,13 +369,34 @@ def require_observer_off_measured_cpus(cpu_sets, unobserved=()):
         sys.exit(f"ERROR: this recording process may run on CPUs {shared}, inside the measured L3 "
                  f"domain(s) {sorted(domains)}; pin the observing side off them, for example "
                  f"`taskset -c {free or '?'} python3 <recorder> ...`")
-    # The recorder's own affinity is only half of it: the agent that launched it is a separate
-    # long-lived process, it keeps working while the cells are timed, and pinning the recorder does
-    # not move it. A wrapper shell that exits or idles is harmless, so the rule names workers.
-    workers = [entry for entry in ancestor_processes()
-               if entry["affinity"] and entry["affinity"] & domains
-               and (entry["cpu_fraction"] or 0.0) >= OBSERVER_BUSY_FRACTION]
-    if workers:
+    if not free_cpus:
+        print("warning: no CPU lies outside the measured L3 domains on this host, so the observing "
+              "side shares them with the measurement; the residual contention is recorded here and "
+              "in the run's provenance, not removed", file=sys.stderr)
+
+
+def require_quiet_ancestors(cpu_sets, *, sampler=None, clock=time.monotonic, sleep=time.sleep):
+    """Check ancestors at 5 s intervals through 60 s; sample indices are one-based."""
+    if sampler is None:
+        sampler = ancestor_processes
+    domains = set().union(*(l3_domain(cpu) for spec in cpu_sets.values()
+                            for cpu in parse_cpu_list(spec)))
+    free_cpus = observer_cpus(cpu_sets)
+    record = {"sample_count": 0, "last_busy_sample": None}
+    started = clock()
+    for offset in range(0, OBSERVER_RETRY_LIMIT_SECONDS + 1, OBSERVER_RETRY_SECONDS):
+        delay = started + offset - clock()
+        if delay > 0:
+            sleep(delay)
+        workers = [entry for entry in sampler()
+                   if entry["affinity"] and entry["affinity"] & domains
+                   and (entry["cpu_fraction"] or 0.0) >= OBSERVER_BUSY_FRACTION]
+        record["sample_count"] += 1
+        if not workers:
+            return record
+        record["last_busy_sample"] = record["sample_count"]
+        if clock() < started + OBSERVER_RETRY_LIMIT_SECONDS and offset < OBSERVER_RETRY_LIMIT_SECONDS:
+            continue
         free = format_cpu_list(free_cpus)
         lines = [f"ERROR: the observing side still overlaps the measured L3 domain(s) "
                  f"{sorted(domains)}; these processes were using CPU during a "
@@ -387,13 +410,6 @@ def require_observer_off_measured_cpus(cpu_sets, unobserved=()):
                      f"`taskset -pc {free} <pid>` for each; the recorder and its children inherit "
                      f"the corrected affinity when they are started after the move")
         sys.exit("\n".join(lines))
-    if not free_cpus:
-        # A machine with a single L3 domain (a small CI runner, a laptop with one CCX) cannot
-        # separate the observer from the measurement. That is a fact about the host, not an
-        # operator error, so it is recorded as a warning instead of refused.
-        print("warning: no CPU lies outside the measured L3 domains on this host, so the observing "
-              "side shares them with the measurement; the residual contention is recorded here and "
-              "in the run's provenance, not removed", file=sys.stderr)
 
 
 def ranges(cpus):
@@ -600,9 +616,9 @@ def build(checkout, vendor, upstream=None, features=()):
 def require_quiet_observing_side(cpu_sets):
     """Refuse to record while a task that used CPU may run on a measured core.
 
-    `require_observer_off_measured_cpus` above covers this process and its ancestors, and it is
-    not enough: the things that actually spoiled windows here were a daemon the recorder never
-    spawned and a leftover of the operator's own, neither an ancestor and neither visible in a
+    The recorder and ancestor checks above are not enough: the things that actually spoiled windows
+    here were a daemon the recorder never spawned and a leftover of the operator's own, neither an
+    ancestor and neither visible in a
     container's PID namespace. So the question is asked of the whole machine, by mask rather than
     by ancestry: a task that consumed CPU while its affinity reaches a measured domain may have
     run there, and "may have" is not evidence.
@@ -1671,11 +1687,16 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
           + ", ".join(f"{t}T {c}" for t, c in cpu_sets.items()), file=sys.stderr)
     observer_record = None
     if is_pinned:
+        ancestor_sampling = None
         if not rehearsing:
             warn_if_measured_cpus_span_l3_domains(cpu_sets)
             require_observer_off_measured_cpus(cpu_sets, unobserved_rows(profile, cpu_sets))
+            if observer_cpus(cpu_sets) or not unobserved_rows(profile, cpu_sets):
+                ancestor_sampling = require_quiet_ancestors(cpu_sets)
             require_quiet_observing_side(cpu_sets)
         observer_record = observer_affinity(cpu_sets)
+        if ancestor_sampling is not None:
+            observer_record["ancestor_sampling"] = ancestor_sampling
     else:
         print(f"warning: profile {args.profile!r} is unpinned: no CPU affinity, observer split or "
               f"idle gate applies, and the manifest records threads.pinned: false", file=sys.stderr)
