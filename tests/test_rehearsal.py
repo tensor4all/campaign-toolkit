@@ -460,45 +460,39 @@ class RehearsalTest(unittest.TestCase):
         self.assertEqual(sbatch_calls, [])
         return code, out.getvalue() + err.getvalue()
 
-    def test_documented_multi_arm_preflight_stops_all_timing_when_one_arm_fails(self):
+    def test_documented_multi_arm_loop_records_each_arm_and_stops_at_the_first_failure(self):
         readme = (test_toolkit.TOOLKIT / "README.md").read_text()
         blocks = re.findall(r"```bash\n(.*?)```", readme, flags=re.S)
-        preflight = next((b for b in blocks if "--rehearse-only" in b), None)
-        self.assertIsNotNone(preflight, "README.md must document the multi-arm --rehearse-only preflight")
-        snippet = preflight.replace("<profile>", "fixture-cpu").replace("<suite>", "fixture-kernels")
+        loop = next((b for b in blocks if "for arm in" in b), None)
+        self.assertIsNotNone(loop, "README.md must document the multi-arm recording loop")
+        self.assertNotIn("--rehearse-only", loop, "an ordinary recording preflights the other arms itself")
+        snippet = loop.replace("<profile>", "fixture-cpu").replace("<suite>", "fixture-kernels")
 
         stub_script = (
-            "import json, os, pathlib, sys\n"
-            "args = sys.argv[1:]\n"
-            "arm = args[args.index('--vendor') + 1]\n"
-            "mode = 'rehearse' if '--rehearse-only' in args else 'time'\n"
-            "log = pathlib.Path(os.environ['CALL_LOG'])\n"
-            "with log.open('a') as fh:\n"
-            "    fh.write(json.dumps([mode, arm]) + '\\n')\n"
-            "if mode == 'rehearse' and arm == os.environ.get('FAIL_ARM'):\n"
-            "    sys.exit(1)\n"
+            "import os, sys\n"
+            "arm = sys.argv[sys.argv.index('--vendor') + 1]\n"
+            "with open(os.environ['CALL_LOG'], 'a') as fh:\n"
+            "    fh.write(arm + '\\n')\n"
+            "sys.exit(1 if arm == os.environ.get('FAIL_ARM') else 0)\n"
         )
 
         for fail_arm, expected_rc, expected_calls in (
-            ("aocl", 1, [["rehearse", "mkl"], ["rehearse", "aocl"]]),
-            ("mkl", 1, [["rehearse", "mkl"]]),
-            ("", 0, [["rehearse", "mkl"], ["rehearse", "aocl"], ["time", "mkl"], ["time", "aocl"]]),
+            ("mkl", 1, ["mkl"]),
+            ("aocl", 1, ["mkl", "aocl"]),
+            ("", 0, ["mkl", "aocl"]),
         ):
             with self.subTest(fail_arm=fail_arm or "none"):
-                with tempfile.TemporaryDirectory(prefix="multi-arm-preflight-") as tmp:
+                with tempfile.TemporaryDirectory(prefix="multi-arm-loop-") as tmp:
                     tmp_path = pathlib.Path(tmp)
                     (tmp_path / "scripts").mkdir()
                     (tmp_path / "scripts" / "record_run.py").write_text(stub_script)
-                    log_path = tmp_path / "calls.jsonl"
+                    log_path = tmp_path / "calls.log"
                     env = {"PATH": f"{pathlib.Path(sys.executable).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                            "CALL_LOG": str(log_path), "FAIL_ARM": fail_arm}
                     proc = REAL_SUBPROCESS_RUN(["bash", "-c", snippet], cwd=str(tmp_path), env=env,
                                                capture_output=True, text=True)
-                    calls = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
                     self.assertEqual(proc.returncode, expected_rc, proc.stderr)
-                    self.assertEqual(calls, expected_calls)
-                    if fail_arm:
-                        self.assertEqual([c for c in calls if c[0] == "time"], [])
+                    self.assertEqual(log_path.read_text().split(), expected_calls)
 
     def test_submit_checks_saved_runs_when_workdir_and_campaign_are_omitted(self):
         run = self._record_not_accepted()
