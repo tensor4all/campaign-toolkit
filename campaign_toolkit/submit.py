@@ -24,12 +24,13 @@ the target execution host and submits nothing:
    ``benchmarks/scripts/pinned.sh`` header (e.g. ``b1``). A missing file,
    missing header, or older protocol fails closed with ``record_run``'s message
    before link preflight or ``sbatch`` assembly.
-4. Lists the saved runs under the working directory that are
-   ``measured-not-accepted`` for the same suite, arm, profile and thread rows
-   (``--suite``, ``--arm``/``--vendor``, ``--profile``, ``--threads``; an axis
-   that is not given matches every run), and refuses unless
-   ``--remeasure "<reason>"`` is given: their numbers are on disk, and
-   ``campaign_toolkit.accept_run`` accepts them without a measurement.
+4. Lists the saved runs under the effective campaign's configured results
+   directory (``data_dir``, or the effective working directory when no
+   descriptor is present) that are ``measured-not-accepted`` for the same suite,
+   arm, profile and thread rows (``--suite``, ``--arm``/``--vendor``,
+   ``--profile``, ``--threads``; an axis that is not given matches every run),
+   and refuses unless ``--remeasure "<reason>"`` is given: their numbers are on
+   disk, and ``campaign_toolkit.accept_run`` accepts them without a measurement.
 5. Runs ``campaign_toolkit.link_preflight`` on the target host under the
    resolved environment and prints its output and verdict.
 6. Prints the exact ``sbatch`` line(s) that would be submitted (always carrying
@@ -196,20 +197,33 @@ def saved_run_matches(spec: JobSpec, record: dict[str, Any]) -> bool:
             and (not spec.threads or bool(set(spec.threads) & set(record.get("threads") or ()))))
 
 
+def _saved_runs_dir(spec: JobSpec, resolved: dict[str, Any]) -> str | None:
+    """Effective results directory to scan for saved ``measured-not-accepted`` runs."""
+    return (
+        resolved.get("data_dir")
+        or resolved.get("workdir")
+        or resolved.get("cwd")
+        or spec.workdir
+    )
+
+
 def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner) -> list[str]:
     """Report lines for the saved runs this job would repeat; refuses without ``--remeasure``."""
-    workdir = resolved.get("workdir")
-    if not workdir:
-        return ["[saved] not checked: the job has no working directory"]
+    scan_dir = _saved_runs_dir(spec, resolved)
+    if not scan_dir:
+        raise SubmitError(
+            f"cannot determine the campaign results directory on {spec.host or 'local host'} "
+            "to check for saved measured-not-accepted runs"
+        )
     entries = {entry.role: entry.path for entry in resolved["entries"]}
-    script = shlex.join([entries.get("python", spec.python), "-c", _REMOTE_SAVED_RUNS_SCRIPT, workdir])
+    script = shlex.join([entries.get("python", spec.python), "-c", _REMOTE_SAVED_RUNS_SCRIPT, scan_dir])
     result = ssh_runner(_remote_shell_cmd(spec, script))
     try:
         if result.returncode:
             raise ValueError(result.stderr.strip() or f"exit {result.returncode}")
         records = json.loads(result.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError) as exc:
-        raise SubmitError(f"cannot read the saved runs under {workdir} on {spec.host or 'local host'}: {exc}") from exc
+        raise SubmitError(f"cannot read the saved runs under {scan_dir} on {spec.host or 'local host'}: {exc}") from exc
     matches = [record for record in records if saved_run_matches(spec, record)]
     if not matches:
         return []
@@ -692,10 +706,23 @@ if req.get("script"):
     else:
         resolved.append({"role": "script", "path": sp, "source": f"--script {sc_raw!r}", "raw": sc_raw})
 
-# 8. Target checkout for benchmarks/scripts/pinned.sh
-protocol_checkout = workdir
+# 8. Target campaign descriptor: results directory (`data_dir`) and checkout for benchmarks/scripts/pinned.sh
+camp_root = workdir
+if env_map.get("CAMPAIGN_ROOT"):
+    cr, cr_missing = resolve_path(env_map["CAMPAIGN_ROOT"], workdir, env_map)
+    if cr_missing:
+        errors.append({
+            "role": "campaign_root",
+            "raw": env_map["CAMPAIGN_ROOT"],
+            "source": "target env CAMPAIGN_ROOT",
+            "message": f"unset target environment variable(s) {', '.join(cr_missing)} in CAMPAIGN_ROOT",
+        })
+    elif cr:
+        camp_root = cr
+protocol_checkout = camp_root
+data_dir = None
 camp_rel = env_map.get("CAMPAIGN_DESCRIPTOR", os.path.join("benchmarks", "campaign.yaml"))
-camp_path, camp_missing = resolve_path(camp_rel, workdir, env_map)
+camp_path, camp_missing = resolve_path(camp_rel, camp_root, env_map)
 if camp_missing:
     errors.append({
         "role": "campaign_descriptor",
@@ -720,12 +747,15 @@ elif camp_path and os.path.isfile(camp_path):
             "message": camp_err,
         })
     elif isinstance(camp_data, dict):
+        raw_data_dir = camp_data.get("data_dir")
+        if isinstance(raw_data_dir, str) and raw_data_dir.strip():
+            data_dir = os.path.normpath(os.path.join(camp_root, raw_data_dir))
         measured_cfg = camp_data.get("measured")
         if isinstance(measured_cfg, dict):
             proto_where = measured_cfg.get("protocol", "measured")
             extern_dir = measured_cfg.get("extern_dir")
             if proto_where != "campaign" and extern_dir:
-                ext_checkout, ext_missing = resolve_path(extern_dir, workdir, env_map)
+                ext_checkout, ext_missing = resolve_path(extern_dir, camp_root, env_map)
                 if ext_missing:
                     errors.append({
                         "role": "protocol_checkout",
@@ -743,6 +773,8 @@ pinned_script_path = os.path.normpath(os.path.join(protocol_checkout, "benchmark
 out = {
     "cwd": cwd,
     "workdir": workdir if req.get("workdir") else None,
+    "campaign_root": camp_root,
+    "data_dir": data_dir,
     "protocol_checkout": protocol_checkout,
     "pinned_script": pinned_script_path,
     "toolkit_root": toolkit_root,

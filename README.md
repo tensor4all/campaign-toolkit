@@ -30,23 +30,27 @@ duration). The recorder knows one arm per invocation, so a job with several arms
 them first:
 
 ```bash
-for arm in mkl aocl; do python3 scripts/record_run.py <profile> <suite> --vendor $arm --rehearse-only; done
-for arm in mkl aocl; do python3 scripts/record_run.py <profile> <suite> --vendor $arm; done
+set -e
+for arm in mkl aocl; do python3 scripts/record_run.py <profile> <suite> --vendor "$arm" --rehearse-only || exit; done
+for arm in mkl aocl; do python3 scripts/record_run.py <profile> <suite> --vendor "$arm" || exit; done
 ```
 
 **Measured, not accepted.** When the timing is complete and `validate_run`, `report_run` or the
 publication refuses the run, the recorder writes `<run_dir>/STATE`
 (`STATE: measured-not-accepted` and the error) and exits **79**. The measurement is on disk. After
 the cause is fixed, accept the saved artifacts; no measured value changes, and `acceptance.json`
-names the toolkit that measured and the one that accepted:
+names the toolkit commit that measured and the one that accepted (identified from the toolkit's
+Git checkout or from a pinned Git installation's `direct_url.json`; an installation without Git
+revision metadata is refused):
 
 ```bash
 python -m campaign_toolkit.accept_run <run_dir>
 ```
 
-`campaign-submit` lists such runs under the job's working directory that match `--suite`, `--arm` /
-`--vendor`, `--profile` and `--threads` (an axis not given matches every run), and refuses to submit
-unless `--remeasure "<reason>"` is given.
+`campaign-submit` lists such runs under the effective campaign's configured results directory
+(`data_dir`, falling back to the effective working directory when no descriptor is present) that
+match `--suite`, `--arm` / `--vendor`, `--profile` and `--threads` (an axis not given matches every
+run), and refuses to submit unless `--remeasure "<reason>"` is given.
 
 ## The descriptor
 

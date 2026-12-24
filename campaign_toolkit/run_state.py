@@ -6,9 +6,11 @@ is not a failed measurement: every number is on disk. The run directory says so 
 `campaign-submit` can read it on the measuring host without this package or a YAML parser.
 """
 import datetime
+import importlib.metadata
 import json
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 import sys
@@ -22,19 +24,45 @@ MEASURED_NOT_ACCEPTED = "measured-not-accepted"
 EXIT_MEASURED_NOT_ACCEPTED = 79
 
 TOOLKIT_ROOT = pathlib.Path(__file__).resolve().parent.parent
+_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_DIST_NAME = "campaign-toolkit"
+
+
+def _installed_git_commit(root):
+    """The pinned Git commit recorded in PEP 610 `direct_url.json` beside `root`, or None."""
+    for dist in importlib.metadata.distributions(path=[str(root)]):
+        name = re.sub(r"[-_.]+", "-", (dist.metadata.get("Name") or "")).lower()
+        if name != _DIST_NAME:
+            continue
+        raw = dist.read_text("direct_url.json")
+        if not raw:
+            continue
+        try:
+            info = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        vcs = info.get("vcs_info") if isinstance(info, dict) else None
+        if not isinstance(vcs, dict) or vcs.get("vcs") != "git":
+            continue
+        commit = vcs.get("commit_id")
+        if isinstance(commit, str) and _COMMIT_RE.fullmatch(commit.strip()):
+            return commit.strip()
+    return None
 
 
 def toolkit_commit():
-    """The commit of this toolkit's own checkout, or None for an installed distribution."""
+    """The Git commit of this toolkit (from its own checkout or a pinned Git install), or None."""
+    root = pathlib.Path(TOOLKIT_ROOT).resolve()
     try:
-        top = subprocess.run(["git", "-C", str(TOOLKIT_ROOT), "rev-parse", "--show-toplevel", "HEAD"],
+        top = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel", "HEAD"],
                              capture_output=True, text=True)
     except OSError:
-        return None
-    lines = (top.stdout or "").split()
-    if top.returncode != 0 or len(lines) != 2 or pathlib.Path(lines[0]).resolve() != TOOLKIT_ROOT:
-        return None
-    return lines[1]
+        top = None
+    if top is not None:
+        lines = (top.stdout or "").split()
+        if top.returncode == 0 and len(lines) == 2 and pathlib.Path(lines[0]).resolve() == root:
+            return lines[1]
+    return _installed_git_commit(root)
 
 
 def write_state(run_dir, record):

@@ -21,12 +21,21 @@ def accept(run_dir):
     run_dir = pathlib.Path(run_dir).resolve()
     manifest = load(run_dir / "run.yaml")
     state = run_state.read_state(run_dir)
+    accepting_commit = run_state.toolkit_commit()
+    if not accepting_commit:
+        print(
+            "ERROR: accepting a saved run requires campaign-toolkit from a Git checkout or a "
+            "pinned Git installation (direct_url.json vcs_info.commit_id) so acceptance.json "
+            "can record accepting_toolkit_commit",
+            file=sys.stderr,
+        )
+        return 1
     # A run with no state file was not refused by this toolkit (or predates the state): publication
     # is attempted, and `publish_report` refuses what may never be published.
     publish = state["publish"] if state else not manifest.get("pre_release")
     toolkits = {"measured_toolkit_commit": (state or {}).get("toolkit_commit")
                 or run_state.measured_toolkit_commit(manifest),
-                "accepting_toolkit_commit": run_state.toolkit_commit()}
+                "accepting_toolkit_commit": accepting_commit}
     try:
         run_state.accept_artifacts(run_dir, d.root, publish=publish,
                                    pre_release=bool(manifest.get("pre_release")),

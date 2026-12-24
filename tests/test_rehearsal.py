@@ -9,8 +9,11 @@ import contextlib
 import io
 import json
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 import zlib
 from unittest import mock
@@ -271,6 +274,217 @@ class RehearsalTest(unittest.TestCase):
         pages = list((self.root / "result/fixture-cpu/fixture-kernels").glob("*.md"))
         self.assertTrue(any(f"{run.name}/report.md" in page.read_text() for page in pages))
         self.assertEqual(self.dry_run("--suite", "fixture-kernels")[0], 0)
+
+    def _record_not_accepted(self):
+        def broken(path, manifest, errors):
+            if "8" in manifest["run_spec"]["populations"][0]["n"]:
+                errors.append("broken validator")
+
+        with mock.patch.object(validate_run, "check_result_rows", broken):
+            code, err = self.record()
+        self.assertEqual(code, 79, err)
+        data_runs = sorted((descriptor.current().data_dir / "fixture-cpu" / "fixture-kernels").glob("*-r"))
+        self.assertEqual(len(data_runs), 1, data_runs)
+        return data_runs[0]
+
+    def _prepare_local_submit_fixture(self):
+        (self.root / "bin").mkdir(exist_ok=True)
+        shutil.copy2("/bin/true", self.root / "bin" / "bench")
+        for base in (self.root, self.checkout):
+            pinned = base / "benchmarks" / "scripts" / "pinned.sh"
+            pinned.parent.mkdir(parents=True, exist_ok=True)
+            pinned.write_text("#!/usr/bin/env bash\n# boundary-protocol: b1\n")
+        (self.root / "job.sbatch").write_text("#!/bin/sh\n")
+
+    def _local_submit_dry_run(self, *extra, cwd):
+        def runner(cmd):
+            done = REAL_SUBPROCESS_RUN(cmd, cwd=str(cwd), capture_output=True, text=True)
+            return submit.CommandResult(done.returncode, done.stdout, done.stderr)
+
+        sbatch_calls = []
+
+        def sbatch(cmd):
+            sbatch_calls.append(cmd)
+            return submit.CommandResult(0, "999\n", "")
+
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            [
+                "--dry-run", "--local",
+                "--python", sys.executable,
+                "--no-mkl",
+                "--binary", "bin/bench",
+                "--profile", "fixture-cpu",
+                "--script", "job.sbatch",
+                *extra,
+            ],
+            ssh_runner=runner,
+            sbatch_runner=sbatch,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(sbatch_calls, [])
+        return code, out.getvalue() + err.getvalue()
+
+    def test_documented_multi_arm_preflight_stops_all_timing_when_one_arm_fails(self):
+        readme = (test_toolkit.TOOLKIT / "README.md").read_text()
+        blocks = re.findall(r"```bash\n(.*?)```", readme, flags=re.S)
+        preflight = next((b for b in blocks if "--rehearse-only" in b), None)
+        self.assertIsNotNone(preflight, "README.md must document the multi-arm --rehearse-only preflight")
+        snippet = preflight.replace("<profile>", "fixture-cpu").replace("<suite>", "fixture-kernels")
+
+        stub_script = (
+            "import json, os, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "arm = args[args.index('--vendor') + 1]\n"
+            "mode = 'rehearse' if '--rehearse-only' in args else 'time'\n"
+            "log = pathlib.Path(os.environ['CALL_LOG'])\n"
+            "with log.open('a') as fh:\n"
+            "    fh.write(json.dumps([mode, arm]) + '\\n')\n"
+            "if mode == 'rehearse' and arm == os.environ.get('FAIL_ARM'):\n"
+            "    sys.exit(1)\n"
+        )
+
+        for fail_arm, expected_rc, expected_calls in (
+            ("aocl", 1, [["rehearse", "mkl"], ["rehearse", "aocl"]]),
+            ("mkl", 1, [["rehearse", "mkl"]]),
+            ("", 0, [["rehearse", "mkl"], ["rehearse", "aocl"], ["time", "mkl"], ["time", "aocl"]]),
+        ):
+            with self.subTest(fail_arm=fail_arm or "none"):
+                with tempfile.TemporaryDirectory(prefix="multi-arm-preflight-") as tmp:
+                    tmp_path = pathlib.Path(tmp)
+                    (tmp_path / "scripts").mkdir()
+                    (tmp_path / "scripts" / "record_run.py").write_text(stub_script)
+                    log_path = tmp_path / "calls.jsonl"
+                    env = {"PATH": f"{pathlib.Path(sys.executable).parent}:/usr/bin:/bin",
+                           "CALL_LOG": str(log_path), "FAIL_ARM": fail_arm}
+                    proc = REAL_SUBPROCESS_RUN(["bash", "-c", snippet], cwd=str(tmp_path), env=env,
+                                               capture_output=True, text=True)
+                    calls = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+                    self.assertEqual(proc.returncode, expected_rc, proc.stderr)
+                    self.assertEqual(calls, expected_calls)
+                    if fail_arm:
+                        self.assertEqual([c for c in calls if c[0] == "time"], [])
+
+    def test_submit_checks_saved_runs_when_workdir_and_campaign_are_omitted(self):
+        run = self._record_not_accepted()
+        self._prepare_local_submit_fixture()
+
+        code, text = self._local_submit_dry_run(
+            "--suite", "fixture-kernels", "--threads", "1",
+            cwd=self.root,
+        )
+        self.assertEqual(code, 1, text)
+        self.assertIn(str(run), text)
+        self.assertNotIn("[would submit]", text)
+        self.assertNotIn("not checked", text)
+
+        code, text = self._local_submit_dry_run(
+            "--suite", "fixture-kernels", "--threads", "1",
+            "--remeasure", "recalibrated host",
+            cwd=self.root,
+        )
+        self.assertEqual(code, 0, text)
+        self.assertIn("measuring again: recalibrated host", text)
+        self.assertIn("[would submit]", text)
+
+    def test_submit_scans_configured_data_dir_not_workdir(self):
+        campaign_path = self.root / "benchmarks" / "campaign.yaml"
+        campaign = yaml.safe_load(campaign_path.read_text())
+        campaign["data_dir"] = "../external-results"
+        campaign_path.write_text(yaml.safe_dump(campaign, sort_keys=False))
+        descriptor.set_root(self.root)
+
+        run = self._record_not_accepted()
+        self.assertFalse(run.is_relative_to(self.root), f"expected {run} outside {self.root}")
+        self._prepare_local_submit_fixture()
+
+        # A stray STATE file inside workdir (outside configured data_dir) must not be scanned.
+        decoy = self.root / "unrelated" / "decoy-run"
+        decoy.mkdir(parents=True)
+        run_state.write_state(decoy, {
+            "state": run_state.MEASURED_NOT_ACCEPTED,
+            "step": "validate_run",
+            "error": "decoy",
+            "suite_id": "fixture-kernels",
+            "arm": "openblas",
+            "profile": "fixture-cpu",
+            "threads": [1],
+            "toolkit_commit": run_state.toolkit_commit(),
+            "publish": True,
+            "recorded_at": run_state.now(),
+        })
+
+        code, text = self._local_submit_dry_run(
+            "--workdir", str(self.root),
+            "--suite", "fixture-kernels", "--threads", "1",
+            cwd=self.root.parent,
+        )
+        self.assertEqual(code, 1, text)
+        self.assertIn(str(run), text)
+        self.assertNotIn("decoy-run", text)
+        self.assertNotIn("[would submit]", text)
+
+        code, text = self._local_submit_dry_run(
+            "--workdir", str(self.root),
+            "--suite", "fixture-kernels", "--threads", "1",
+            "--remeasure", "recalibrated host",
+            cwd=self.root.parent,
+        )
+        self.assertEqual(code, 0, text)
+        self.assertIn("measuring again: recalibrated host", text)
+        self.assertNotIn("decoy-run", text)
+
+        # Once the real saved run is cleared, the decoy inside workdir does not block submission.
+        (run / run_state.STATE_FILE).unlink()
+        code, text = self._local_submit_dry_run(
+            "--workdir", str(self.root),
+            "--suite", "fixture-kernels", "--threads", "1",
+            cwd=self.root.parent,
+        )
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("decoy-run", text)
+        self.assertIn("[would submit]", text)
+
+    def test_accept_run_records_installed_git_revision_and_refuses_untracked_install(self):
+        run = self._record_not_accepted()
+        # Place the simulated site-packages inside the campaign Git checkout to also verify that
+        # an enclosing repo is not mistaken for the toolkit's own checkout.
+        site_packages = self.root / ".venv" / "lib" / "python" / "site-packages"
+        dist_info = site_packages / "campaign_toolkit-0.1.0.dist-info"
+        dist_info.mkdir(parents=True)
+        (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: campaign-toolkit\nVersion: 0.1.0\n")
+        (dist_info / "direct_url.json").write_text(json.dumps({
+            "url": "file:///tmp/campaign_toolkit-0.1.0-py3-none-any.whl",
+            "archive_info": {"hash": "sha256=" + "0" * 64},
+        }))
+
+        with mock.patch.object(run_state, "TOOLKIT_ROOT", site_packages):
+            self.assertIsNone(run_state.toolkit_commit())
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = accept_run.main([str(run)], root=self.root)
+            self.assertEqual(code, 1, err.getvalue())
+            self.assertIn("Git checkout", err.getvalue())
+            self.assertIn("direct_url.json", err.getvalue())
+            self.assertFalse((run / run_state.ACCEPTANCE_FILE).exists())
+            self.assertTrue((run / run_state.STATE_FILE).exists())
+
+            pinned_rev = "0123456789abcdef0123456789abcdef01234567"
+            (dist_info / "direct_url.json").write_text(json.dumps({
+                "url": "https://github.com/tensor4all/campaign-toolkit",
+                "vcs_info": {"vcs": "git", "commit_id": pinned_rev, "requested_revision": pinned_rev},
+            }))
+            self.assertEqual(run_state.toolkit_commit(), pinned_rev)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = accept_run.main([str(run)], root=self.root)
+            self.assertEqual(code, 0)
+
+        self.assertFalse((run / run_state.STATE_FILE).exists())
+        acceptance = json.loads((run / run_state.ACCEPTANCE_FILE).read_text())
+        self.assertEqual(acceptance["accepting_toolkit_commit"], pinned_rev)
+        self.assertEqual(acceptance["measured_toolkit_commit"], run_state.toolkit_commit())
+        self.assertTrue(acceptance["published"])
 
 
 if __name__ == "__main__":
