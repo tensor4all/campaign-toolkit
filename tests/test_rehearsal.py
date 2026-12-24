@@ -215,6 +215,131 @@ class RehearsalTest(unittest.TestCase):
         self.assertEqual([c[2] for c in self.calls if c[0] == "run"], [1, 2, 4, 8])
         self.assertEqual(self.timed_calls(), [])
 
+    def declare_two_vendor_arms(self, verify=None):
+        campaign = self.root / "benchmarks/campaign.yaml"
+        data = yaml.safe_load(campaign.read_text())
+        data["vendor_providers"].append("mkl")
+        data["engines"]["blas-mkl"] = "mkl"
+        campaign.write_text(yaml.safe_dump(data, sort_keys=False))
+        path = self.root / test_toolkit.SUITE_REL
+        suite = yaml.safe_load(path.read_text())
+        suite["runs"][0]["engines"].append("blas-mkl")
+        suite["engines_doc"]["blas-mkl"] = dict(suite["engines_doc"]["blas-openblas"], provider="mkl")
+        if verify:
+            suite["verify"] = verify
+        path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        descriptor.set_root(self.root)
+        # The stand-in binary reports the vendor of the last build, as one binary links one library.
+        build = record_run.build
+
+        def built(checkout, vendor, *args):
+            self.calls.append(("build", vendor))
+            record_run.vendor_identity.return_value = {"vendor.name": vendor}
+            return build.return_value
+
+        self.patch(record_run, "build", mock.Mock(side_effect=built, return_value=build.return_value))
+        self.patch(record_run.link_preflight, "for_run", mock.Mock(return_value=None))
+
+    def test_a_later_arm_that_mismatches_on_the_full_grid_leaves_no_arm_timed(self):
+        self.declare_two_vendor_arms()
+
+        def process(args, **kwargs):
+            done = self.process(args, **kwargs)
+            # Only the full grid (shape 8) of the second arm is wrong: a narrowed rehearsal passes it.
+            if ("verify" in args and record_run.vendor_identity.return_value["vendor.name"] == "mkl"
+                    and "8" in args[args.index("--n") + 1].split(",")):
+                done.stdout = "MISMATCH mul n=8"
+            return done
+
+        with mock.patch.object(subprocess, "run", process):
+            code, err = self.record("--vendor", "openblas")
+        self.assertIn("preflight of arm 'mkl' failed", code, err)
+        self.assertIn("verify failed", code)
+        self.assertEqual([c for c in self.calls if c[0] == "run"], [], "no cell of any arm was timed")
+        self.assertEqual(self.runs(), [])
+
+    def test_every_arm_of_the_job_is_preflighted_before_the_first_timed_cell(self):
+        self.declare_two_vendor_arms()
+        code, err = self.record("--vendor", "openblas", "--no-publish")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([c[1] for c in self.calls if c[0] == "build"], ["mkl", "openblas"])
+        first_timed = self.calls.index(self.timed_calls()[0])
+        self.assertLess(self.calls.index(("build", "mkl")), first_timed)
+        self.assertEqual(len([c for c in self.calls[:first_timed] if c[0] == "run" and c[1]]), 2)
+        self.assertEqual(list((self.root / "target").glob("preflight-*")), [])
+
+        self.calls.clear()
+        code, err = self.record("--vendor", "openblas", "--job-arms", "openblas", "--no-publish", "--label", "r")
+        self.assertEqual(code, 0, err)
+        self.assertEqual([c[1] for c in self.calls if c[0] == "build"], ["openblas"])
+
+    def test_a_later_arm_disagreeing_across_implementations_leaves_no_arm_timed(self):
+        reference = self.root / "reference"
+        reference.mkdir()
+        (reference / "verify-small-1t.csv").write_text("regime\n")
+        self.declare_two_vendor_arms(verify={"arms": [{"name": "this"}, {"name": "ref", "verify_dir": "reference"}]})
+        self.patch(record_run.diagnostics, "compare_arms", mock.Mock(return_value={"ok": False}))
+        self.patch(record_run.diagnostics, "format_failures", mock.Mock(return_value="mkl disagrees with ref"))
+        for extra in (("--vendor", "openblas"), ("--vendor", "mkl", "--rehearse-only")):
+            with self.subTest(extra=extra):
+                code, err = self.record(*extra)
+                self.assertIn("mkl disagrees with ref", code, err)
+                self.assertEqual([c for c in self.calls if c[0] == "run"], [])
+
+    def test_a_partial_measurement_that_is_refused_is_never_marked_measured(self):
+        self.declare([1, 2], ["0", "0-1"])
+
+        def process(args, **kwargs):
+            done = self.process(args, **kwargs)
+            if ("run" in args and "--csv" in args and "rehearsal-" not in args[args.index("--csv") + 1]
+                    and args[args.index("--threads") + 1] == "2"):
+                done.returncode = 1
+            return done
+
+        def broken(path, manifest, errors):
+            if "8" in manifest["run_spec"]["populations"][0]["n"]:
+                errors.append("broken validator")
+
+        with mock.patch.object(validate_run, "check_result_rows", broken):
+            with mock.patch.object(subprocess, "run", process):
+                code, err = self.record()
+            self.assertEqual(code, 1, err)
+            self.assertIn("the measurement is incomplete", err)
+            self.assertNotIn("accept_run", err)
+            (run,) = self.runs()
+            self.assertEqual(len(yaml.safe_load((run / "run.yaml").read_text())["failed_cells"]), 1)
+            self.assertFalse((run / "STATE").exists())
+            self.assertEqual(self.dry_run("--suite", "fixture-kernels")[0], 0, "a retry is not blocked")
+            # Neither a later acceptance nor bench_ram.sh's marking turns it into a complete one.
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(accept_run.main([str(run)], root=self.root), 1)
+                self.assertEqual(run_state.main([str(run), "publish_report", "refused"]), 1)
+        self.assertFalse((run / "STATE").exists())
+        self.assertFalse((run / "acceptance.json").exists())
+
+    def test_accept_run_refuses_a_run_that_names_no_measuring_commit(self):
+        run = self._record_not_accepted()
+        manifest = yaml.safe_load((run / "run.yaml").read_text())
+        self.assertEqual(manifest.pop("measured_toolkit_commit"), run_state.toolkit_commit())
+        del manifest["rehearsal"]["toolkit_commit"]
+        (run / "run.yaml").write_text(yaml.safe_dump(manifest, sort_keys=False))
+        state = run_state.read_state(run)
+        run_state.write_state(run, dict(state, toolkit_commit=None))
+        self.assertIsNotNone(run_state.toolkit_commit())  # the accepting commit is not the missing one
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(accept_run.main([str(run)], root=self.root), 1)
+        self.assertIn("measured_toolkit_commit", err.getvalue())
+        self.assertTrue((run / "STATE").exists())
+        self.assertFalse((run / "acceptance.json").exists())
+
+    def test_recording_without_a_toolkit_revision_stops_before_anything_is_built_or_timed(self):
+        self.patch(run_state, "toolkit_commit", mock.Mock(return_value=None))
+        code, _ = self.record()
+        self.assertIn("nothing was built or timed", code)
+        self.assertEqual(self.calls, [])
+        record_run.build.assert_not_called()
+
     def dry_run(self, *extra):
         """`campaign-submit --dry-run` with its scan of saved runs really executed on this campaign."""
         payload = test_submit.make_resolve_payload({"workdir": str(self.root), "python": sys.executable})

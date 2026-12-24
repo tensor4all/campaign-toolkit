@@ -3345,7 +3345,8 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         published = list((camp / "result").rglob("*.md"))
         self.assertTrue(published, "deferred outer publish did not write published report")
 
-    def test_bench_ram_marks_measured_not_accepted_and_skips_publish_when_final_report_run_fails(self):
+    def _bench_ram_with_failing_final_report(self, label, after_record):
+        """bench_ram.sh around a recording whose final report_run fails; `after_record` edits the runs first."""
         ram_root = make_test_ram_root(self)
         ctl_bin, ctl_log = make_fake_systemctl(self.root)
         camp, lib = self._build_fake_16t_campaign(
@@ -3391,7 +3392,8 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
             "     mock.patch.object(record_run, 'require_boost_disabled', return_value=None), \\\n"
             "     mock.patch.object(record_run, 'require_commits_on_remote', return_value=None), \\\n"
             "     mock.patch.object(frequency, 'run_pinned', side_effect=_run_pinned):\n"
-            "    rc = record_run.main(['evo2-fake-16c', 'tiny', '--checkout', str(lib), '--label', 'repfail'], root=camp)\n"
+            "    rc = record_run.main(['evo2-fake-16c', 'tiny', '--checkout', str(lib), '--label', '" + label + "'], root=camp)\n"
+            + after_record +
             "# Break the saved CSV after record_run succeeds so bench_ram.sh's final report_run fails.\n"
             "for csv_file in (camp / 'data/results/evo2-fake-16c/tiny').rglob('run*.csv'):\n"
             "    csv_file.unlink()\n"
@@ -3411,6 +3413,22 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
             capture_output=True, text=True,
             env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
+        return r, ctl_log, camp
+
+    def test_bench_ram_never_marks_a_partial_run_measured_when_final_report_run_fails(self):
+        r, _, camp = self._bench_ram_with_failing_final_report("partfail", (
+            "import yaml\n"
+            "for path in (camp / 'data/results/evo2-fake-16c/tiny').rglob('run.yaml'):\n"
+            "    manifest = yaml.safe_load(path.read_text())\n"
+            "    manifest['failed_cells'] = [{'cell': 'run1-small-16t'}]\n"
+            "    path.write_text(yaml.safe_dump(manifest, sort_keys=False))\n"))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("the measurement is incomplete", r.stderr)
+        (run_dir,) = (camp / "data/results/evo2-fake-16c/tiny").iterdir()
+        self.assertFalse((run_dir / run_state.STATE_FILE).exists())
+
+    def test_bench_ram_marks_measured_not_accepted_and_skips_publish_when_final_report_run_fails(self):
+        r, ctl_log, camp = self._bench_ram_with_failing_final_report("repfail", "")
         self.assertEqual(r.returncode, run_state.EXIT_MEASURED_NOT_ACCEPTED, r.stdout + r.stderr)
         self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
         runs = sorted((camp / "data/results/evo2-fake-16c/tiny").iterdir())

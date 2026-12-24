@@ -26,8 +26,16 @@ the invocation at its smallest shape, one short repetition (a v2 campaign: two c
 engine-order rotation, the least its validator accepts), then the manifest, `validate_run` and
 `report_run`. A failure stops the job and names the step. Nothing of it reaches a run directory or a
 page; `run.yaml` records that it passed (`rehearsal:` toolkit commit, suite, arm, profile, rows,
-duration). The recorder knows one arm per invocation, so a job with several arms rehearses all of
-them first:
+duration).
+
+**Several arms in one job.** One invocation records one arm, so before it times anything it
+preflights every other arm of the job: build, full-grid verify, cross-implementation comparison and
+rehearsal, in a scratch directory. A failure there means no cell of this invocation is timed. The job's arms are all
+the vendor and collector arms the suite declares (for a collector invocation: all its collectors,
+so that it never builds the measured binary); a job that records fewer, or records a collector before
+the vendor arms, names them with `--job-arms mkl,aocl`. The preflight repeats in every arm's invocation.
+
+To check the arms without timing anything:
 
 ```bash
 set -e
@@ -41,11 +49,15 @@ publication refuses the run, the recorder writes `<run_dir>/STATE`
 the cause is fixed, accept the saved artifacts; no measured value changes, and `acceptance.json`
 names the toolkit commit that measured and the one that accepted (identified from the toolkit's
 Git checkout or from a pinned Git installation's `direct_url.json`; an installation without Git
-revision metadata is refused):
+revision metadata is refused, both for recording, before anything is built, and for accepting; so
+is a saved run that names no measuring commit):
 
 ```bash
 python -m campaign_toolkit.accept_run <run_dir>
 ```
+
+A run with failed timing cells is not a complete measurement: if it is refused, the recorder exits 1,
+writes no `STATE` and does not block a new submission.
 
 `campaign-submit` lists such runs under the effective campaign's configured results directory
 (`data_dir`, falling back to the effective working directory when no descriptor is present) that
