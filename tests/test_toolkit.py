@@ -142,7 +142,14 @@ class FixtureCampaignTest(unittest.TestCase):
                 (directory / 'report.md').write_text('probe\n')
             return subprocess.CompletedProcess(args, 0, stdout='all comparisons within tolerance', stderr='')
 
-        with (mock.patch.object(record_run, 'build', return_value=pin),
+        waits = []
+        sampler = mock.Mock(side_effect=[[{'pid': 42, 'comm': 'slurmstepd', 'affinity': {0},
+                                           'cpu_fraction': 0.02}], []])
+        check_ancestors = record_run.require_quiet_ancestors
+        with (mock.patch.object(record_run, 'require_quiet_ancestors', side_effect=lambda cpu_sets:
+                                check_ancestors(cpu_sets, sampler=sampler, clock=lambda: sum(waits),
+                                                sleep=waits.append)),
+              mock.patch.object(record_run, 'build', return_value=pin),
               mock.patch.object(record_run, 'boost_state', return_value={}),
               mock.patch.object(record_run.observer_audit, 'offenders', return_value=([], [], 0)),
               mock.patch.object(record_run.os, 'sched_getaffinity', create=True, return_value={8}),
@@ -161,6 +168,9 @@ class FixtureCampaignTest(unittest.TestCase):
         runs = sorted((self.root / RUN_A_REL).parent.glob('*-probe'))
         manifest = campaign.load(runs[-1] / 'run.yaml')
         self.assertIs(manifest['local_commits_allowed'], True)
+        self.assertEqual(manifest['threads']['observer']['ancestor_sampling'],
+                         {'sample_count': 2, 'last_busy_sample': 1})
+        self.assertEqual(validate_run.validate(runs[-1] / 'run.yaml', check_git=False), [])
         self.assertNotIn('pre_release', manifest)
 
     def test_an_unpinned_profile_records_pinned_false_and_no_cpu_set(self):
@@ -1793,17 +1803,25 @@ exit 74
                 mock.patch.object(record_run.os, 'sched_getaffinity', create=True,
                                   return_value={0, 1, 2, 3, 12, 13, 14, 15}))
         with topo[0], topo[1], topo[2]:
-            agent = [{'pid': 4242, 'comm': 'node', 'affinity': set(range(24)), 'cpu_fraction': 0.24}]
-            with mock.patch.object(record_run, 'ancestor_processes', return_value=agent):
-                with self.assertRaisesRegex(SystemExit, 'observing side still overlaps'):
-                    record_run.require_observer_off_measured_cpus({'1': '4'})
-            idle = [{'pid': 4243, 'comm': 'herdr', 'affinity': set(range(24)), 'cpu_fraction': 0.0}]
-            with mock.patch.object(record_run, 'ancestor_processes', return_value=idle):
-                record_run.require_observer_off_measured_cpus({'1': '4'})
-            moved = [{'pid': 4244, 'comm': 'node', 'affinity': {0, 1, 2, 3, 12, 13, 14, 15},
-                      'cpu_fraction': 0.24}]
-            with mock.patch.object(record_run, 'ancestor_processes', return_value=moved):
-                record_run.require_observer_off_measured_cpus({'1': '4'})
+            busy = {'pid': 4242, 'comm': 'slurmstepd', 'affinity': set(range(24)), 'cpu_fraction': 0.02}
+            waits = []
+            sampler = mock.Mock(return_value=[busy])
+            with self.assertRaisesRegex(SystemExit, 'observing side still overlaps') as refusal:
+                record_run.require_quiet_ancestors({'1': '4'}, sampler=sampler,
+                                                   clock=lambda: sum(waits), sleep=waits.append)
+            self.assertIn('slurmstepd', str(refusal.exception))
+            self.assertEqual(waits, [5] * 12)
+            self.assertEqual(sampler.call_count, 13)
+
+            for quiet in (dict(busy, cpu_fraction=0.0), dict(busy, affinity={0, 1})):
+                waits.clear()
+                sampler = mock.Mock(side_effect=[[busy], [quiet]])
+                result = record_run.require_quiet_ancestors({'1': '4'}, sampler=sampler,
+                                                            clock=lambda: sum(waits), sleep=waits.append)
+                self.assertEqual(result, {'sample_count': 2, 'last_busy_sample': 1})
+                self.assertEqual(waits, [5])
+                self.assertEqual(sampler.call_count, 2)
+            record_run.ancestor_processes.assert_not_called()
 
     def test_observer_affinity_is_recorded_not_only_refused(self):
         # A refusal that admitted a run leaves no trace of what the observer was pinned to; the
