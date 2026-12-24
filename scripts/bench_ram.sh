@@ -784,9 +784,10 @@ if mpath.is_file():
             if out:
                 print(out, end="" if out.endswith("\n") else "\n", file=sys.stderr)
             if proc.returncode != 0:
-                if is_full_manifest:
-                    mark_not_accepted(manifest, "report_run", out.strip() or f"exit {proc.returncode}")
-                sys.exit(79)
+                if cmd_rc == 0 and budget_rc == 0:
+                    if is_full_manifest:
+                        mark_not_accepted(manifest, "report_run", out.strip() or f"exit {proc.returncode}")
+                    sys.exit(79)
         if cmd_rc == 0 and budget_rc == 0 and (not restored_ok or not cleaned) and is_full_manifest:
             if not (run_dir / "STATE").exists():
                 problems = []

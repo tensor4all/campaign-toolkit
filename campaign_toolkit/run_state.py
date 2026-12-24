@@ -62,9 +62,9 @@ def toolkit_commit():
     except OSError:
         top = None
     if top is not None:
-        lines = (top.stdout or "").split()
+        lines = (top.stdout or "").splitlines()
         if top.returncode == 0 and len(lines) == 2 and pathlib.Path(lines[0]).resolve() == root:
-            return lines[1]
+            return lines[1].strip()
     return _installed_git_commit(root)
 
 
