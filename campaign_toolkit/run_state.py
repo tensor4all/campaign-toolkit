@@ -187,13 +187,20 @@ def not_accepted_message(run_dir, root, step, error):
 
 
 def main(argv=None):
-    """`python -m campaign_toolkit.run_state <run_dir> <step> <error>`: mark a saved run (for bench_ram.sh)."""
-    run_dir, step, error = argv if argv is not None else sys.argv[1:]
+    """`python -m campaign_toolkit.run_state [--no-publish] <run_dir> <step> <error>`: mark a saved run (for bench_ram.sh)."""
+    import argparse
     import yaml
 
-    manifest = yaml.safe_load((pathlib.Path(run_dir) / "run.yaml").read_text())
-    write_state(run_dir, state_record(manifest, publish=True, step=step, error=error))
-    print(not_accepted_message(run_dir, os.environ.get("CAMPAIGN_ROOT") or os.getcwd(), step, error), file=sys.stderr)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--no-publish", action="store_true")
+    ap.add_argument("run_dir")
+    ap.add_argument("step")
+    ap.add_argument("error")
+    args = ap.parse_args(argv)
+    manifest = yaml.safe_load((pathlib.Path(args.run_dir) / "run.yaml").read_text())
+    write_state(args.run_dir, state_record(manifest, publish=not args.no_publish, step=args.step, error=args.error))
+    print(not_accepted_message(args.run_dir, os.environ.get("CAMPAIGN_ROOT") or os.getcwd(), args.step, args.error),
+          file=sys.stderr)
     return EXIT_MEASURED_NOT_ACCEPTED
 
 

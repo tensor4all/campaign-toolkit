@@ -30,6 +30,7 @@ from campaign_toolkit import (  # noqa: E402
     quiet_cell,
     record_run,
     report_run,
+    run_state,
     validate_run,
 )
 
@@ -3216,7 +3217,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
             publish_report.publish(run_dir)
         self.assertIn("quiet_cell", str(ctx.exception))
 
-        # 3. Outer restore failure: bench_ram.sh exits 3 and marks the registered run unaccepted.
+        # 3. Outer restore failure: bench_ram.sh marks the saved run measured-not-accepted and exits 79.
         fail_dir = self.root / "outer-bad-ctl"
         fail_dir.mkdir()
         fail_ctl, _ = make_fake_systemctl(fail_dir, post_start_states={"docker.service": "failed"})
@@ -3242,10 +3243,17 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
             capture_output=True, text=True,
             env={**os.environ, "PYTHONPATH": self.pythonpath},
         )
-        self.assertEqual(bad.returncode, 3, bad.stderr)
+        self.assertEqual(bad.returncode, run_state.EXIT_MEASURED_NOT_ACCEPTED, bad.stderr)
         self.assertFalse((ram_root / "outer2").exists())
         runs2 = sorted((camp / "data/results/evo2-fake-16c/tiny").iterdir())
         self.assertEqual(len(runs2), 1)
+        state_file = runs2[0] / run_state.STATE_FILE
+        self.assertTrue(state_file.is_file(), "outer restore failure must mark STATE for discovery")
+        self.assertEqual(state_file.read_text().splitlines()[0], "STATE: measured-not-accepted")
+        state = run_state.read_state(runs2[0])
+        self.assertEqual(state["step"], "publication")
+        self.assertFalse(state["publish"])
+        self.assertIn("restored_ok", state["error"])
         m2 = yaml.safe_load((runs2[0] / "run.yaml").read_text())
         self.assertFalse(m2["quiet_cell"]["restored_ok"])
         self.assertFalse(m2["quiet_cell"]["accepted"])
@@ -3336,6 +3344,88 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         # Published page exists under result/...
         published = list((camp / "result").rglob("*.md"))
         self.assertTrue(published, "deferred outer publish did not write published report")
+
+    def test_bench_ram_marks_measured_not_accepted_and_skips_publish_when_final_report_run_fails(self):
+        ram_root = make_test_ram_root(self)
+        ctl_bin, ctl_log = make_fake_systemctl(self.root)
+        camp, lib = self._build_fake_16t_campaign(
+            self.root / "campaign/data/results",
+            profile_quiet_cell={
+                "ram_root": str(ram_root),
+                "max_bytes": 10 * 1024 * 1024,
+                "user_units": ["kache.service", "docker.service"],
+            },
+        )
+        prof_yaml = self.root / "outer-pub-report-fail.yaml"
+        suite_path = camp / "benchmarks/suites/tiny.yaml"
+        suite_doc = yaml.safe_load(suite_path.read_text())
+        suite_doc["invalidated_by"] = ["src/**"]
+        suite_doc["stale_after"] = 10
+        suite_path.write_text(yaml.safe_dump(suite_doc, sort_keys=False))
+        subprocess.run(["git", "-C", str(camp), "add", "benchmarks/suites/tiny.yaml"], check=True)
+        subprocess.run(["git", "-C", str(camp), "commit", "-q", "-m", "add invalidated_by"], check=True)
+        prof_yaml.write_text(yaml.safe_dump({
+            "name": "evo2-fake-16c",
+            "cpu": "Fake Zen5 16C",
+            "logical_cpus": 16,
+            "quiet_cell": {
+                "ram_root": str(ram_root),
+                "max_bytes": 10 * 1024 * 1024,
+                "user_units": ["kache.service", "docker.service"],
+            },
+        }))
+        runner_py = self.root / "run_record_pub_report_fail.py"
+        runner_py.write_text(
+            "import pathlib, subprocess, sys\n"
+            "from unittest import mock\n"
+            "from campaign_toolkit import frequency, record_run\n"
+            "camp, lib = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])\n"
+            "def _run_pinned(args, *, sampler, env, **kwargs):\n"
+            "    result = subprocess.run(args, env=env, **kwargs)\n"
+            "    if sampler is not None and result.returncode == 0:\n"
+            "        sampler._pin_thread()\n"
+            "        sampler.take()\n"
+            "    return result\n"
+            "with mock.patch.object(record_run, 'online_cpus', return_value=set(range(16))), \\\n"
+            "     mock.patch.object(record_run, 'l3_domain', side_effect=lambda c: set(range(8)) if c < 8 else set(range(8, 16))), \\\n"
+            "     mock.patch.object(record_run, 'require_boost_disabled', return_value=None), \\\n"
+            "     mock.patch.object(record_run, 'require_commits_on_remote', return_value=None), \\\n"
+            "     mock.patch.object(frequency, 'run_pinned', side_effect=_run_pinned):\n"
+            "    rc = record_run.main(['evo2-fake-16c', 'tiny', '--checkout', str(lib), '--label', 'repfail'], root=camp)\n"
+            "# Break the saved CSV after record_run succeeds so bench_ram.sh's final report_run fails.\n"
+            "for csv_file in (camp / 'data/results/evo2-fake-16c/tiny').rglob('run*.csv'):\n"
+            "    csv_file.unlink()\n"
+            "sys.exit(rc)\n"
+        )
+        r = subprocess.run(
+            [
+                str(BENCH_RAM_SH),
+                "--profile", str(prof_yaml),
+                "--job-id", "outerrepfail1",
+                "--threads", "16",
+                "--systemctl", str(ctl_bin),
+                "--python", sys.executable,
+                "--",
+                sys.executable, str(runner_py), str(camp), str(lib),
+            ],
+            capture_output=True, text=True,
+            env={**os.environ, "PYTHONPATH": self.pythonpath},
+        )
+        self.assertEqual(r.returncode, run_state.EXIT_MEASURED_NOT_ACCEPTED, r.stdout + r.stderr)
+        self.assertEqual(read_systemctl_log(ctl_log), EXPECTED_STOP_RESTORE_VERIFY)
+        runs = sorted((camp / "data/results/evo2-fake-16c/tiny").iterdir())
+        self.assertEqual(len(runs), 1)
+        run_dir = runs[0]
+        state_file = run_dir / run_state.STATE_FILE
+        self.assertTrue(state_file.is_file(), "failed final report_run must mark STATE")
+        self.assertEqual(state_file.read_text().splitlines()[0], "STATE: measured-not-accepted")
+        state = run_state.read_state(run_dir)
+        self.assertEqual(state["step"], "report_run")
+        self.assertTrue(state["publish"])
+        self.assertEqual(state["suite_id"], "tiny")
+        # The stale pre-restore report.md must not be published when final report_run failed.
+        published = list((camp / "result").rglob("*.md")) if (camp / "result").exists() else []
+        self.assertEqual(published, [], f"stale report was published after report_run failure: {published}")
 
     def test_validate_and_publish_fail_closed_on_incomplete_quiet_cell_and_sidecar(self):
         ram_root = make_test_ram_root(self)
