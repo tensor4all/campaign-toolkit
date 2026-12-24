@@ -31,7 +31,10 @@ _DIST_NAME = "campaign-toolkit"
 def _installed_git_commit(root):
     """The pinned Git commit recorded in PEP 610 `direct_url.json` beside `root`, or None."""
     for dist in importlib.metadata.distributions(path=[str(root)]):
-        name = re.sub(r"[-_.]+", "-", (dist.metadata.get("Name") or "")).lower()
+        meta = dist.metadata
+        if not meta:
+            continue
+        name = re.sub(r"[-_.]+", "-", (meta.get("Name") or "")).lower()
         if name != _DIST_NAME:
             continue
         raw = dist.read_text("direct_url.json")

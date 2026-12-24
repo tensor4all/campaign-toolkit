@@ -201,6 +201,7 @@ def _saved_runs_dir(spec: JobSpec, resolved: dict[str, Any]) -> str | None:
     """Effective results directory to scan for saved ``measured-not-accepted`` runs."""
     return (
         resolved.get("data_dir")
+        or resolved.get("campaign_root")
         or resolved.get("workdir")
         or resolved.get("cwd")
         or spec.workdir

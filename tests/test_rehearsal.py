@@ -8,6 +8,7 @@ grid and the real grid each produce their own evidence, and `validate_run`, `rep
 import contextlib
 import io
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -356,7 +357,7 @@ class RehearsalTest(unittest.TestCase):
                     (tmp_path / "scripts").mkdir()
                     (tmp_path / "scripts" / "record_run.py").write_text(stub_script)
                     log_path = tmp_path / "calls.jsonl"
-                    env = {"PATH": f"{pathlib.Path(sys.executable).parent}:/usr/bin:/bin",
+                    env = {"PATH": f"{pathlib.Path(sys.executable).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                            "CALL_LOG": str(log_path), "FAIL_ARM": fail_arm}
                     proc = REAL_SUBPROCESS_RUN(["bash", "-c", snippet], cwd=str(tmp_path), env=env,
                                                capture_output=True, text=True)
