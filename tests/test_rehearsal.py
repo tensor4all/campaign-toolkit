@@ -275,6 +275,53 @@ class RehearsalTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual([c[1] for c in self.calls if c[0] == "build"], ["openblas"])
 
+    def test_a_large_population_is_not_verified_in_full_for_another_arm(self):
+        self.declare_two_vendor_arms()
+        self.patch(record_run, "PREFLIGHT_FULL_VERIFY_CELLS", 0)
+        code, err = self.record("--vendor", "openblas", "--no-publish")
+        self.assertEqual(code, 0, err)
+        self.assertIn("preflight: full-grid verify of small 1T skipped", err)
+        first_own = self.calls.index(("build", "openblas"))
+        others = [c[2] for c in self.calls[:first_own] if c[0] == "verify"]
+        self.assertEqual(others, [["4"]], "the other arm is verified on the rehearsal's grid only")
+        self.assertIn(["4", "8"], [c[2] for c in self.calls[first_own:] if c[0] == "verify"],
+                      "this arm's own verify stays full")
+
+    def test_the_rehearsal_runs_one_dtype_and_the_order_the_campaign_can_select(self):
+        campaign = self.root / "benchmarks/campaign.yaml"
+        data = yaml.safe_load(campaign.read_text())
+        data["measured"]["order_env"] = "FIXTURE_ORDER"
+        campaign.write_text(yaml.safe_dump(data, sort_keys=False))
+        path = self.root / test_toolkit.SUITE_REL
+        suite = yaml.safe_load(path.read_text())
+        suite["runs"][0].update(dtypes=["f64", "c64"], order=["c", "f"])
+        path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        descriptor.set_root(self.root)
+        seen = []
+
+        def process(args, **kwargs):
+            done = self.process(args, **kwargs)
+            if "--dtype" in args:
+                order = kwargs["env"].get("FIXTURE_ORDER")
+                seen.append((args[args.index("--dtype") + 1], order))
+                if "--csv" in args:
+                    csv_path = pathlib.Path(args[args.index("--csv") + 1])
+                    header, *rows = csv_path.read_text().splitlines()
+                    csv_path.write_text("\n".join([f"{header},order", *(f"{row},{order}" for row in rows)]) + "\n")
+            return done
+
+        with mock.patch.object(subprocess, "run", process):
+            code, err = self.record("--rehearse-only")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(seen), {("f64", "c")})
+
+    def test_an_exact_selection_keeps_one_dtype_of_each_family_in_the_rehearsal(self):
+        cells = [{"regime": "r", "family": family, "dtype": dtype, "order": order, "shape": "4", "threads": 1}
+                 for family, dtypes in (("a", ("f64", "c64")), ("b", ("c64",)))
+                 for dtype in dtypes for order in ("c", "f")]
+        kept = {(c["family"], c["dtype"], c["order"]) for c in record_run.rehearsal_cells(cells)}
+        self.assertEqual(kept, {("a", "f64", "c"), ("a", "f64", "f"), ("b", "c64", "c"), ("b", "c64", "f")})
+
     def test_a_later_arm_disagreeing_across_implementations_leaves_no_arm_timed(self):
         reference = self.root / "reference"
         reference.mkdir()
