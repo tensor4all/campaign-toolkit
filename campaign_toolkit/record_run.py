@@ -2703,6 +2703,16 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         with open(os.environ["CAMPAIGN_QUIET_RUN_DIRS_FILE"], "a") as handle:
             publish_flag = "1" if (defer_outer_publish and want_publish) else "0"
             handle.write(f"{d.root}\t{dest_run_dir}\t{publish_flag}\n")
+
+    def finish(code):
+        # This arm's own status, for the outer wrapper: the job's status may be another arm's.
+        registry = os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE")
+        if quiet_session is not None and registry:
+            with open(f"{registry}.rc", "a") as handle:
+                handle.write(f"{dest_run_dir}\t{code}\n")
+        lock.close()
+        return code
+
     if rehearsing:
         problems = ([p for p in run_state.publication_problems(manifest) if "allocation" in p])
         try:
@@ -2722,15 +2732,12 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         if not run_state.timing_complete(manifest):
             # A hole in the grid: not a complete measurement, so no state that would block a retry.
             print(run_state.incomplete_message(run_dir, manifest, exc.step, exc.error), file=sys.stderr)
-            lock.close()
-            return 1
+            return finish(1)
         run_state.write_state(run_dir, run_state.state_record(manifest, publish=want_publish, step=exc.step,
                                                              error=exc.error))
         print(run_state.not_accepted_message(run_dir, d.root, exc.step, exc.error), file=sys.stderr)
-        lock.close()
-        return run_state.EXIT_MEASURED_NOT_ACCEPTED
-    lock.close()
-    return 0
+        return finish(run_state.EXIT_MEASURED_NOT_ACCEPTED)
+    return finish(0)
 
 
 if __name__ == "__main__":

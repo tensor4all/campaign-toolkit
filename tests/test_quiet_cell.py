@@ -3345,7 +3345,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         published = list((camp / "result").rglob("*.md"))
         self.assertTrue(published, "deferred outer publish did not write published report")
 
-    def _bench_ram_with_failing_final_report(self, label, after_record):
+    def _bench_ram_with_failing_final_report(self, label, after_record, break_report=True):
         """bench_ram.sh around a recording whose final report_run fails; `after_record` edits the runs first."""
         ram_root = make_test_ram_root(self)
         ctl_bin, ctl_log = make_fake_systemctl(self.root)
@@ -3394,10 +3394,10 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
             "     mock.patch.object(frequency, 'run_pinned', side_effect=_run_pinned):\n"
             "    rc = record_run.main(['evo2-fake-16c', 'tiny', '--checkout', str(lib), '--label', '" + label + "'], root=camp)\n"
             + after_record +
-            "# Break the saved CSV after record_run succeeds so bench_ram.sh's final report_run fails.\n"
-            "for csv_file in (camp / 'data/results/evo2-fake-16c/tiny').rglob('run*.csv'):\n"
-            "    csv_file.unlink()\n"
-            "sys.exit(rc)\n"
+            ("# Break the saved CSV after record_run succeeds so bench_ram.sh's final report_run fails.\n"
+               "for csv_file in (camp / 'data/results/evo2-fake-16c/tiny').rglob('run*.csv'):\n"
+               "    csv_file.unlink()\n" if break_report else "sys.exit(1)\n")
+            + "sys.exit(rc)\n"
         )
         r = subprocess.run(
             [
@@ -3444,6 +3444,31 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
         # The stale pre-restore report.md must not be published when final report_run failed.
         published = list((camp / "result").rglob("*.md")) if (camp / "result").exists() else []
         self.assertEqual(published, [], f"stale report was published after report_run failure: {published}")
+
+    def test_bench_ram_finalizes_a_completed_arm_although_a_later_arm_fails(self):
+        # Arm "arma" completes; the command then records arm "armb", which fails, and exits nonzero.
+        r, _, camp = self._bench_ram_with_failing_final_report("arma", (
+            "assert rc == 0, rc\n"
+            "with mock.patch.object(record_run, 'online_cpus', return_value=set(range(16))), \\\n"
+            "     mock.patch.object(record_run, 'require_boost_disabled', return_value=None), \\\n"
+            "     mock.patch.object(record_run, 'require_commits_on_remote', return_value=None), \\\n"
+            "     mock.patch.object(record_run, 'build', side_effect=SystemExit('arm b build failed')):\n"
+            "    record_run.main(['evo2-fake-16c', 'tiny', '--checkout', str(lib), '--label', 'armb'], root=camp)\n"),
+            break_report=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("arm b build failed", r.stderr)
+        (run_dir,) = (camp / "data/results/evo2-fake-16c/tiny").glob("*-arma")
+        manifest = yaml.safe_load((run_dir / "run.yaml").read_text())
+        self.assertTrue(manifest["quiet_cell"]["accepted"], r.stderr)
+        self.assertEqual(manifest["quiet_cell"]["cell_outcome"], "accepted")
+        self.assertFalse((run_dir / run_state.STATE_FILE).exists())
+        self.assertTrue(list((camp / "result").rglob("*.md")), "the completed arm was not published")
+
+    def test_bench_ram_keeps_the_state_of_a_refused_arm_although_a_later_arm_fails(self):
+        r, _, camp = self._bench_ram_with_failing_final_report("arma", "rc = 1  # a later arm failed\n")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        (run_dir,) = (camp / "data/results/evo2-fake-16c/tiny").iterdir()
+        self.assertEqual(run_state.read_state(run_dir)["step"], "report_run")
 
     def test_validate_and_publish_fail_closed_on_incomplete_quiet_cell_and_sidecar(self):
         ram_root = make_test_ram_root(self)

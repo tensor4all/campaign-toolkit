@@ -662,6 +662,13 @@ if summary is not None:
 ' "$STAGE_OUT" 2>/dev/null || true)
 
 REGISTERED_RUN_DIRS=()
+# Each recorder's own exit status, by run directory: one arm's failure says nothing about another.
+declare -A RUN_DIR_RCS=()
+if [[ "$QUIET_SERVICES" -eq 1 && -s "$RUN_DIRS_FILE.rc" ]]; then
+    while IFS=$'\t' read -r rc_dir rc_value; do
+        [[ -n "$rc_dir" && "$rc_value" =~ ^[0-9]+$ ]] && RUN_DIR_RCS["$rc_dir"]=$rc_value
+    done < "$RUN_DIRS_FILE.rc"
+fi
 if [[ "$QUIET_SERVICES" -eq 1 && -s "$RUN_DIRS_FILE" ]]; then
     while IFS= read -r line; do
         [[ -n "$line" ]] && REGISTERED_RUN_DIRS+=("$line")
@@ -694,8 +701,19 @@ if [[ "$QUIET_SERVICES" -eq 1 && ${#REGISTERED_RUN_DIRS[@]} -gt 0 ]]; then
             want_publish="0"
         fi
         [[ -n "$rdir" && -d "$rdir" ]] || continue
+        # A run that reported no status of its own takes the command's (fail closed).
+        arm_rc=${RUN_DIR_RCS["$rdir"]:-$cmd_rc}
+        [[ "$arm_rc" -ne 79 ]] || arm_rc=0  # measured, not accepted: the measurement is complete
+        arm_outcome="accepted"
+        if [[ "$arm_rc" -gt 128 ]]; then
+            arm_outcome="killed"
+        elif [[ "$arm_rc" -eq 74 || "$arm_rc" -eq 75 ]]; then
+            arm_outcome="refused"
+        elif [[ "$arm_rc" -ne 0 ]]; then
+            arm_outcome="failed"
+        fi
         finalize_rc=0
-        "$PYTHON_BIN" - "$rdir" "$services_json" "$croot" "$STAGE_CLEANED" "$RESTORED_OK" "$cmd_rc" "$cell_outcome" "${want_publish:-0}" "$budget_rc" "$TOOLKIT_ROOT" <<'PY' || finalize_rc=$?
+        "$PYTHON_BIN" - "$rdir" "$services_json" "$croot" "$STAGE_CLEANED" "$RESTORED_OK" "$arm_rc" "$arm_outcome" "${want_publish:-0}" "$budget_rc" "$TOOLKIT_ROOT" <<'PY' || finalize_rc=$?
 import json, os, pathlib, subprocess, sys
 import yaml
 run_dir = pathlib.Path(sys.argv[1])
@@ -811,7 +829,7 @@ PY
         elif [[ "$finalize_rc" -ne 0 ]]; then
             exit "$finalize_rc"
         fi
-        if [[ -n "$croot" && "${want_publish:-0}" == "1" && "$ACCEPTED" -eq 1 && "$RESTORED_OK" -eq 1 && "$STAGE_CLEANED" -eq 1 && ! -e "$rdir/STATE" ]]; then
+        if [[ -n "$croot" && "${want_publish:-0}" == "1" && "$arm_rc" -eq 0 && "$budget_rc" -eq 0 && "$RESTORED_OK" -eq 1 && "$STAGE_CLEANED" -eq 1 && ! -e "$rdir/STATE" ]]; then
             if ! CAMPAIGN_ROOT="$croot" PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TOOLKIT_ROOT" "$PYTHON_BIN" -m campaign_toolkit.publish_report "$rdir"; then
                 state_rc=0
                 CAMPAIGN_ROOT="$croot" PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TOOLKIT_ROOT" "$PYTHON_BIN" -m campaign_toolkit.run_state "$rdir" publish_report \
