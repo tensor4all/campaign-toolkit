@@ -35,13 +35,14 @@ the vendor and collector arms the suite declares (for a collector invocation: al
 so that it never builds the measured binary); a job that records fewer, or records a collector before
 the vendor arms, names them with `--job-arms mkl,aocl`. The preflight repeats in every arm's invocation.
 
-To check the arms without timing anything:
+A job therefore records its arms directly, one invocation per arm:
 
 ```bash
-set -e
-for arm in mkl aocl; do python3 scripts/record_run.py <profile> <suite> --vendor "$arm" --rehearse-only || exit; done
 for arm in mkl aocl; do python3 scripts/record_run.py <profile> <suite> --vendor "$arm" || exit; done
 ```
+
+`--rehearse-only` is optional: it checks the one arm it names, without timing or recording anything,
+for example `python3 scripts/record_run.py <profile> <suite> --vendor mkl --rehearse-only`.
 
 **Measured, not accepted.** When the timing is complete and `validate_run`, `report_run` or the
 publication refuses the run, the recorder writes `<run_dir>/STATE`

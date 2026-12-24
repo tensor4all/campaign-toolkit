@@ -1477,8 +1477,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                     help='stop configured user units during measurement and restore/verify '
                          'on exit (auto: when 16T is measured and quiet-cell or --bench-ram is enabled)')
     ap.add_argument('--rehearse-only', action='store_true',
-                    help='build, rehearse and exit without timing or recording anything; a job with several '
-                         'arms runs this for every arm before it records the first one')
+                    help='check this arm only and exit without timing or recording anything: build and '
+                         'rehearsal, plus the full-grid verify and cross-implementation comparison when the '
+                         'suite declares verify.arms. Not needed before a recording, which preflights the '
+                         "job's other selected arms itself (see --job-arms)")
     ap.add_argument('--job-arms', default=None,
                     help='comma separated: the vendor and collector arms this job records. Every one of them '
                          'is preflighted before the first timed cell (default: all the suite declares; '
