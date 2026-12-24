@@ -39,7 +39,13 @@ the vendor and collector arms the suite declares (for a collector invocation: al
 so that it never builds the measured binary); a job that records fewer, or records a collector before
 the vendor arms, names them with `--job-arms mkl,aocl`. The preflight repeats in every arm's invocation.
 The reduced preflight has not been shown to meet #186's wall-time target on a representative pinned
-multi-arm job. Include the repeated checks and each arm's own rehearsal when measuring that cost.
+multi-arm job. For a budget check, retain the logs from every invocation of the same job on the
+pinned host, with the normal idle and observer guards enabled. Sum each invocation's
+`preflight: … other arm(s) took … in total` and its own `rehearsal passed in …` duration (the latter
+also appears in the arm's `run.yaml`). The other-arm subtotal already includes the nested
+rehearsals; do not add those a second time. Compare the job total against the larger of two minutes
+and 2% of the planned measurement time (14.4 minutes for a 12-hour job). Fixture timings and
+shared-host measurements with relaxed guards do not establish compliance.
 
 A job therefore records its arms directly, one invocation per arm, with the same job arm list:
 
