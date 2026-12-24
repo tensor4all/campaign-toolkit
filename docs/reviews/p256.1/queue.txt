@@ -1,0 +1,4 @@
+2026-12-25T08:23:51+09:00
+     JOBID  PARTITION        STATE          SUBMIT_TIME           START_TIME         TIME   TIME_LIMIT NODELIST(REASON)
+      2933       perf      PENDING  2026-12-25T08:15:14  2026-12-25T09:28:47         0:00        30:00 (Resources)
+      2936       perf      PENDING  2026-12-25T08:21:25  2026-12-25T09:58:00         0:00        30:00 (Priority)
