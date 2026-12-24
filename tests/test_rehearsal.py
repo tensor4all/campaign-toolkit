@@ -51,6 +51,10 @@ class RehearsalTest(unittest.TestCase):
         self.patch(record_run, "protocol_script", mock.Mock(return_value=descriptor.current().profiles_file))
         self.patch(record_run, "vendor_identity", mock.Mock(return_value={"vendor.name": "openblas"}))
         self.patch(record_run, "host_info", mock.Mock(return_value=self.original["host"]))
+        # The allocation check reads the host's NUMA nodes: fixed to a fat node's (CPU k on node k mod 4),
+        # or a test host with fewer CPUs than the declared row refuses it.
+        self.patch(record_run.hostinfo, "numa_layout", mock.Mock(return_value={
+            "nodes": 4, "cpulists": {str(n): ",".join(map(str, range(n, 128, 4))) for n in range(4)}}))
         self.patch(subprocess, "run", self.process)
         self.patch(descriptor, "run_module", self.child)
 
