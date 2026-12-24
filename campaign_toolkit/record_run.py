@@ -1308,7 +1308,30 @@ def rehearsal_cells(selected):
     return [c for c in selected if c["shape"] == smallest[(c["regime"], str(c["threads"]))]]
 
 
-def rehearse(argv, root, pin, cross_verification=None):
+def measuring_toolkit_commit():
+    """The toolkit revision a recording names as the one that measured it."""
+    return run_state.toolkit_commit()
+
+
+def preflight_arms(argv, root, arms):
+    """Preflight every other arm of the job before this invocation times anything (#186).
+
+    One binary links one library, so each arm is recorded by its own invocation; without this, a
+    later arm's defect is found only after the earlier arms have been timed. Each arm is built,
+    verified on its full grid, compared across implementations and rehearsed, in a scratch
+    directory. It runs before this arm's own build, which therefore is the last one.
+    """
+    for name in arms:
+        print(f"preflight: arm {name!r} of this job, before any cell is timed", file=sys.stderr)
+        try:
+            with contextlib.ExitStack() as stack:
+                _main(argv=argv, root=root, stack=stack, ram_active=[False], preflight=name)
+        except (SystemExit, Exception) as exc:
+            sys.exit(f"ERROR: preflight of arm {name!r} failed; no cell was timed (a job that does not "
+                     f"record this arm names the arms it records with --job-arms):\n{exc}")
+
+
+def rehearse(argv, root, pin, cross_verification=None, preflight=None):
     """Run the whole recording path once, small and short, before anything is timed (#186).
 
     Every thread row and population of this invocation at its smallest shape goes through the same
@@ -1325,7 +1348,8 @@ def rehearse(argv, root, pin, cross_verification=None):
     started = time.monotonic()
     try:
         with contextlib.ExitStack() as stack:
-            _main(argv=argv, root=root, stack=stack, ram_active=[False], rehearsal=context)
+            _main(argv=argv, root=root, stack=stack, ram_active=[False], rehearsal=context,
+                  preflight=preflight)
     except (SystemExit, Exception) as exc:
         sys.exit(f"ERROR: rehearsal failed at step '{context['step']}' after "
                  f"{time.monotonic() - started:.1f} s; no cell was timed (scratch kept in {scratch}):\n{exc}")
@@ -1349,8 +1373,12 @@ def main(argv=None, root=None):
             raise
 
 
-def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
-    """One recording; with `rehearsal` (see `rehearse`), the same path narrowed and in a scratch dir."""
+def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, preflight=None):
+    """One recording; with `rehearsal` (see `rehearse`), the same path narrowed and in a scratch dir.
+
+    `preflight` names another arm of the same job (see `preflight_arms`): this command line for that
+    arm, stopping before the first timed cell.
+    """
     rehearsing = rehearsal is not None
     if root is not None:
         descriptor.set_root(root)
@@ -1428,6 +1456,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
     ap.add_argument('--rehearse-only', action='store_true',
                     help='build, rehearse and exit without timing or recording anything; a job with several '
                          'arms runs this for every arm before it records the first one')
+    ap.add_argument('--job-arms', default=None,
+                    help='comma separated: the vendor and collector arms this job records. Every one of them '
+                         'is preflighted before the first timed cell (default: all the suite declares; '
+                         'for a collector arm, all its collectors)')
     args = ap.parse_args(argv)
     if args.pre_release and not args.no_publish:
         ap.error('--pre-release requires --no-publish; pre-release runs cannot be published')
@@ -1443,6 +1475,9 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
     spec = suite["runs"][0]
     arms = vendor_engines(spec["engines"])
     collectors = collector_engines(spec["engines"])
+    if preflight is not None:
+        args.vendor, args.collector = (None, preflight) if preflight in collectors else (preflight, None)
+        args.engines, args.rehearse_only = None, True  # `--engines` names one arm's rows
     if args.vendor and args.collector:
         sys.exit("ERROR: --vendor and --collector are mutually exclusive; an external collector is "
                  "recorded as its own arm")
@@ -1486,6 +1521,20 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
             sys.exit(f"ERROR: --vendor {arm!r} is not one of the arms this suite declares ({arms})")
         if arm is not None and arm not in d.vendor_providers:
             sys.exit(f"ERROR: unknown vendor arm {arm!r}; this campaign knows {list(d.vendor_providers)}")
+    declared_arms = list(dict.fromkeys([*arms, *collectors]))
+    # A collector arm never builds the measured binary, so by default it preflights only collectors.
+    default_arms = list(collectors) if collector_name is not None else declared_arms
+    job_arms = args.job_arms.split(",") if args.job_arms else default_arms
+    unknown_arms = [name for name in job_arms if name not in declared_arms]
+    if unknown_arms:
+        sys.exit(f"ERROR: --job-arms names {unknown_arms}, which this suite does not declare "
+                 f"({declared_arms})")
+    # The measuring revision is taken now: a run that cannot name it could never be accepted later.
+    measuring_commit = measuring_toolkit_commit()
+    if not measuring_commit:
+        sys.exit("ERROR: recording requires campaign-toolkit from a Git checkout or a pinned Git "
+                 "installation (direct_url.json vcs_info.commit_id), so the run can name the toolkit "
+                 "that measured it; nothing was built or timed")
     # What this arm is declared to measure: a suite may narrow one arm to some families.
     declared = populations(suite, collector_name or arm)
     # The profile's own budgets when the suite scopes some to it (`profile_threads`).
@@ -1658,7 +1707,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
     manage_services = False if outer_services else (
         svc_mode == "always" or (svc_mode == "auto" and quiet_cell.includes_16t(threads))
     )
-    if rehearsing:
+    if rehearsing or args.rehearse_only:
         # A rehearsal stages nothing in RAM and leaves the services to the real run.
         use_bench_ram = manage_services = outer_services = False
     use_quiet_session = use_bench_ram or manage_services or outer_services
@@ -1688,7 +1737,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
     # Before the lock, the build and any timing: every source commit the manifest will record has
     # to be one CI can fetch. The harness's own outputs are committed afterwards, which is fine;
     # what is checked is the source commit.
-    if rehearsing:
+    if rehearsing or preflight:
         pass  # the invocation being rehearsed has already asked the remotes
     elif not args.allow_local_commits:
         remote_sources = [('library', pathlib.Path(args.checkout), 'library'),
@@ -1705,17 +1754,21 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
     # One measurement at a time, and no build while a measurement runs. Taken
     # before the build and held for the whole run.
     # A rehearsal runs inside the invocation that already holds the lock.
-    lock_path = pathlib.Path(os.devnull) if rehearsing else d.root / "target/campaign.lock"
+    nested = rehearsing or preflight is not None
+    lock_path = pathlib.Path(os.devnull) if nested else d.root / "target/campaign.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock = open(lock_path, "w")
     if stack is not None:
         stack.callback(lock.close)
     try:
-        if not rehearsing:
+        if not nested:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         sys.exit("ERROR: another campaign run holds target/campaign.lock; "
                  "the campaign is one measurement at a time")
+
+    if not rehearsing and not args.rehearse_only:
+        preflight_arms(argv, root, [name for name in job_arms if name != (collector_name or arm)])
 
     checkout = pathlib.Path(args.checkout)
     upstream = pathlib.Path(args.upstream) if d.has_upstream else None
@@ -1742,13 +1795,22 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
             "measured_path": pin[up_env["dir"]],
         }
 
-    if args.rehearse_only and not rehearsing:
+    # A preflight (another arm of the job, or `--rehearse-only` on a cross-checked suite) also runs
+    # the full-grid verify and the cross-arm comparison: a narrowed rehearsal cannot see those.
+    check_only = args.rehearse_only and not rehearsing
+    if check_only and preflight is None and verify_arm_plan is None:
         rehearse(argv, root, pin)
         return 0
 
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     name = f"{stamp}-{args.label}" if args.label else stamp
-    dest_run_dir = rehearsal["run_dir"] if rehearsing else d.data_dir / args.profile / args.suite_id / name
+    if rehearsing:
+        dest_run_dir = rehearsal["run_dir"]
+    elif check_only:
+        (d.root / "target").mkdir(parents=True, exist_ok=True)
+        dest_run_dir = pathlib.Path(tempfile.mkdtemp(prefix="preflight-", dir=d.root / "target"))
+    else:
+        dest_run_dir = d.data_dir / args.profile / args.suite_id / name
     quiet_session = None
     if use_quiet_session:
         own_stage_root = not bool(os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE"))
@@ -2072,9 +2134,13 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
     if rehearsing:
         rehearsal["step"] = "timing"
     else:
-        duration = rehearse(argv, root, pin, cross_verification)
+        duration = rehearse(argv, root, pin, cross_verification, preflight=preflight)
+        if check_only:
+            shutil.rmtree(dest_run_dir)
+            lock.close()
+            return 0
         if duration is not None:
-            rehearsal_record = {"toolkit_commit": run_state.toolkit_commit(), "suite_id": args.suite_id,
+            rehearsal_record = {"toolkit_commit": measuring_commit, "suite_id": args.suite_id,
                                 "arm": collector_name or arm, "profile": args.profile, "rows": list(threads),
                                 "duration_seconds": duration}
 
@@ -2512,6 +2578,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
         "suite_sha256": hashlib.sha256(d.suite_path(args.suite_id).read_bytes()).hexdigest(),
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
         "command": " ".join(sys.argv),
+        "measured_toolkit_commit": measuring_commit,
         **({"rehearsal": rehearsal_record} if rehearsal_record else {}),
         "library": {
             "url": d.measured["url"],
@@ -2652,6 +2719,11 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None):
         run_state.accept_artifacts(run_dir, d.root, publish=publish, pre_release=args.pre_release,
                                    problems=run_state.publication_problems(manifest, outer_services=outer_services))
     except run_state.NotAccepted as exc:
+        if not run_state.timing_complete(manifest):
+            # A hole in the grid: not a complete measurement, so no state that would block a retry.
+            print(run_state.incomplete_message(run_dir, manifest, exc.step, exc.error), file=sys.stderr)
+            lock.close()
+            return 1
         run_state.write_state(run_dir, run_state.state_record(manifest, publish=want_publish, step=exc.step,
                                                              error=exc.error))
         print(run_state.not_accepted_message(run_dir, d.root, exc.step, exc.error), file=sys.stderr)

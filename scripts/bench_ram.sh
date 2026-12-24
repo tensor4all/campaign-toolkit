@@ -750,6 +750,10 @@ def finalize(rec, source):
 
 def mark_not_accepted(manifest, step, error):
     from campaign_toolkit import run_state
+    if not run_state.timing_complete(manifest):
+        # A hole in the grid is not a complete measurement: refused (78), never marked.
+        print(run_state.incomplete_message(run_dir, manifest, step, error), file=sys.stderr)
+        sys.exit(78)
     record = run_state.state_record(manifest, publish=want_publish, step=step, error=error)
     run_state.write_state(run_dir, record)
     print(run_state.not_accepted_message(run_dir, croot or os.getcwd(), step, error), file=sys.stderr)
@@ -798,17 +802,25 @@ if mpath.is_file():
                 mark_not_accepted(manifest, "publication", "\n".join(problems))
             sys.exit(79)
 PY
-        if [[ "$finalize_rc" -eq 79 ]]; then
-            PUBLISH_RC=79
+        if [[ "$finalize_rc" -eq 78 ]]; then
+            PUBLISH_RC=1
+            continue
+        elif [[ "$finalize_rc" -eq 79 ]]; then
+            [[ "$PUBLISH_RC" -eq 1 ]] || PUBLISH_RC=79
             continue
         elif [[ "$finalize_rc" -ne 0 ]]; then
             exit "$finalize_rc"
         fi
         if [[ -n "$croot" && "${want_publish:-0}" == "1" && "$ACCEPTED" -eq 1 && "$RESTORED_OK" -eq 1 && "$STAGE_CLEANED" -eq 1 && ! -e "$rdir/STATE" ]]; then
             if ! CAMPAIGN_ROOT="$croot" PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TOOLKIT_ROOT" "$PYTHON_BIN" -m campaign_toolkit.publish_report "$rdir"; then
-                PUBLISH_RC=79
+                state_rc=0
                 CAMPAIGN_ROOT="$croot" PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TOOLKIT_ROOT" "$PYTHON_BIN" -m campaign_toolkit.run_state "$rdir" publish_report \
-                    "the deferred publication failed; see the job log" || true
+                    "the deferred publication failed; see the job log" || state_rc=$?
+                if [[ "$state_rc" -eq 79 && "$PUBLISH_RC" -ne 1 ]]; then
+                    PUBLISH_RC=79
+                else
+                    PUBLISH_RC=1
+                fi
             fi
         fi
     done

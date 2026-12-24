@@ -27,6 +27,7 @@ from campaign_toolkit import (
 from tests import test_submit, test_toolkit
 
 REAL_REHEARSE = record_run.rehearse
+REAL_MEASURING_COMMIT = record_run.measuring_toolkit_commit
 REAL_SUBPROCESS_RUN = subprocess.run
 
 # ohtaka job 3257241: the declared 16T row and the same CPUs as the measured process reported them.
@@ -39,7 +40,11 @@ class RehearsalTest(unittest.TestCase):
 
     def setUp(self):
         test_toolkit.FixtureCampaignTest.setUp(self)
+        # macOS spells its temporary directory /var/... and resolves it to /private/var/...
+        self.root, self.checkout = self.root.resolve(), self.checkout.resolve()
+        descriptor.set_root(self.root)
         self.patch(record_run, "rehearse", REAL_REHEARSE)
+        self.patch(record_run, "measuring_toolkit_commit", REAL_MEASURING_COMMIT)
         self.original = yaml.safe_load((self.root / test_toolkit.RUN_A_REL / "run.yaml").read_text())
         self.calls = []  # ("verify", threads, shapes) and ("run", is_rehearsal, threads, shapes)
         pin = {"FIXTURE_REV": self.original["library"]["commit"], "FIXTURE_DIRTY": "false",
@@ -290,7 +295,8 @@ class RehearsalTest(unittest.TestCase):
 
     def _prepare_local_submit_fixture(self):
         (self.root / "bin").mkdir(exist_ok=True)
-        shutil.copy2("/bin/true", self.root / "bin" / "bench")
+        # `true` is /usr/bin/true on macOS; `copy`, not `copy2`: its protected file flags cannot be copied.
+        shutil.copy(shutil.which("true"), self.root / "bin" / "bench")
         for base in (self.root, self.checkout):
             pinned = base / "benchmarks" / "scripts" / "pinned.sh"
             pinned.parent.mkdir(parents=True, exist_ok=True)

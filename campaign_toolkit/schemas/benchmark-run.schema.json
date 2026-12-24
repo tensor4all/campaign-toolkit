@@ -1106,6 +1106,7 @@
       "minItems": 1,
       "uniqueItems": true
     },
+    "measured_toolkit_commit": { "type": "string", "pattern": "^[0-9a-fA-F]{7,40}$" },
     "rehearsal": {
       "description": "The rehearsal that passed before the first timed cell: the whole recording path on every thread row at its smallest shape (#186). Absent from manifests recorded before it existed.",
       "type": "object",

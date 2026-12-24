@@ -30,17 +30,28 @@ def accept(run_dir):
             file=sys.stderr,
         )
         return 1
+    measured_commit = (state or {}).get("toolkit_commit") or run_state.measured_toolkit_commit(manifest)
+    if not measured_commit:
+        print(
+            f"ERROR: {run_dir} records no measuring toolkit commit (it was recorded from an install "
+            "without Git revision metadata, or by an older toolkit), so acceptance.json cannot name "
+            "measured_toolkit_commit; nothing was changed and the measurement is kept",
+            file=sys.stderr,
+        )
+        return 1
     # A run with no state file was not refused by this toolkit (or predates the state): publication
     # is attempted, and `publish_report` refuses what may never be published.
     publish = state["publish"] if state else not manifest.get("pre_release")
-    toolkits = {"measured_toolkit_commit": (state or {}).get("toolkit_commit")
-                or run_state.measured_toolkit_commit(manifest),
+    toolkits = {"measured_toolkit_commit": measured_commit,
                 "accepting_toolkit_commit": accepting_commit}
     try:
         run_state.accept_artifacts(run_dir, d.root, publish=publish,
                                    pre_release=bool(manifest.get("pre_release")),
                                    problems=run_state.publication_problems(manifest))
     except run_state.NotAccepted as exc:
+        if not run_state.timing_complete(manifest):
+            print(run_state.incomplete_message(run_dir, manifest, exc.step, exc.error), file=sys.stderr)
+            return 1
         record = run_state.state_record(manifest, publish=publish, step=exc.step, error=exc.error)
         record.update(toolkit_commit=toolkits["measured_toolkit_commit"],
                       accepting_toolkit_commit=toolkits["accepting_toolkit_commit"])

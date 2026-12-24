@@ -110,8 +110,21 @@ def state_record(manifest, *, publish, step, error):
     }
 
 
+def timing_complete(manifest):
+    """Whether every timing cell produced its measurement; only then can a run be `STATE` marked."""
+    return not manifest.get("failed_cells")
+
+
+def incomplete_message(run_dir, manifest, step, error):
+    cells = ", ".join(record["cell"] for record in manifest["failed_cells"])
+    return (f"ERROR: the measurement is incomplete (failed timing cell(s): {cells}) and the run was refused "
+            f"at step '{step}':\n{error}\nIts artifacts are kept in {run_dir}; it is not marked "
+            f"{MEASURED_NOT_ACCEPTED}.")
+
+
 def measured_toolkit_commit(manifest):
-    return ((manifest.get("toolkit") or {}).get("commit")
+    return (manifest.get("measured_toolkit_commit")
+            or (manifest.get("toolkit") or {}).get("commit")
             or (manifest.get("rehearsal") or {}).get("toolkit_commit"))
 
 
@@ -198,6 +211,9 @@ def main(argv=None):
     ap.add_argument("error")
     args = ap.parse_args(argv)
     manifest = yaml.safe_load((pathlib.Path(args.run_dir) / "run.yaml").read_text())
+    if not timing_complete(manifest):
+        print(incomplete_message(args.run_dir, manifest, args.step, args.error), file=sys.stderr)
+        return 1
     write_state(args.run_dir, state_record(manifest, publish=not args.no_publish, step=args.step, error=args.error))
     print(not_accepted_message(args.run_dir, os.environ.get("CAMPAIGN_ROOT") or os.getcwd(), args.step, args.error),
           file=sys.stderr)
