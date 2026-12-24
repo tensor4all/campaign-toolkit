@@ -358,7 +358,10 @@ class RehearsalTest(unittest.TestCase):
             (run,) = self.runs()
             self.assertEqual(len(yaml.safe_load((run / "run.yaml").read_text())["failed_cells"]), 1)
             self.assertFalse((run / "STATE").exists())
-            self.assertEqual(self.dry_run("--suite", "fixture-kernels")[0], 0, "a retry is not blocked")
+            self.assertEqual(self.dry_run("--suite", "fixture-kernels", "--threads", "2")[0], 0,
+                             "a retry of the failed row is not blocked")
+            self.assertEqual(self.dry_run("--suite", "fixture-kernels", "--threads", "1")[0], 1,
+                             "the row that was measured is")
             # Neither a later acceptance nor bench_ram.sh's marking turns it into a complete one.
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(accept_run.main([str(run)], root=self.root), 1)
@@ -389,9 +392,19 @@ class RehearsalTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
         record_run.build.assert_not_called()
 
+    def age_fixture_runs(self):
+        """Move the campaign's two committed runs to another revision, so only this test's runs repeat."""
+        for rel in (test_toolkit.RUN_A_REL, test_toolkit.RUN_B_REL):
+            path = self.root / rel / "run.yaml"
+            manifest = yaml.safe_load(path.read_text())
+            manifest["library"]["commit"] = "f" * 40
+            path.write_text(yaml.safe_dump(manifest, sort_keys=False))
+
     def dry_run(self, *extra):
         """`campaign-submit --dry-run` with its scan of saved runs really executed on this campaign."""
+        self.age_fixture_runs()
         payload = test_submit.make_resolve_payload({"workdir": str(self.root), "python": sys.executable})
+        payload["library_dir"] = str(self.checkout)
         cluster = test_submit.FakeCluster(resolve_payload=payload)
 
         def ssh(cmd):
@@ -453,7 +466,75 @@ class RehearsalTest(unittest.TestCase):
                           acceptance["published"]), (commit, commit, True))
         pages = list((self.root / "result/fixture-cpu/fixture-kernels").glob("*.md"))
         self.assertTrue(any(f"{run.name}/report.md" in page.read_text() for page in pages))
-        self.assertEqual(self.dry_run("--suite", "fixture-kernels")[0], 0)
+        code, text = self.dry_run("--suite", "fixture-kernels")
+        self.assertEqual(code, 1, text)
+        self.assertNotIn("measured-not-accepted:", text)
+        self.assertIn(f"already measured in {run}", text)
+
+    def test_submit_refuses_a_measured_row_for_the_same_suite_cell_host_and_revision(self):
+        code, err = self.record()
+        self.assertEqual(code, 0, err)
+        (run,) = self.runs()
+        rev = self.original["library"]["commit"]
+        measured = ("--suite", "fixture-kernels", "--cell", "small/mul/8/f64/-/1")
+        line = (f"small/mul/8/f64/-/1T  already measured in {run} (suite fixture-kernels, arm openblas, "
+                f"host fixture-cpu, rev {rev[:12]})")
+
+        out, errors = self.dry_run_streams(*measured)
+        self.assertEqual([row for row in out.splitlines() if row.startswith("[skipped]")], [f"[skipped] {line}"])
+        self.assertIn("nothing is submitted (1 measured row(s) skipped", errors)
+        self.assertNotIn("[would submit]", out)
+
+        code, text = self.dry_run(*measured, "--remeasure", "new kernel")
+        self.assertEqual(code, 0, text)
+        self.assertIn(f"[remeasure] {line}", text)
+        self.assertIn("[would submit]", text)
+
+        for unmeasured in (("--suite", "another-suite"), ("--cell", "small/mul/16/f64/-/1"),
+                           ("--threads", "64"), ("--rev", "0123456789")):
+            suite = () if unmeasured[0] == "--suite" else ("--suite", "fixture-kernels")
+            code, text = self.dry_run(*suite, *unmeasured)
+            self.assertEqual(code, 0, (unmeasured, text))
+            self.assertNotIn("already measured", text)
+        self.assertEqual(self.dry_run(*measured, "--rev", rev[:9])[0], 1)
+        self.assertEqual(self.dry_run(*measured, "--rev", "main")[0], 2)
+
+    def test_accept_run_refuses_while_the_validation_error_is_still_reproduced(self):
+        def broken(path, manifest, errors):
+            errors.append("broken validator")
+
+        run = self._record_not_accepted()
+        rows = {p.name: p.read_bytes() for p in run.glob("*.csv")}
+        with mock.patch.object(validate_run, "check_result_rows", broken):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(accept_run.main([str(run)], root=self.root), 79)
+        state = run_state.read_state(run)
+        self.assertEqual((state["state"], state["step"]), ("measured-not-accepted", "validate_run"))
+        self.assertIn("broken validator", state["error"])
+        self.assertEqual({p.name: p.read_bytes() for p in run.glob("*.csv")}, rows)
+        self.assertFalse((run / "acceptance.json").exists())
+
+    def test_a_statically_linked_openblas_arm_records_its_linkage(self):
+        record_run.vendor_identity.return_value = {"vendor.name": "openblas", "vendor.linkage": "static"}
+        code, err = self.record("--vendor", "openblas", "--job-arms", "openblas")
+        self.assertEqual(code, 0, err)
+        (run,) = self.runs()
+        manifest = yaml.safe_load((run / "run.yaml").read_text())
+        self.assertEqual((manifest["vendor"]["name"], manifest["vendor"]["linkage"]), ("openblas", "static"))
+        self.assertEqual(manifest["rehearsal"]["arm"], "openblas")
+
+    def dry_run_streams(self, *extra):
+        streams = []
+        real = submit.main
+
+        def spy(argv, **kwargs):
+            code = real(argv, **kwargs)
+            streams.extend((kwargs["stdout"].getvalue(), kwargs["stderr"].getvalue()))
+            return code
+
+        with mock.patch.object(submit, "main", spy):
+            self.assertEqual(self.dry_run(*extra)[0], 1)
+        return streams
 
     def _record_not_accepted(self):
         def broken(path, manifest, errors):
@@ -482,6 +563,7 @@ class RehearsalTest(unittest.TestCase):
             done = REAL_SUBPROCESS_RUN(cmd, cwd=str(cwd), capture_output=True, text=True)
             return submit.CommandResult(done.returncode, done.stdout, done.stderr)
 
+        self.age_fixture_runs()
         sbatch_calls = []
 
         def sbatch(cmd):
@@ -620,9 +702,10 @@ class RehearsalTest(unittest.TestCase):
             "--suite", "fixture-kernels", "--threads", "1",
             cwd=self.root.parent,
         )
-        self.assertEqual(code, 0, text)
+        self.assertEqual(code, 1, text)
+        self.assertIn(f"already measured in {run}", text)
         self.assertNotIn("decoy-run", text)
-        self.assertIn("[would submit]", text)
+        self.assertNotIn("[would submit]", text)
 
     def test_accept_run_records_installed_git_revision_and_refuses_untracked_install(self):
         run = self._record_not_accepted()

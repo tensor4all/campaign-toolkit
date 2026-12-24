@@ -77,6 +77,21 @@ writes no `STATE` and does not block a new submission.
 match `--suite`, `--arm` / `--vendor`, `--profile` and `--threads` (an axis not given matches every
 run), and refuses to submit unless `--remeasure "<reason>"` is given.
 
+**Rows that are already measured.** Accepted or not, a saved row blocks a new submission of the same
+suite, cell, host (the `--profile` hardware profile), library revision and vendor arm, under the same
+`--remeasure` override. The refused rows are listed on stdout as `[skipped]`. Name the cells with
+`--cell` (the syntax of `record_run.py --cells`) and `--threads`; the revision is `--rev`, else the
+HEAD of the library checkout on the target, so pass `--rev` when the job checks out another one. An
+axis that is not given or cannot be read matches every row. `campaign-submit` cannot narrow what the
+job script runs: to measure only the other cells, name them both to the job and to `--cell`. Rows of
+a `diagnostic_only` run and of a directory without `run.yaml` (a killed job) are not counted.
+
+**One arm only.** A check of a single arm narrows the job as well, `--vendor mkl --job-arms mkl`;
+narrowing the run alone leaves the other declared arms in the preflight. `run.yaml` keeps the
+`--job-arms` value in `command`. A binary that links its vendor library statically is recorded under
+that one arm, for example `--vendor openblas --job-arms openblas`; `run.yaml` then says
+`vendor.linkage: static`, as read back from the harness.
+
 ## The descriptor
 
 Every campaign-specific value lives in `benchmarks/campaign.yaml` at the campaign

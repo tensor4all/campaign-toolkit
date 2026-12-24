@@ -31,6 +31,12 @@ the target execution host and submits nothing:
    ``--profile``, ``--threads``; an axis that is not given matches every run),
    and refuses unless ``--remeasure "<reason>"`` is given: their numbers are on
    disk, and ``campaign_toolkit.accept_run`` accepts them without a measurement.
+   The same scan refuses, under the same override, a cell that already has a
+   measured row in any saved run (accepted or not) for the same suite, cell,
+   host (hardware profile), library revision and arm. The cells are ``--cell``
+   selectors and ``--threads``; the revision is ``--rev``, else the HEAD of the
+   library checkout on the target. An axis that is not known matches every row.
+   The rows it skips are listed on stdout.
 5. Runs ``campaign_toolkit.link_preflight`` on the target host under the
    resolved environment and prints its output and verdict.
 6. Prints the exact ``sbatch`` line(s) that would be submitted (always carrying
@@ -58,6 +64,8 @@ from typing import Any, Callable, Sequence
 
 import yaml
 
+from . import cells as cell_selector
+
 SHORT_JOB_MAX_SECONDS = 30 * 60  # <= 30m omits --partition (default perf)
 DEFAULT_TIME = "00:30:00"
 DEFAULT_LONG_PARTITION = "bench"
@@ -84,10 +92,11 @@ _ROLE_DISPLAY = {
 class SubmitError(RuntimeError):
     """Raised when dry-run resolution, verification, link preflight, or submission fails."""
 
-    def __init__(self, message: str, *, exit_code: int = 1):
+    def __init__(self, message: str, *, exit_code: int = 1, output: str = ""):
         super().__init__(message)
         self.message = message
         self.exit_code = exit_code
+        self.output = output  # lines for stdout
 
 
 @dataclasses.dataclass(frozen=True)
@@ -159,15 +168,18 @@ class JobSpec:
     suites: tuple[str, ...] = ()
     threads: tuple[int, ...] = ()
     remeasure: str | None = None
+    cells: tuple[str, ...] = ()
+    rev: str | None = None
 
 
-# Executed on the TARGET host: the `STATE` files of runs that were measured and not accepted. It
-# needs neither this package nor a YAML parser there (the first line of `STATE` is the state, the
-# rest JSON).
+# Executed on the TARGET host: the `STATE` files of runs that were measured and not accepted, and
+# the measured rows of every saved run. It does not need this package there; PyYAML (which recorded
+# the runs) is needed only when a `run.yaml` exists. A file it cannot read fails the scan: a row
+# that cannot be checked must not be timed again by accident.
 _REMOTE_SAVED_RUNS_SCRIPT = r"""
 # ctk-saved-runs
-import json, os, sys
-found, seen = [], set()
+import csv, json, os, subprocess, sys
+states, runs, seen = [], [], set()
 for top, dirs, files in os.walk(sys.argv[1], followlinks=True):
     real = os.path.realpath(top)
     if real in seen:
@@ -178,9 +190,36 @@ for top, dirs, files in os.walk(sys.argv[1], followlinks=True):
     if "STATE" in files:
         with open(os.path.join(top, "STATE")) as handle:
             if handle.readline().strip() == "STATE: measured-not-accepted":
-                found.append(dict(json.load(handle), run_dir=top))
-print(json.dumps(found))
+                states.append(dict(json.load(handle), run_dir=top))
+    if "run.yaml" not in files:
+        continue
+    import yaml
+    with open(os.path.join(top, "run.yaml")) as handle:
+        manifest = yaml.load(handle, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    if manifest.get("diagnostic_only"):
+        continue
+    rows = set()
+    for name in manifest.get("result_files") or ():
+        path = os.path.join(top, name)
+        if not os.path.isfile(path):
+            continue
+        with open(path, newline="") as handle:
+            for row in csv.DictReader(handle):
+                if row.get("status", "ok") == "ok":
+                    rows.add(tuple(str(row.get(k) or "") for k in
+                                   ("regime", "family", "dtype", "order", "m", "n", "k", "threads")))
+    runs.append({"run_dir": top, "suite_id": manifest.get("suite_id"),
+                 "arm": (manifest.get("vendor") or manifest.get("collector") or {}).get("name"),
+                 "profile": manifest.get("target_profile"),
+                 "rev": (manifest.get("library") or {}).get("commit"), "rows": sorted(rows)})
+head = None
+if len(sys.argv) > 2 and os.path.isdir(sys.argv[2]):
+    done = subprocess.run(["git", "-C", sys.argv[2], "rev-parse", "HEAD"], capture_output=True, text=True)
+    head = done.stdout.strip() if done.returncode == 0 else None
+print(json.dumps({"states": states, "runs": runs, "head": head}))
 """
+
+_ROW_KEYS = ("regime", "family", "dtype", "order", "m", "n", "k", "threads")
 
 
 def saved_run_matches(spec: JobSpec, record: dict[str, Any]) -> bool:
@@ -194,7 +233,31 @@ def saved_run_matches(spec: JobSpec, record: dict[str, Any]) -> bool:
     return ((not spec.suites or record.get("suite_id") in spec.suites)
             and (not arms or record.get("arm") is None or record["arm"] in arms)
             and (not profile or record.get("profile") == profile)
-            and (not spec.threads or bool(set(spec.threads) & set(record.get("threads") or ()))))
+            and (not spec.threads or "threads" not in record
+                 or bool(set(spec.threads) & set(record.get("threads") or ()))))
+
+
+def measured_cells(spec: JobSpec, run: dict[str, Any], rev: str | None) -> list[str]:
+    """The labels of the cells this job asks for that `run` already holds a measured row of."""
+    recorded = run.get("rev")
+    if rev and recorded and not (recorded.startswith(rev) or rev.startswith(recorded)):
+        return []
+    if not saved_run_matches(spec, run):
+        return []
+    try:
+        wanted = cell_selector.parse_selector(spec.cells) if spec.cells else []
+        labels = []
+        for values in run["rows"]:
+            row = dict(zip(_ROW_KEYS, values))
+            if spec.threads and row["threads"] not in {str(t) for t in spec.threads}:
+                continue
+            if wanted and not any(cell_selector.row_matches(cell, row) for cell in wanted):
+                continue
+            shape = cell_selector.shape_from_row(row, row["family"])
+            labels.append(cell_selector.format_label({**row, "shape": shape}))
+    except cell_selector.CellSelectionError as exc:
+        raise SubmitError(f"invalid --cell: {exc}", exit_code=2) from exc
+    return list(dict.fromkeys(labels))
 
 
 def _saved_runs_dir(spec: JobSpec, resolved: dict[str, Any]) -> str | None:
@@ -210,33 +273,48 @@ def _saved_runs_dir(spec: JobSpec, resolved: dict[str, Any]) -> str | None:
 
 def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner) -> list[str]:
     """Report lines for the saved runs this job would repeat; refuses without ``--remeasure``."""
+    if spec.rev is not None and not re.fullmatch(r"[0-9a-fA-F]{7,40}", spec.rev):
+        raise SubmitError(f"invalid --rev {spec.rev!r}: expected 7 to 40 hex digits", exit_code=2)
     scan_dir = _saved_runs_dir(spec, resolved)
     if not scan_dir:
         raise SubmitError(
             f"cannot determine the campaign results directory on {spec.host or 'local host'} "
-            "to check for saved measured-not-accepted runs"
+            "to check for saved runs"
         )
     entries = {entry.role: entry.path for entry in resolved["entries"]}
-    script = shlex.join([entries.get("python", spec.python), "-c", _REMOTE_SAVED_RUNS_SCRIPT, scan_dir])
-    result = ssh_runner(_remote_shell_cmd(spec, script))
+    argv = [entries.get("python", spec.python), "-c", _REMOTE_SAVED_RUNS_SCRIPT, scan_dir]
+    if resolved.get("library_dir"):
+        argv.append(resolved["library_dir"])
+    result = ssh_runner(_remote_shell_cmd(spec, shlex.join(argv)))
     try:
         if result.returncode:
             raise ValueError(result.stderr.strip() or f"exit {result.returncode}")
-        records = json.loads(result.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError) as exc:
+        found = json.loads(result.stdout.strip().splitlines()[-1])
+        states, runs, head = found["states"], found["runs"], found["head"]
+    except (ValueError, IndexError, KeyError, TypeError) as exc:
         raise SubmitError(f"cannot read the saved runs under {scan_dir} on {spec.host or 'local host'}: {exc}") from exc
-    matches = [record for record in records if saved_run_matches(spec, record)]
-    if not matches:
+    rev = (spec.rev or head or "").lower() or None
+    matches = [record for record in states if saved_run_matches(spec, record)]
+    repeated = [(run, label) for run in runs for label in measured_cells(spec, run, rev)]
+    if not matches and not repeated:
         return []
     lines = [f"[saved] measured-not-accepted: {m['run_dir']}  (suite {m.get('suite_id')}, arm {m.get('arm')}, "
              f"profile {m.get('profile')}, rows {m.get('threads')}, refused at {m.get('step')})" for m in matches]
-    if not (spec.remeasure or "").strip():
-        raise SubmitError(
-            "these measurements are complete and saved; nothing is submitted:\n  " + "\n  ".join(lines)
-            + "\nAccept them on the measuring host with `python -m campaign_toolkit.accept_run <run_dir>` "
-              "(CAMPAIGN_ROOT = the campaign checkout). To measure again anyway, pass --remeasure \"<reason>\"."
-        )
-    return lines + [f"[saved] measuring again: {spec.remeasure.strip()}"]
+    reason = (spec.remeasure or "").strip()
+    tag = "[remeasure]" if reason else "[skipped]"
+    lines += [f"{tag} {label}  already measured in {run['run_dir']} (suite {run['suite_id']}, "
+              f"arm {run['arm']}, host {run['profile']}, rev {str(run['rev'])[:12]})" for run, label in repeated]
+    if reason:
+        return lines + [f"[saved] measuring again: {reason}"]
+    message = "these measurements are complete and saved; nothing is submitted"
+    message += f" ({len(repeated)} measured row(s) skipped, listed on stdout)." if repeated else "."
+    if matches:
+        message += ("\nAccept the measured-not-accepted run(s) on the measuring host with "
+                    "`python -m campaign_toolkit.accept_run <run_dir>` (CAMPAIGN_ROOT = the campaign checkout):\n  "
+                    + "\n  ".join(m["run_dir"] for m in matches))
+    message += ("\nTo submit only unmeasured cells, name them with --cell/--threads (and in the job). "
+                "To measure again anyway, pass --remeasure \"<reason>\".")
+    raise SubmitError(message, output="\n".join(lines))
 
 
 # Executed on the TARGET host (inside `bash -lc`), never on the submit host.
@@ -771,12 +849,21 @@ elif camp_path and os.path.isfile(camp_path):
                     protocol_checkout = ext_checkout
 pinned_script_path = os.path.normpath(os.path.join(protocol_checkout, "benchmarks", "scripts", "pinned.sh"))
 
+# The library checkout whose HEAD is the revision a job measures by default.
+library_dir = None
+if camp_path and os.path.isfile(camp_path):
+    camp_data, camp_err = load_yaml_file(camp_path)
+    measured_cfg = camp_data.get("measured") if isinstance(camp_data, dict) else None
+    if isinstance(measured_cfg, dict) and measured_cfg.get("extern_dir"):
+        library_dir, _ = resolve_path(measured_cfg["extern_dir"], camp_root, env_map)
+
 out = {
     "cwd": cwd,
     "workdir": workdir if req.get("workdir") else None,
     "campaign_root": camp_root,
     "data_dir": data_dir,
     "protocol_checkout": protocol_checkout,
+    "library_dir": library_dir,
     "pinned_script": pinned_script_path,
     "toolkit_root": toolkit_root,
     "mkl_root": mkl_resolved_path,
@@ -1722,11 +1809,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--wrap", default=None,
                     help="command string for sbatch --wrap (mutually exclusive with --script)")
     ap.add_argument("--suite", action="append", default=[],
-                    help="suite the job records (repeatable); used to find saved measured-not-accepted runs")
+                    help="suite the job records (repeatable); used to find saved runs it would repeat")
     ap.add_argument("--threads", action="append", default=[],
                     help="thread rows the job records, comma separated (repeatable); same use")
     ap.add_argument("--remeasure", default=None, metavar="REASON",
-                    help="measure again although a matching measured-not-accepted run is saved")
+                    help="measure again although matching measured rows are saved")
+    ap.add_argument("--cell", action="append", default=[], metavar="SPEC",
+                    help="exact cell the job records, as in record_run --cells (repeatable); same use")
+    ap.add_argument("--rev", default=None,
+                    help="library revision the job measures (default: HEAD of the target's library checkout)")
     ap.add_argument("--json", action="store_true", help="print structured JSON result")
     ap.add_argument("positional", nargs="*",
                     help="optional batch script and/or arguments passed to the batch script (use -- before script args)")
@@ -1858,6 +1949,8 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         suites=tuple(suites),
         threads=threads,
         remeasure=args.remeasure,
+        cells=tuple(_as_str_list(cfg.get("cells")) + list(args.cell)),
+        rev=pick(args.rev, "rev"),
     )
 
 
@@ -1882,6 +1975,8 @@ def main(
             sbatch_runner=sbatch_runner,
         )
     except SubmitError as exc:
+        if exc.output:
+            print(exc.output, file=out_stream)
         print(f"ERROR: {exc.message}", file=err_stream)
         return exc.exit_code
     if args.json:
