@@ -182,6 +182,11 @@
             "minLength": 1
           }
         },
+        "order_env": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The environment variable the harness reads to measure one value of the suite's `order` axis only. When set, the rehearsal sets it to the first declared order. Omitted: the rehearsal runs every declared order."
+        },
         "require_allocation": {
           "type": "boolean",
           "description": "When true, the recorder reads the `<csv>.affinity` sidecar the harness writes beside every CSV (`observed_cpus`, `placement`), records `threads.allocation` and refuses to publish a run whose recorded CPU set differs from the row's declaration or is NUMA-asymmetric. Omitted: the CPU sets stay claims, as before."

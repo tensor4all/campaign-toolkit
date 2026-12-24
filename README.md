@@ -22,15 +22,19 @@ JSON Schemas are checked by the small built-in validator (`campaign_toolkit.json
 
 **Rehearsal.** After the build and the verification, and before the first timed cell, the recorder
 runs the whole path once in a scratch directory under `target/`: every thread row and population of
-the invocation at its smallest shape, one short repetition (a v2 campaign: two calls and one full
+the invocation at its smallest shape with one dtype per family (and one order, when the campaign
+names the harness variable for it in `measured.order_env`), one short repetition (a v2 campaign: two calls and one full
 engine-order rotation, the least its validator accepts), then the manifest, `validate_run` and
 `report_run`. A failure stops the job and names the step. Nothing of it reaches a run directory or a
 page; `run.yaml` records that it passed (`rehearsal:` toolkit commit, suite, arm, profile, rows,
 duration).
 
 **Several arms in one job.** One invocation records one arm, so before it times anything it
-preflights every other arm of the job: build, full-grid verify, cross-implementation comparison and
-rehearsal, in a scratch directory. A failure there means no cell of this invocation is timed. The job's arms are all
+preflights every other arm of the job: build, verify, cross-implementation comparison and
+rehearsal, in a scratch directory. Its full-grid verify covers only the populations of at most 200
+cells per thread row, except on a suite with `verify.arms`, whose comparison needs the whole grid; a
+mismatch outside the preflighted cells is found by that arm's own verify, before it times but after
+the earlier arms have been timed. A failure there means no cell of this invocation is timed. The job's arms are all
 the vendor and collector arms the suite declares (for a collector invocation: all its collectors,
 so that it never builds the measured binary); a job that records fewer, or records a collector before
 the vendor arms, names them with `--job-arms mkl,aocl`. The preflight repeats in every arm's invocation.

@@ -1312,16 +1312,26 @@ def smallest_shape(shapes, family=""):
     return min(shapes, key=lambda shape: math.prod(int(v) for v in cell_selector.shape_dims(shape, family) if v))
 
 
-def rehearsal_cells(selected):
-    """An exact selection narrowed to the smallest selected shape of each (regime, thread row).
+# Another arm's preflight runs the full-grid verify of a (population, thread row) only up to this many
+# cells; a larger one is left to the rehearsal's narrowed verify (#186's time target).
+PREFLIGHT_FULL_VERIFY_CELLS = 200
 
-    Filtering by shape keeps every order of the shape, so the narrowed selection is still exact.
+
+def rehearsal_cells(selected):
+    """An exact selection narrowed to the smallest selected shape of each (regime, thread row), and
+    to one dtype of each family there.
+
+    Filtering by shape and dtype keeps every order of what is left, so the selection is still exact.
     """
     groups = {}
     for cell in selected:
         groups.setdefault((cell["regime"], str(cell["threads"])), []).append(cell["shape"])
     smallest = {key: smallest_shape(shapes) for key, shapes in groups.items()}
-    return [c for c in selected if c["shape"] == smallest[(c["regime"], str(c["threads"]))]]
+    narrowed = [c for c in selected if c["shape"] == smallest[(c["regime"], str(c["threads"]))]]
+    dtype = {}
+    for cell in narrowed:
+        dtype.setdefault((cell["regime"], cell["family"], str(cell["threads"])), cell["dtype"])
+    return [c for c in narrowed if c["dtype"] == dtype[(c["regime"], c["family"], str(c["threads"]))]]
 
 
 def measuring_toolkit_commit():
@@ -1640,6 +1650,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         order = spec.get("order", [])
     if rehearsing and not args.cells:
         covered = [dict(p, n=[smallest_shape(p["n"])], batch=[min(p["batch"], key=int)]) for p in covered]
+        dtypes = dtypes[:1]
     if not covered or not threads:
         sys.exit("ERROR: the selected regimes/families/shapes leave no population or thread row; "
                  "nothing would be measured")
@@ -1936,6 +1947,11 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         env["PINNED_PLACEMENT"] = profile["placement"]  # the label, the launcher and the check share one source (#176)
     for variable in d.vendor_env:
         env.pop(variable, None)
+    # The harness takes no layout argument. A campaign that names the variable its harness reads for
+    # one (`measured.order_env`) has the rehearsal run one layout; otherwise it runs all declared.
+    if rehearsing and not args.cells and d.measured.get("order_env") and len(order) > 1:
+        order = order[:1]
+        env[d.measured["order_env"]] = str(order[0])
     env.setdefault("CARGO_BUILD_JOBS", str(max(1, (os.cpu_count() or 4) // 4)))
     # A library the harness loads but was not built into the measured checkout needs its
     # directory on the loader path. The directories are the campaign's declaration, expanded
@@ -2024,6 +2040,22 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             population_n = verify_population_shapes(population, narrow_n)
         verified_n.append({"regime": population["regime"], "shapes": [str(n) for n in population_n]})
         for t in verify_threads:
+            # A check-only pass times nothing and publishes nothing, and its rehearsal verifies the
+            # narrowed grid. A cross-arm comparison needs the whole grid, so it is never narrowed.
+            if check_only and not cross_arm:
+                if selected_cells is not None:
+                    census = len(timing_evidence.expected_cells({
+                        "run_spec": {"cells": [c for c in selected_cells
+                                               if c["regime"] == population["regime"]
+                                               and str(c["threads"]) == str(t) and c["shape"] in population_n],
+                                     "engines": list(engines)},
+                        "threads": {"counts": [t]}}))
+                else:
+                    census = len(declared_verify_cells(population, population_n, dtypes, engines, t, order=order))
+                if census > PREFLIGHT_FULL_VERIFY_CELLS:
+                    print(f"preflight: full-grid verify of {population['regime']} {t}T skipped ({census} cells); "
+                          f"the rehearsal verifies its narrowed grid", file=sys.stderr)
+                    continue
             stem = f"verify-{population['regime']}-{t}t"
             out = run_dir / f"{stem}.txt"
             guard = run_dir / f"{stem}.guard"
