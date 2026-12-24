@@ -1436,6 +1436,18 @@ class BenchRamShellTest(unittest.TestCase):
         self.assertTrue(sidecar["accepted"])
         self.assertTrue(sidecar["restored_ok"])
 
+    def test_a_measured_not_accepted_child_keeps_its_outputs_and_its_exit_status(self):
+        # #186: exit 79 means the measurement is complete; it is copied back and stays accepted.
+        done = self._run_wrapper(
+            ["--job-id", "mna1", "--dest", str(self.dest)],
+            [sys.executable, "-c",
+             "import os, pathlib, sys; "
+             "(pathlib.Path(os.environ['BENCH_RAM_OUT']) / 'p.csv').write_text('x\\n'); sys.exit(79)"],
+        )
+        self.assertEqual(done.returncode, 79, done.stderr)
+        self.assertEqual((self.dest / "p.csv").read_text(), "x\n")
+        self.assertTrue(json.loads((self.dest / "quiet.json").read_text())["accepted"])
+
     def test_success_stages_in_ram_copies_after_cell_and_cleans_up(self):
         # The inner command verifies dest does not exist yet and writes into $BENCH_RAM_OUT.
         probe = (

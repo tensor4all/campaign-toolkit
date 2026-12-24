@@ -18,6 +18,36 @@ pip install -e /path/to/campaign-toolkit          # local development
 The runtime dependencies are `pyyaml` and `markdown` (the site's page conversion).
 JSON Schemas are checked by the small built-in validator (`campaign_toolkit.jsonschema_lite`), not by `jsonschema`.
 
+## Rehearsal, and runs that were measured but not accepted
+
+**Rehearsal.** After the build and the verification, and before the first timed cell, the recorder
+runs the whole path once in a scratch directory under `target/`: every thread row and population of
+the invocation at its smallest shape, one short repetition (a v2 campaign: two calls and one full
+engine-order rotation, the least its validator accepts), then the manifest, `validate_run` and
+`report_run`. A failure stops the job and names the step. Nothing of it reaches a run directory or a
+page; `run.yaml` records that it passed (`rehearsal:` toolkit commit, suite, arm, profile, rows,
+duration). The recorder knows one arm per invocation, so a job with several arms rehearses all of
+them first:
+
+```bash
+for arm in mkl aocl; do python3 scripts/record_run.py <profile> <suite> --vendor $arm --rehearse-only; done
+for arm in mkl aocl; do python3 scripts/record_run.py <profile> <suite> --vendor $arm; done
+```
+
+**Measured, not accepted.** When the timing is complete and `validate_run`, `report_run` or the
+publication refuses the run, the recorder writes `<run_dir>/STATE`
+(`STATE: measured-not-accepted` and the error) and exits **79**. The measurement is on disk. After
+the cause is fixed, accept the saved artifacts; no measured value changes, and `acceptance.json`
+names the toolkit that measured and the one that accepted:
+
+```bash
+python -m campaign_toolkit.accept_run <run_dir>
+```
+
+`campaign-submit` lists such runs under the job's working directory that match `--suite`, `--arm` /
+`--vendor`, `--profile` and `--threads` (an axis not given matches every run), and refuses to submit
+unless `--remeasure "<reason>"` is given.
+
 ## The descriptor
 
 Every campaign-specific value lives in `benchmarks/campaign.yaml` at the campaign

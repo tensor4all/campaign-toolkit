@@ -24,9 +24,15 @@ the target execution host and submits nothing:
    ``benchmarks/scripts/pinned.sh`` header (e.g. ``b1``). A missing file,
    missing header, or older protocol fails closed with ``record_run``'s message
    before link preflight or ``sbatch`` assembly.
-4. Runs ``campaign_toolkit.link_preflight`` on the target host under the
+4. Lists the saved runs under the working directory that are
+   ``measured-not-accepted`` for the same suite, arm, profile and thread rows
+   (``--suite``, ``--arm``/``--vendor``, ``--profile``, ``--threads``; an axis
+   that is not given matches every run), and refuses unless
+   ``--remeasure "<reason>"`` is given: their numbers are on disk, and
+   ``campaign_toolkit.accept_run`` accepts them without a measurement.
+5. Runs ``campaign_toolkit.link_preflight`` on the target host under the
    resolved environment and prints its output and verdict.
-5. Prints the exact ``sbatch`` line(s) that would be submitted (always carrying
+6. Prints the exact ``sbatch`` line(s) that would be submitted (always carrying
    ``--time=``; time limits ``<= 30`` minutes carry no ``--partition`` for the
    default ``perf`` partition, longer limits include ``--partition=<name>``)
    and exits 0 without submitting.
@@ -149,6 +155,73 @@ class JobSpec:
     script: str | None = None
     script_args: tuple[str, ...] = ()
     wrap: str | None = None
+    suites: tuple[str, ...] = ()
+    threads: tuple[int, ...] = ()
+    remeasure: str | None = None
+
+
+# Executed on the TARGET host: the `STATE` files of runs that were measured and not accepted. It
+# needs neither this package nor a YAML parser there (the first line of `STATE` is the state, the
+# rest JSON).
+_REMOTE_SAVED_RUNS_SCRIPT = r"""
+# ctk-saved-runs
+import json, os, sys
+found, seen = [], set()
+for top, dirs, files in os.walk(sys.argv[1], followlinks=True):
+    real = os.path.realpath(top)
+    if real in seen:
+        dirs[:] = []
+        continue
+    seen.add(real)
+    dirs[:] = sorted(d for d in dirs if d not in (".git", "target", "extern", "node_modules"))
+    if "STATE" in files:
+        with open(os.path.join(top, "STATE")) as handle:
+            if handle.readline().strip() == "STATE: measured-not-accepted":
+                found.append(dict(json.load(handle), run_dir=top))
+print(json.dumps(found))
+"""
+
+
+def saved_run_matches(spec: JobSpec, record: dict[str, Any]) -> bool:
+    """Whether a saved run may be what this job would measure again. An axis the submission does not
+    name matches every run, so an omission never lets a repeat through; a hardware profile given as
+    a path names no target profile."""
+    arms = set(spec.arms) | ({spec.vendor} if spec.vendor else set())
+    profile = spec.profile
+    if profile and ("/" in profile or profile.endswith((".yaml", ".yml", ".toml"))):
+        profile = None
+    return ((not spec.suites or record.get("suite_id") in spec.suites)
+            and (not arms or record.get("arm") is None or record["arm"] in arms)
+            and (not profile or record.get("profile") == profile)
+            and (not spec.threads or bool(set(spec.threads) & set(record.get("threads") or ()))))
+
+
+def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner) -> list[str]:
+    """Report lines for the saved runs this job would repeat; refuses without ``--remeasure``."""
+    workdir = resolved.get("workdir")
+    if not workdir:
+        return ["[saved] not checked: the job has no working directory"]
+    entries = {entry.role: entry.path for entry in resolved["entries"]}
+    script = shlex.join([entries.get("python", spec.python), "-c", _REMOTE_SAVED_RUNS_SCRIPT, workdir])
+    result = ssh_runner(_remote_shell_cmd(spec, script))
+    try:
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or f"exit {result.returncode}")
+        records = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError) as exc:
+        raise SubmitError(f"cannot read the saved runs under {workdir} on {spec.host or 'local host'}: {exc}") from exc
+    matches = [record for record in records if saved_run_matches(spec, record)]
+    if not matches:
+        return []
+    lines = [f"[saved] measured-not-accepted: {m['run_dir']}  (suite {m.get('suite_id')}, arm {m.get('arm')}, "
+             f"profile {m.get('profile')}, rows {m.get('threads')}, refused at {m.get('step')})" for m in matches]
+    if not (spec.remeasure or "").strip():
+        raise SubmitError(
+            "these measurements are complete and saved; nothing is submitted:\n  " + "\n  ".join(lines)
+            + "\nAccept them on the measuring host with `python -m campaign_toolkit.accept_run <run_dir>` "
+              "(CAMPAIGN_ROOT = the campaign checkout). To measure again anyway, pass --remeasure \"<reason>\"."
+        )
+    return lines + [f"[saved] measuring again: {spec.remeasure.strip()}"]
 
 
 # Executed on the TARGET host (inside `bash -lc`), never on the submit host.
@@ -1433,6 +1506,7 @@ def run_submit(
     protocol_result = verify_boundary_protocol(
         spec, resolved, ssh_runner=ssh_runner, defer_state=not is_submit,
     )
+    saved_lines = check_saved_runs(spec, resolved, ssh_runner=ssh_runner)
     verify_binary_dependencies(spec, resolved, ssh_runner=ssh_runner)
     link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
     export_kv = _job_export_env(spec, resolved)
@@ -1448,6 +1522,7 @@ def run_submit(
         boundary_protocol=protocol_result,
         include_dry_footer=not is_submit,
     )
+    report = "\n".join([*saved_lines, report])
 
     if not is_submit:
         return {
@@ -1613,6 +1688,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="batch script path on the target host (mutually exclusive with --wrap)")
     ap.add_argument("--wrap", default=None,
                     help="command string for sbatch --wrap (mutually exclusive with --script)")
+    ap.add_argument("--suite", action="append", default=[],
+                    help="suite the job records (repeatable); used to find saved measured-not-accepted runs")
+    ap.add_argument("--threads", action="append", default=[],
+                    help="thread rows the job records, comma separated (repeatable); same use")
+    ap.add_argument("--remeasure", default=None, metavar="REASON",
+                    help="measure again although a matching measured-not-accepted run is saved")
     ap.add_argument("--json", action="store_true", help="print structured JSON result")
     ap.add_argument("positional", nargs="*",
                     help="optional batch script and/or arguments passed to the batch script (use -- before script args)")
@@ -1665,6 +1746,13 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
     arms = _as_str_list(cfg.get("arms")) + list(args.arm)
     ssh_options = _as_str_list(cfg.get("ssh_options")) + list(args.ssh_option)
     sbatch_args = _as_str_list(cfg.get("sbatch_args")) + list(args.sbatch_arg)
+
+    suites = _as_str_list(cfg.get("suite")) + _as_str_list(cfg.get("suites")) + list(args.suite)
+    rows = args.threads or _as_str_list(cfg.get("threads"))
+    try:
+        threads = tuple(int(t) for item in rows for t in str(item).split(","))
+    except ValueError as exc:
+        raise SubmitError(f"invalid --threads {rows!r}: expected thread counts", exit_code=2) from exc
 
     campaign = pick(args.campaign, "campaign")
     if args.local:
@@ -1734,6 +1822,9 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         script=script,
         script_args=tuple(script_args),
         wrap=wrap,
+        suites=tuple(suites),
+        threads=threads,
+        remeasure=args.remeasure,
     )
 
 
