@@ -5,12 +5,15 @@ is not a failed measurement: every number is on disk. The run directory says so 
 `STATE`, whose first line is `STATE: <state>` and whose rest is one JSON object, so that
 `campaign-submit` can read it on the measuring host without this package or a YAML parser.
 """
+import datetime
 import json
 import os
 import pathlib
 import shlex
 import subprocess
 import sys
+
+from . import allocation, descriptor
 
 STATE_FILE = "STATE"
 ACCEPTANCE_FILE = "acceptance.json"
@@ -28,8 +31,8 @@ def toolkit_commit():
                              capture_output=True, text=True)
     except OSError:
         return None
-    lines = top.stdout.split("\n")
-    if top.returncode != 0 or pathlib.Path(lines[0]).resolve() != TOOLKIT_ROOT:
+    lines = (top.stdout or "").split()
+    if top.returncode != 0 or len(lines) != 2 or pathlib.Path(lines[0]).resolve() != TOOLKIT_ROOT:
         return None
     return lines[1]
 
@@ -51,6 +54,95 @@ def read_state(run_dir):
     return json.loads(text.partition("\n")[2])
 
 
+class NotAccepted(Exception):
+    """A saved run that was refused: `step` names what refused it, `error` says why."""
+
+    def __init__(self, step, error):
+        super().__init__(f"{step}: {error}")
+        self.step = step
+        self.error = error
+
+
+def state_record(manifest, *, publish, step, error):
+    """What `STATE` says: the identity of the run (what `campaign-submit` matches) and the refusal."""
+    return {
+        "state": MEASURED_NOT_ACCEPTED,
+        "step": step,
+        "error": error,
+        "suite_id": manifest["suite_id"],
+        "arm": (manifest.get("vendor") or manifest.get("collector") or {}).get("name"),
+        "profile": manifest["target_profile"],
+        "threads": manifest["threads"]["counts"],
+        "toolkit_commit": measured_toolkit_commit(manifest),
+        "publish": publish,
+        "recorded_at": now(),
+    }
+
+
+def measured_toolkit_commit(manifest):
+    return ((manifest.get("toolkit") or {}).get("commit")
+            or (manifest.get("rehearsal") or {}).get("toolkit_commit"))
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def publication_problems(manifest, *, outer_services=False):
+    """Recorded findings that keep a complete run from being accepted, one line each."""
+    problems = []
+    allocation_record = manifest["threads"].get("allocation")
+    if allocation_record and not allocation_record["ok"]:
+        problems.append("threads.allocation.ok is false: " + "; ".join(allocation.problems_of(allocation_record)))
+    frequency_record = manifest["threads"].get("frequency")
+    if frequency_record and not frequency_record["ok"]:
+        problems.append("threads.frequency.ok is false: frequency evidence is missing")
+    quiet_record = manifest.get("quiet_cell")
+    if quiet_record and not outer_services and not quiet_record.get("restored_ok", True):
+        problems.append("quiet_cell.restored_ok is false: service restoration was not verified")
+    return problems
+
+
+def accept_artifacts(run_dir, root, *, publish, pre_release=False, problems=()):
+    """`validate_run` -> `report_run` -> publication on a saved run directory.
+
+    The recorder, its rehearsal and `accept_run` all go through here, so what a rehearsal passes is
+    what the real run and a later acceptance execute. Raises `NotAccepted` naming the failing step;
+    `problems` are findings that refuse the publication after the report was written.
+    """
+    run_dir = pathlib.Path(run_dir)
+    step = "validate_run"
+    try:
+        args = [str(run_dir / "run.yaml")] + (["--allow-pre-release"] if pre_release else [])
+        result = descriptor.run_module("validate_run", args, root=root, capture=True)
+        output = result.stdout + result.stderr
+        print(output, file=sys.stderr)
+        if result.returncode != 0:
+            raise NotAccepted(step, f"run.yaml does not validate\n{output.strip()}")
+        step = "report_run"
+        result = subprocess.run([sys.executable, "-m", "campaign_toolkit.report_run", "--run-dir", str(run_dir)],
+                                env=dict(os.environ, CAMPAIGN_ROOT=str(root)), cwd=str(TOOLKIT_ROOT),
+                                capture_output=True, text=True)
+        output = (result.stdout or "") + (result.stderr or "")
+        print(output, file=sys.stderr)
+        if result.returncode != 0:
+            raise NotAccepted(step, output.strip() or f"exit {result.returncode}")
+        step = "publication"
+        if problems:
+            raise NotAccepted(step, "\n".join(problems))
+        if publish:
+            step = "publish_report"
+            result = descriptor.run_module("publish_report", [str(run_dir)], root=root, capture=True)
+            output = (result.stdout or "") + (result.stderr or "")
+            print(output, file=sys.stderr)
+            if result.returncode != 0:
+                raise NotAccepted(step, output.strip() or f"exit {result.returncode}")
+    except NotAccepted:
+        raise
+    except (Exception, SystemExit) as exc:
+        raise NotAccepted(step, f"{type(exc).__name__}: {exc}") from exc
+
+
 def accept_command(run_dir, root):
     """The one command that accepts a saved run, as it can be pasted on the measuring host."""
     return (f"CAMPAIGN_ROOT={shlex.quote(str(root))} PYTHONPATH={shlex.quote(str(TOOLKIT_ROOT))} "
@@ -61,3 +153,18 @@ def not_accepted_message(run_dir, root, step, error):
     return (f"ERROR: STATE: {MEASURED_NOT_ACCEPTED} - the timing is complete and the measurement is "
             f"kept in {run_dir}; it was not accepted at step '{step}':\n{error}\n"
             f"After the cause is fixed, accept the saved artifacts with:\n  {accept_command(run_dir, root)}")
+
+
+def main(argv=None):
+    """`python -m campaign_toolkit.run_state <run_dir> <step> <error>`: mark a saved run (for bench_ram.sh)."""
+    run_dir, step, error = argv if argv is not None else sys.argv[1:]
+    import yaml
+
+    manifest = yaml.safe_load((pathlib.Path(run_dir) / "run.yaml").read_text())
+    write_state(run_dir, state_record(manifest, publish=True, step=step, error=error))
+    print(not_accepted_message(run_dir, os.environ.get("CAMPAIGN_ROOT") or os.getcwd(), step, error), file=sys.stderr)
+    return EXIT_MEASURED_NOT_ACCEPTED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -3040,7 +3040,7 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
                 ["evo2-fake-16c", "tiny", "--checkout", str(lib), "--allow-local-commits", "--no-publish"],
                 root=camp,
             )
-        self.assertEqual(rc, 1)
+        self.assertEqual(rc, 79)  # measured-not-accepted (#186)
         self.assertFalse((ram_root / "9099").exists())
         runs = list((camp / "data/results/evo2-fake-16c/tiny").iterdir())
         self.assertEqual(len(runs), 1)

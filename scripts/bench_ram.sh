@@ -600,6 +600,14 @@ if [[ "$CANCEL_RC" -ne 0 ]]; then
 fi
 CHILD_PID=""
 
+# The recorder's "measured, not accepted" (#186): the measurement itself is complete, so the outputs
+# are kept and accepted as measured; only the final exit status carries the refusal.
+NOT_ACCEPTED_RC=0
+if [[ "$cmd_rc" -eq 79 ]]; then
+    NOT_ACCEPTED_RC=79
+    cmd_rc=0
+fi
+
 cell_outcome="accepted"
 if [[ "$cmd_rc" -gt 128 ]]; then
     cell_outcome="killed"
@@ -751,9 +759,11 @@ if mpath.is_file():
                 check=False,
             )
 PY
-        if [[ -n "$croot" && "${want_publish:-0}" == "1" && "$ACCEPTED" -eq 1 && "$RESTORED_OK" -eq 1 && "$STAGE_CLEANED" -eq 1 ]]; then
+        if [[ -n "$croot" && "${want_publish:-0}" == "1" && "$ACCEPTED" -eq 1 && "$RESTORED_OK" -eq 1 && "$STAGE_CLEANED" -eq 1 && ! -e "$rdir/STATE" ]]; then
             if ! CAMPAIGN_ROOT="$croot" "$PYTHON_BIN" -m campaign_toolkit.publish_report "$rdir"; then
-                PUBLISH_RC=1
+                PUBLISH_RC=79
+                CAMPAIGN_ROOT="$croot" "$PYTHON_BIN" -m campaign_toolkit.run_state "$rdir" publish_report \
+                    "the deferred publication failed; see the job log" || true
             fi
         fi
     done
@@ -772,6 +782,9 @@ fi
 if [[ "$STAGE_CLEANED" -eq 0 ]]; then
     echo "ERROR: bench_ram.sh: RAM stage $STAGE_ROOT could not be removed" >&2
     exit 3
+fi
+if [[ "$NOT_ACCEPTED_RC" -ne 0 ]]; then
+    exit "$NOT_ACCEPTED_RC"
 fi
 if [[ "$PUBLISH_RC" -ne 0 ]]; then
     exit "$PUBLISH_RC"
