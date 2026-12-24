@@ -267,6 +267,8 @@ class RehearsalTest(unittest.TestCase):
         self.assertLess(self.calls.index(("build", "mkl")), first_timed)
         self.assertEqual(len([c for c in self.calls[:first_timed] if c[0] == "run" and c[1]]), 2)
         self.assertEqual(list((self.root / "target").glob("preflight-*")), [])
+        self.assertRegex(err, r"preflight: arm 'mkl' passed in \d+\.\d s")
+        self.assertRegex(err, r"preflight: 1 other arm\(s\) took \d+\.\d s in total")
 
         self.calls.clear()
         code, err = self.record("--vendor", "openblas", "--job-arms", "openblas", "--no-publish", "--label", "r")

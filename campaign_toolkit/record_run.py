@@ -1321,14 +1321,21 @@ def preflight_arms(argv, root, arms):
     verified on its full grid, compared across implementations and rehearsed, in a scratch
     directory. It runs before this arm's own build, which therefore is the last one.
     """
+    total_started = time.monotonic()
     for name in arms:
         print(f"preflight: arm {name!r} of this job, before any cell is timed", file=sys.stderr)
+        started = time.monotonic()
         try:
             with contextlib.ExitStack() as stack:
                 _main(argv=argv, root=root, stack=stack, ram_active=[False], preflight=name)
         except (SystemExit, Exception) as exc:
             sys.exit(f"ERROR: preflight of arm {name!r} failed; no cell was timed (a job that does not "
                      f"record this arm names the arms it records with --job-arms):\n{exc}")
+        print(f"preflight: arm {name!r} passed in {time.monotonic() - started:.1f} s", file=sys.stderr)
+    if arms:
+        # The job log is where the preflight's cost on a real host is read (#186's time target).
+        print(f"preflight: {len(arms)} other arm(s) took {time.monotonic() - total_started:.1f} s in total",
+              file=sys.stderr)
 
 
 def rehearse(argv, root, pin, cross_verification=None, preflight=None):
