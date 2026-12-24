@@ -513,10 +513,12 @@ class RehearsalTest(unittest.TestCase):
         loop = next((b for b in blocks if "for arm in" in b), None)
         self.assertIsNotNone(loop, "README.md must document the multi-arm recording loop")
         self.assertNotIn("--rehearse-only", loop, "an ordinary recording preflights the other arms itself")
-        snippet = loop.replace("<profile>", "fixture-cpu").replace("<suite>", "fixture-kernels")
+        snippet = loop
 
         stub_script = (
             "import os, sys\n"
+            "assert sys.argv[1:3] == ['fixture-cpu', 'fixture-kernels'], sys.argv\n"
+            "assert sys.argv[sys.argv.index('--job-arms') + 1] == 'mkl,aocl', sys.argv\n"
             "arm = sys.argv[sys.argv.index('--vendor') + 1]\n"
             "with open(os.environ['CALL_LOG'], 'a') as fh:\n"
             "    fh.write(arm + '\\n')\n"
@@ -535,7 +537,8 @@ class RehearsalTest(unittest.TestCase):
                     (tmp_path / "scripts" / "record_run.py").write_text(stub_script)
                     log_path = tmp_path / "calls.log"
                     env = {"PATH": f"{pathlib.Path(sys.executable).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-                           "CALL_LOG": str(log_path), "FAIL_ARM": fail_arm}
+                           "CALL_LOG": str(log_path), "FAIL_ARM": fail_arm,
+                           "profile": "fixture-cpu", "suite": "fixture-kernels"}
                     proc = REAL_SUBPROCESS_RUN(["bash", "-c", snippet], cwd=str(tmp_path), env=env,
                                                capture_output=True, text=True)
                     self.assertEqual(proc.returncode, expected_rc, proc.stderr)

@@ -38,11 +38,13 @@ the earlier arms have been timed. A failure there means no cell of this invocati
 the vendor and collector arms the suite declares (for a collector invocation: all its collectors,
 so that it never builds the measured binary); a job that records fewer, or records a collector before
 the vendor arms, names them with `--job-arms mkl,aocl`. The preflight repeats in every arm's invocation.
+The reduced preflight has not been shown to meet #186's wall-time target on a representative pinned
+multi-arm job. Include the repeated checks and each arm's own rehearsal when measuring that cost.
 
-A job therefore records its arms directly, one invocation per arm:
+A job therefore records its arms directly, one invocation per arm, with the same job arm list:
 
 ```bash
-for arm in mkl aocl; do python3 scripts/record_run.py <profile> <suite> --vendor "$arm" || exit; done
+for arm in mkl aocl; do python3 scripts/record_run.py "$profile" "$suite" --vendor "$arm" --job-arms mkl,aocl || exit; done
 ```
 
 `--rehearse-only` is optional: it checks the one arm it names, without timing or recording anything,
