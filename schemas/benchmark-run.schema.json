@@ -939,6 +939,15 @@
             "source": {
               "type": "string"
             },
+            "ancestor_sampling": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["sample_count", "last_busy_sample"],
+              "properties": {
+                "sample_count": {"type": "integer", "minimum": 1},
+                "last_busy_sample": {"type": ["integer", "null"], "minimum": 1}
+              }
+            },
             "caveat": {
               "type": "string",
               "description": "Present when no CPU lies outside the measured L3 domains (`observer unavailable`): the recorder and the driver share the measured cores."
