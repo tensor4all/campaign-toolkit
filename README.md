@@ -492,11 +492,13 @@ Single-run invocation (`publish_report <run_dir>`) is unchanged. For multi-run p
   argument order, rendered into one combined page whose header names all archived source run
   directories (`<!-- generated from joined runs: ... -->`), and indexed by `gen_index --write`
   with full coverage. `check_generated`, `gen_index`, `figures`, `trend`, and `site` read the
-  archived source runs directly from that header. Like single-run pages, `check_generated`
-  always checks a joined page's provenance header and archived manifests, and re-renders the
-  joined page byte for byte only when the page or one of its source runs changed since `--base`
-  (or under `--all` / matching `--run`), so existing joined pages stay stable across renderer
-  changes.
+  archived source runs directly from that header. For a joined page, bare `check_generated`
+  checks only the provenance header and archived manifests; it does not compare the body. It
+  re-renders the joined page byte for byte only when the page or one of its source runs changed
+  since `--base` (or under `--all` / matching `--run`), so existing joined pages stay stable
+  across renderer changes. A body edit is therefore caught by `--base <ref>` (uncommitted
+  changes with `HEAD`; use a pre-change ref such as `origin/main` for a committed edit),
+  `--all`, or a matching `--run`, not by bare `check_generated`.
 
 ### The order of a result page
 
@@ -628,12 +630,16 @@ never on one line; the conditions all lines share are printed under the title an
 names the rest. Points of different units, or a median of 0, are refused. The x axis is the pin (`--axis week`: the ISO
 week); a pin measured twice keeps its newest point.
 
-`campaign-check-generated` checks that nothing generated was edited by hand: every published
-page is its source run's `report.md` under the publication header, byte for byte; the runs
-changed since `--base <ref>` (or `--run DIR`, or `--all`) regenerate their `report.md` from
-their CSVs byte for byte (a deleted `run.yaml` beside remaining files fails too); and `gen_index --check` passes (`--no-index` skips it). Only changed
-runs are regenerated, because a report written by an older toolkit need not match today's
-renderer.
+`campaign-check-generated` checks that nothing generated was edited by hand: every single-run
+published page is its source run's `report.md` under the publication header, byte for byte; a
+joined page's provenance header and archived manifests are checked, and its body is re-rendered
+byte for byte only when the page or one of its source runs changed since `--base <ref>` (or
+under `--all` / matching `--run`), so a bare check does not compare a joined page's body; the
+runs changed since `--base <ref>` (or `--run DIR`, or `--all`) regenerate their `report.md` from
+their CSVs byte for byte (a deleted `run.yaml` beside remaining files fails too); and
+`gen_index --check` passes (`--no-index` skips it). Only changed runs and changed joined pages
+are regenerated, because a report written by an older toolkit need not match today's renderer.
+The summary line prints the count of joined pages that were not re-rendered.
 
 ## The union index
 

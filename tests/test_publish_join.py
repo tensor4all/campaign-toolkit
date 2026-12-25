@@ -1025,6 +1025,46 @@ class PublishJoinTest(unittest.TestCase):
             self.assertEqual(check_generated.main(["--root", str(self.root), "--no-index"], root=self.root), 1)
         git(self.root, "checkout", "--", str(page.relative_to(self.root)))
 
+    def test_d2_bare_check_generated_accepts_hand_edited_joined_page_body(self):
+        r1 = self._create_run(1)
+        r4 = self._create_run(4)
+        r8 = self._create_run(8)
+        self.assertEqual(publish_report.main([str(r1), str(r4), str(r8)], root=self.root), 0)
+        page = publish_report.page_path(campaign.load(r1 / "run.yaml"))
+        git(self.root, "init", "-q")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "publish joined page")
+
+        # A hand edit of the joined page's body (header untouched) is not compared by bare
+        # check_generated: only the provenance header and archived manifests are checked.
+        page.write_text(page.read_text() + "\n<!-- hand edit of joined body -->\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(check_generated.main(["--root", str(self.root)], root=self.root), 0)
+        self.assertIn("1 joined pages not re-rendered, the index: ok", out.getvalue())
+
+        # --base (uncommitted changes relative to HEAD), --all and a matching --run re-render
+        # the joined page and detect the body edit.
+        for args in (
+            ["--base", "HEAD"],
+            ["--all"],
+            ["--run", str(r1)],
+        ):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(
+                    check_generated.main(["--root", str(self.root), *args, "--no-index"], root=self.root), 1
+                )
+            self.assertIn("0 joined pages not re-rendered", out.getvalue())
+
+        # Committing the edit leaves --base HEAD with no change, while a pre-change ref catches it.
+        git(self.root, "commit", "-q", "-am", "hand edit committed")
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--base", "HEAD"], root=self.root), 0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                check_generated.main(["--root", str(self.root), "--base", "HEAD~1", "--no-index"], root=self.root), 1
+            )
+
     def test_b3_all_fail_closed_rejections_table_driven(self):
         self._enable_v2_descriptor()
         r1 = self._create_run(1, v2=True)
