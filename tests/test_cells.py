@@ -259,8 +259,9 @@ class SelectorRecordTest(unittest.TestCase):
                         writer.writeheader()
                         writer.writerows(rows)
             calls.append((list(args), csv_name))
+            family = args[args.index("--family") + 1] if "--family" in args else ""
             return subprocess.CompletedProcess(
-                args, 0, stdout="all comparisons within tolerance", stderr="")
+                args, 0, stdout=f"{family}: all comparisons within tolerance", stderr=family)
 
         def fake_run(args, *, sampler, env, **kwargs):
             result = process(args, env=env, **kwargs)
@@ -346,6 +347,36 @@ class SelectorRecordTest(unittest.TestCase):
         self.assertEqual(validate_run.validate(str(run / "run.yaml")), [])
         suite = campaign.load(self.root / SUITE_REL)
         self.assertEqual(campaign.coverage_of(suite, manifest), "full")
+
+    def test_same_regime_populations_keep_distinct_verify_and_timing_artifacts(self):
+        # Dtypes are suite-wide on the non-selector path; populations split by family.
+        code, run, calls = self._record([], suite_updates={
+            "family_groups": {"mul": ["mul"], "solve": ["solve"]},
+            "runs0": {"dtypes": ["f64", "c64"], "populations": [
+                {"regime": "small", "groups": ["mul"], "n": ["4"], "batch": [1]},
+                {"regime": "small", "groups": ["solve"], "n": ["8"], "batch": [1]},
+            ]},
+        })
+        self.assertEqual(code, 0)
+        manifest = campaign.load(run / "run.yaml")
+        for command in ("verify", "run"):
+            invocations = [args for args, _ in calls if command in args]
+            self.assertEqual(len(invocations), 2)
+            self.assertEqual([args[args.index("--dtype") + 1] for args in invocations],
+                             ["f64,c64", "f64,c64"])
+        logs = manifest["guards"]["logs"]
+        for prefix in ("verify-", "run0-"):
+            guards = sorted(name for name in logs if name.startswith(prefix))
+            self.assertEqual(len(guards), 2)
+            self.assertEqual({(run / name).read_text() for name in guards}, {"mul", "solve"})
+            if prefix == "verify-":
+                self.assertEqual({(run / name).with_suffix(".txt").read_text().split(":")[0]
+                                  for name in guards}, {"mul", "solve"})
+        csvs = manifest["result_files"]
+        self.assertEqual(len(csvs), 2)
+        self.assertEqual(len(set(csvs)), 2)
+        for name in csvs:
+            self.assertTrue((run / name).is_file(), name)
 
     def test_verify_n_outside_exact_selection_does_not_abort_and_selection_verifies(self):
         code, run, calls = self._record(

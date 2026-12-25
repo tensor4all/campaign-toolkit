@@ -2070,8 +2070,13 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
     harness_env = {name: env.get(name) for name in d.recorded_env} if d.recorded_env else {}
     verify_ref_env = {**harness_env, **(dict(collector_cfg.get("env") or {}) if collector_cfg else {})}
     collector_skips = dict(collector_cfg.get("skipped_families") or {}) if collector_cfg else {}
+    # Use the covered-list position to distinguish populations sharing a regime,
+    # even when filters have narrowed them to identical axes.
+    regimes = [p["regime"] for p in covered]
+    population_suffixes = [f"-p{i}" if regimes.count(regime) > 1 else ""
+                           for i, regime in enumerate(regimes)]
     verified_n = []
-    for population in covered:
+    for population, suffix in zip(covered, population_suffixes):
         if selected_cells is not None:
             pop_cells = _cells_for_population(selected_cells, population)
             selected_shapes = list(dict.fromkeys(c["shape"] for c in pop_cells))
@@ -2096,7 +2101,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                     print(f"preflight: full-grid verify of {population['regime']} {t}T skipped ({census} cells); "
                           f"the rehearsal verifies its narrowed grid", file=sys.stderr)
                     continue
-            stem = f"verify-{population['regime']}-{t}t"
+            stem = f"verify-{population['regime']}-{t}t{suffix}"
             out = run_dir / f"{stem}.txt"
             guard = run_dir / f"{stem}.guard"
             if selected_cells is not None:
@@ -2276,11 +2281,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
 
         A skipped annotation keeps the cell (an unannotated CSV is still a measurement). The
         cell's CSV exists by the time the skip is collected (existence is asserted above), so a
-        skip is an empty or ragged file, never a missing one. A name repeats only within one
-        process set: the stem contains `rep`, and two covered populations can share a `regime` in
-        one set, so the same name is appended twice there and never across process sets. Dedupe
-        before counting: the count is `len(names)` for `names = sorted(set(unannotated_csvs))`,
-        the number of distinct names the message then lists, not the number of appends.
+        skip is an empty or ragged file, never a missing one. Count distinct names,
+        not the number of appends.
         """
         names = sorted(set(unannotated_csvs))
         if names:
@@ -2295,9 +2297,9 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
     used_aperf_mperf = False
     row_sample_columns = d.row_sample_columns
     for rep in range(args.aa):
-        for population in covered:
+        for population, suffix in zip(covered, population_suffixes):
             for t in threads:
-                stem = f"run{rep}-{population['regime']}-{t}t"
+                stem = f"run{rep}-{population['regime']}-{t}t{suffix}"
                 cells_group = None
                 if selected_cells is not None:
                     cells_group = [c for c in _cells_for_population(selected_cells, population)

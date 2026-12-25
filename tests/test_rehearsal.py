@@ -365,7 +365,9 @@ class RehearsalTest(unittest.TestCase):
         code, err = self.record("--no-publish")
         self.assertIsInstance(code, str, f"expected rehearsal refusal, got code={code!r}\n{err}")
         self.assertIn("rehearsal failed at step 'validate_run'", code)
-        self.assertIn("$.verification_files: array items are not unique", code)
+        # Verify files no longer collide, but v2 still expects a full regime/thread group per timing CSV.
+        self.assertIn("v2 timing evidence: run0-small-1t-p0.csv: missing, unexpected or status-changed timed cells",
+                      code)
         self.assertEqual(self.timed_calls(), [], "no real cell should be timed before rehearsal fails")
 
     def test_rehearsal_groups_families_sharing_dtype_batch_and_shape_into_one_process(self):
