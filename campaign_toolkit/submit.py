@@ -295,6 +295,12 @@ def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Run
         raise SubmitError(f"cannot read the saved runs under {scan_dir} on {spec.host or 'local host'}: {exc}") from exc
     rev = (spec.rev or head or "").lower() or None
     matches = [record for record in states if saved_run_matches(spec, record)]
+    if spec.cells:
+        # A refusal for a different measured cell must not stop an exact cell submission.
+        # Keep refusing when there is no row inventory to prove they are disjoint.
+        by_dir = {run["run_dir"]: run for run in runs if run["rows"]}
+        matches = [record for record in matches if record["run_dir"] not in by_dir
+                   or measured_cells(spec, by_dir[record["run_dir"]], None)]
     repeated = [(run, label) for run in runs for label in measured_cells(spec, run, rev)]
     if not matches and not repeated:
         return []
@@ -1599,6 +1605,7 @@ def run_submit(
     dry_run: bool | None = None,
     ssh_runner: Runner = default_runner,
     sbatch_runner: Runner = default_runner,
+    wait: bool = False,
 ) -> dict[str, Any]:
     """Run the mandatory target-host dry-run preflight, and submit only when ``submit=True``.
 
@@ -1631,6 +1638,8 @@ def run_submit(
     link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
     export_kv = _job_export_env(spec, resolved)
     sbatch_argv = build_sbatch_argv(spec, resolved=resolved)
+    if wait:
+        sbatch_argv[1:1] = ["--wait", "--kill-on-invalid-dep=yes"]
     sbatch_exec_argv = _sbatch_exec_argv(sbatch_argv, export_kv)
     sbatch_line = format_sbatch_line(sbatch_exec_argv)
     report = format_dry_run_report(
@@ -1669,10 +1678,10 @@ def run_submit(
     else:
         cmd = sbatch_exec_argv
     res = sbatch_runner(cmd)
-    if res.returncode != 0:
+    job_id = res.stdout.strip()
+    if (wait and not re.fullmatch(r"[1-9][0-9]*", job_id)) or (not wait and res.returncode != 0):
         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
         raise SubmitError(f"sbatch submission failed: {detail}", exit_code=res.returncode or 1)
-    job_id = res.stdout.strip()
     submit_line = f"[submitted] {job_id}" if job_id else f"[submitted] {sbatch_line}"
     return {
         "dry_run": False,
@@ -1686,6 +1695,7 @@ def run_submit(
         "sbatch_exec_argv": sbatch_exec_argv,
         "sbatch_line": sbatch_line,
         "job_id": job_id,
+        "returncode": res.returncode,
         "stdout": res.stdout,
         "stderr": res.stderr,
         "text": f"{report}\n{submit_line}",
@@ -1965,9 +1975,23 @@ def main(
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
     ap = build_parser()
-    args = ap.parse_args(list(argv) if argv is not None else None)
+    ap.add_argument("--chain", metavar="FILE", help="managed recorder chain (local Slurm submit host)")
+    pilot = ap.add_mutually_exclusive_group()
+    pilot.add_argument("--run-pilot", action="store_true", help="run only the chain file's pilot")
+    pilot.add_argument("--pilot-job-id", help="completed pilot required for a chain")
+    raw = list(sys.argv[1:] if argv is None else argv)
+    args = ap.parse_args(raw)
     try:
         spec = spec_from_args(args)
+        if args.chain:
+            from .submit_chain import run_chain
+
+            try:
+                return run_chain(args, spec, raw, ssh_runner, sbatch_runner, out_stream)
+            except OSError as exc:
+                raise SubmitError(f"chain state: {exc}") from exc
+        if args.run_pilot or args.pilot_job_id:
+            raise SubmitError("pilot options require --chain", exit_code=2)
         result = run_submit(
             spec,
             submit=bool(args.submit),
@@ -1987,4 +2011,6 @@ def main(
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from .submit import main as cli_main
+
+    sys.exit(cli_main())
