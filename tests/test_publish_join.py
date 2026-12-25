@@ -485,14 +485,17 @@ class PublishJoinTest(unittest.TestCase):
         self.assertIn("| full | current |", index_text)
         self.assertEqual(gen_index.main(["--check"], root=self.root), 0)
 
-        # check_generated validates the joined page byte for byte.
-        self.assertEqual(check_generated.main(["--root", str(self.root)], root=self.root), 0)
+        # check_generated validates the joined page byte for byte under --all.
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--all"], root=self.root), 0)
 
-        # Hand-editing the joined page must fail check_generated.
+        # Hand-editing the joined page must fail check_generated --all (and --run).
         page.write_text(text + "\nhand edit\n")
-        self.assertEqual(check_generated.main(["--root", str(self.root), "--no-index"], root=self.root), 1)
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--all", "--no-index"], root=self.root), 1)
+        self.assertEqual(
+            check_generated.main(["--root", str(self.root), "--run", str(r1), "--no-index"], root=self.root), 1
+        )
         page.write_bytes(first_bytes)
-        self.assertEqual(check_generated.main(["--root", str(self.root)], root=self.root), 0)
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--all"], root=self.root), 0)
 
         # A partial single-run publish must NOT overwrite the full-coverage joined page.
         self.assertEqual(report_run.main(["--run-dir", str(r1)], root=self.root), 0)
@@ -539,7 +542,7 @@ class PublishJoinTest(unittest.TestCase):
         self.assertIn("- 8T:", text)
 
         self.assertEqual(gen_index.main(["--check"], root=self.root), 0)
-        self.assertEqual(check_generated.main(["--root", str(self.root)], root=self.root), 0)
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--all"], root=self.root), 0)
 
         # Throughput loader reads all three thread counts from the joined tuple.
         joined_cells = throughput.load_run((r1, r4, r8), dtype="f64", order="c")
@@ -794,8 +797,8 @@ class PublishJoinTest(unittest.TestCase):
         self.assertEqual(len(cur), 1)
         self.assertEqual(cur[0][1]["threads"]["counts"], [1, 4, 8])
 
-        # check_generated still validates the joined page cleanly.
-        self.assertEqual(check_generated.main(["--root", str(self.root)], root=self.root), 0)
+        # check_generated still validates the joined page cleanly under --all too.
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--all"], root=self.root), 0)
 
     def test_b1_unreadable_join_is_reported_not_silently_skipped(self):
         r1 = self._create_run(1)
@@ -962,7 +965,65 @@ class PublishJoinTest(unittest.TestCase):
         self.assertIn("- hostnames (per joined run): 1T: `node01`, 4T: `node02`, 8T: `node01`", text)
         self.assertIn("4T: shared domain 4T; 8T: whole host 8T", text)
         self.assertIn("recorder affinity `4T: 0-3; 8T: 0-7`", text)
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--all"], root=self.root), 0)
+
+    def test_d1_joined_page_stays_stable_across_renderer_changes(self):
+        r1 = self._create_run(1)
+        r4 = self._create_run(4)
+        r8 = self._create_run(8)
+        self.assertEqual(publish_report.main([str(r1), str(r4), str(r8)], root=self.root), 0)
+        page = publish_report.page_path(campaign.load(r1 / "run.yaml"))
+
+        # Turn the fixture campaign into a git repo so `--base` tracks changes.
+        git(self.root, "init", "-q")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "publish joined page")
+
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--base", "HEAD"], root=self.root), 0)
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--all"], root=self.root), 0)
+
+        # Simulate an older joined page committed before a renderer format change: body differs
+        # from today's renderer, while the canonical header and archived runs are unchanged.
+        original_text = page.read_text()
+        page.write_text(original_text + "\n<!-- older renderer prose -->\n")
+        git(self.root, "commit", "-q", "-am", "older joined page format")
+
+        # Unchanged since --base (and under bare check_generated): must STAY VALID without
+        # requiring mandatory re-publishing.
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--base", "HEAD"], root=self.root), 0)
         self.assertEqual(check_generated.main(["--root", str(self.root)], root=self.root), 0)
+        # Under --all, re-rendering compares against today's renderer and flags the difference.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                check_generated.main(["--root", str(self.root), "--all", "--no-index"], root=self.root), 1
+            )
+
+        # Hand-editing the joined page itself makes it changed since --base, so --base catches it.
+        page.write_text(original_text + "\n<!-- hand edit after base -->\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                check_generated.main(["--root", str(self.root), "--base", "HEAD", "--no-index"], root=self.root), 1
+            )
+        # Restore page to HEAD, then modify one constituent run's CSV: --base catches that too.
+        git(self.root, "checkout", "--", str(page.relative_to(self.root)))
+        csv_path = r4 / "run0-small-4t.csv"
+        csv_orig = csv_path.read_bytes()
+        csv_path.write_bytes(csv_orig.replace(b"0.4000", b"0.5000", 1))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                check_generated.main(["--root", str(self.root), "--base", "HEAD", "--no-index"], root=self.root), 1
+            )
+        csv_path.write_bytes(csv_orig)
+        self.assertEqual(check_generated.main(["--root", str(self.root), "--base", "HEAD"], root=self.root), 0)
+
+        # Non-canonical header order is always rejected even without --all or --base.
+        non_canonical = publish_report.joined_page_header(
+            [r8.relative_to(self.root), r1.relative_to(self.root), r4.relative_to(self.root)]
+        )
+        page.write_text(non_canonical + original_text.split("\n\n", 1)[1])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(check_generated.main(["--root", str(self.root), "--no-index"], root=self.root), 1)
+        git(self.root, "checkout", "--", str(page.relative_to(self.root)))
 
     def test_b3_all_fail_closed_rejections_table_driven(self):
         self._enable_v2_descriptor()

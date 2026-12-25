@@ -6,14 +6,18 @@
 A contributor commits run directories; everything else that is committed is generated, and this
 is the check that nobody edited it by hand:
 
-1. every published page is its source run's `report.md` under the publication header, byte for
-   byte (a page that names no readable source run fails: that is the case the check exists for);
+1. every published page is checked against its source run(s): a single-run page must match its
+   source run's `report.md` under the publication header byte for byte, and a joined page must
+   name readable, compatible archived runs in canonical order (a page that names no readable source
+   run fails: that is the case the check exists for);
 2. every run changed since `--base` (or each `--run`, or every run with `--all`) regenerates its
-   `report.md` from its CSVs byte for byte. Only changed runs, because a report written by an
-   older toolkit is not expected to match today's renderer, and regenerating every run on every
-   push would be the expensive part of CI. A run recorded under a historical suite id (renamed,
-   `aliases.suites`) is rendered against the declaration it recorded, as `report_run` renders it
-   (`report_run.declaration_for`);
+   `report.md` from its CSVs byte for byte, and every joined page whose page or constituent runs
+   changed since `--base` (or whose constituent runs match `--run`, or every joined page with
+   `--all`) regenerates byte for byte from its archived runs. Only changed runs and changed joined
+   pages, because a report written by an older toolkit is not expected to match today's renderer,
+   and regenerating every run on every push would be the expensive part of CI. A run recorded under
+   a historical suite id (renamed, `aliases.suites`) is rendered against the declaration it
+   recorded, as `report_run` renders it (`report_run.declaration_for`);
 3. the index is current (`gen_index --check`).
 
 Charts, comparisons and trends are not committed (the site generates them), so there is nothing
@@ -30,7 +34,7 @@ from .campaign import load, page_sources, record_pages
 from .publish_report import page_header
 
 
-def check_pages(d):
+def check_pages(d, *, rerender_joined=None):
     errors = []
     for page in record_pages(d.root / d.data['result_dir']):
         rel = page.relative_to(d.root)
@@ -49,21 +53,53 @@ def check_pages(d):
                 errors.append(f'{rel}: differs from {source.relative_to(d.root)}/report.md under the '
                               f'publication header (re-publish it with publish_report, do not edit it)')
             continue
-        missing = [s.relative_to(d.root) for s in sources if not (s / 'run.yaml').exists()]
+        missing = [
+            s.relative_to(d.root) if s.is_relative_to(d.root) else s
+            for s in sources if not (s / 'run.yaml').exists()
+        ]
         if missing:
             errors.append(f'{rel}: joined source run(s) missing run.yaml: '
                           + ', '.join(str(m) for m in missing))
             continue
         try:
-            _, _, _, expected_text = publish_report.render_joined_page(
-                sources, exact_declaration=False, check_coverage=False)
+            ordered, _ = publish_report.join_manifests(
+                [(s, load(s / 'run.yaml')) for s in sources], check_coverage=False)
+            rel_dirs = [src_dir.relative_to(d.root) for src_dir, _ in ordered]
         except (SystemExit, Exception) as error:
             errors.append(f'{rel}: joined page cannot be regenerated: {error}')
             continue
-        if page.read_bytes() != expected_text.encode():
-            errors.append(f'{rel}: differs from what publish_report writes from its joined runs '
+        expected_header = publish_report.joined_page_header(rel_dirs).encode()
+        if not page.read_bytes().startswith(expected_header):
+            errors.append(f'{rel}: joined page header differs from canonical source order '
                           f'(re-publish it with publish_report, do not edit it)')
+            continue
+        if rerender_joined == 'all' or (rerender_joined is not None and page.resolve() in rerender_joined):
+            try:
+                _, _, _, expected_text = publish_report.render_joined_page(
+                    sources, exact_declaration=False, check_coverage=False)
+            except (SystemExit, Exception) as error:
+                errors.append(f'{rel}: joined page cannot be regenerated: {error}')
+                continue
+            if page.read_bytes() != expected_text.encode():
+                errors.append(f'{rel}: differs from what publish_report writes from its joined runs '
+                              f'(re-publish it with publish_report, do not edit it)')
     return errors
+
+
+def changed_pages(d, base):
+    """Published record pages changed since `base`, committed, staged, or untracked."""
+    result_dir = d.root / d.data['result_dir']
+    rel = result_dir.relative_to(d.root).as_posix()
+
+    def names(*args):
+        out = subprocess.run(['git', '-C', str(d.root), *args, '--', rel], capture_output=True, text=True)
+        if out.returncode != 0:
+            raise SystemExit(f'ERROR: git {" ".join(args)} failed: {out.stderr.strip()}')
+        return out.stdout.splitlines()
+
+    paths = names('diff', '--name-only', '--relative', base) + names('ls-files', '--others', '--exclude-standard')
+    changed = {(d.root / name).resolve() for name in paths if name}
+    return [page for page in record_pages(result_dir) if page.resolve() in changed]
 
 
 def changed_runs(d, base):
@@ -140,16 +176,35 @@ def main(argv=None, root=None):
     args = ap.parse_args(argv)
     d = descriptor.set_root(root or args.root or os.environ.get('CAMPAIGN_ROOT') or '.')
 
-    errors = check_pages(d)
+    extra_errors = []
     if args.all:
         runs = all_runs(d)
+        rerender_joined = 'all'
     elif args.run:
         runs = [path.resolve() for path in args.run]
+        run_set = set(runs)
+        rerender_joined = {
+            page.resolve()
+            for page in record_pages(d.root / d.data['result_dir'])
+            if len(sources := page_sources(page)) > 1
+            and any(s.resolve() in run_set for s in sources)
+        }
     elif args.base:
         runs = changed_runs(d, args.base)
-        errors += orphaned_runs(d, args.base)
+        run_set = {r.resolve() for r in runs}
+        touched_pages = {p.resolve() for p in changed_pages(d, args.base)}
+        rerender_joined = {
+            page.resolve()
+            for page in record_pages(d.root / d.data['result_dir'])
+            if len(sources := page_sources(page)) > 1
+            and (page.resolve() in touched_pages
+                 or any(s.resolve() in run_set for s in sources))
+        }
+        extra_errors = orphaned_runs(d, args.base)
     else:
         runs = []
+        rerender_joined = None
+    errors = check_pages(d, rerender_joined=rerender_joined) + extra_errors
     for run in runs:
         errors += check_report(d, run)
     index = 0 if args.no_index else gen_index.main(['--check'], root=d.root)

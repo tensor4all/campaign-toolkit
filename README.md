@@ -492,7 +492,11 @@ Single-run invocation (`publish_report <run_dir>`) is unchanged. For multi-run p
   argument order, rendered into one combined page whose header names all archived source run
   directories (`<!-- generated from joined runs: ... -->`), and indexed by `gen_index --write`
   with full coverage. `check_generated`, `gen_index`, `figures`, `trend`, and `site` read the
-  archived source runs directly from that header.
+  archived source runs directly from that header. Like single-run pages, `check_generated`
+  always checks a joined page's provenance header and archived manifests, and re-renders the
+  joined page byte for byte only when the page or one of its source runs changed since `--base`
+  (or under `--all` / matching `--run`), so existing joined pages stay stable across renderer
+  changes.
 
 ### The order of a result page
 
