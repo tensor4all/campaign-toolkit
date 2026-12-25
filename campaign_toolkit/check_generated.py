@@ -204,6 +204,14 @@ def main(argv=None, root=None):
     else:
         runs = []
         rerender_joined = None
+    pages = record_pages(d.root / d.data['result_dir'])
+    joined_pages = [page for page in pages if len(page_sources(page)) > 1]
+    if rerender_joined == 'all':
+        not_rerendered = 0
+    elif rerender_joined is None:
+        not_rerendered = len(joined_pages)
+    else:
+        not_rerendered = sum(1 for page in joined_pages if page.resolve() not in rerender_joined)
     errors = check_pages(d, rerender_joined=rerender_joined) + extra_errors
     for run in runs:
         errors += check_report(d, run)
@@ -212,7 +220,8 @@ def main(argv=None, root=None):
         errors.append('the index is not what gen_index writes (see above)')
     for error in errors:
         print(f'ERROR: {error}')
-    print(f'checked {len(record_pages(d.root / d.data["result_dir"]))} pages, {len(runs)} regenerated reports'
+    print(f'checked {len(pages)} pages, {len(runs)} regenerated reports, '
+          f'{not_rerendered} joined pages not re-rendered'
           f'{"" if args.no_index else ", the index"}: {"FAILED" if errors else "ok"}')
     return 1 if errors else 0
 
