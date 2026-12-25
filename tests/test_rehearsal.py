@@ -86,7 +86,10 @@ class RehearsalTest(unittest.TestCase):
             self.calls.append(("verify", int(option("--threads")[0]), option("--n")))
         if "--csv" in args and "verify" in args:  # the v2 verification census
             self.write_csv(pathlib.Path(args[args.index("--csv") + 1]), option("--family"), option("--n"),
-                           option("--rows"), option("--threads")[0], 2)
+                           option("--rows"), option("--threads")[0], 2,
+                           dtypes=option("--dtype"),
+                           regime=option("--regime")[0] if "--regime" in args else "small",
+                           batch=option("--batch")[0] if "--batch" in args else "1")
         if "--csv" in args and "verify" not in args:
             path = pathlib.Path(args[args.index("--csv") + 1])
             threads, shapes = option("--threads")[0], option("--n")
@@ -94,17 +97,21 @@ class RehearsalTest(unittest.TestCase):
             rows = option("--rows")
             turn = int(option("--rotate-rows")[0]) if "--rotate-rows" in args else 0
             self.write_csv(path, option("--family"), shapes, rows[turn:] + rows[:turn], threads,
-                           int(option("--reps")[0]))
+                           int(option("--reps")[0]),
+                           dtypes=option("--dtype"),
+                           regime=option("--regime")[0] if "--regime" in args else "small",
+                           batch=option("--batch")[0] if "--batch" in args else "1")
             # the CPUs the "measured process" was allowed, in the range-compressed spelling
             cpus = record_run.parse_cpu_list(args[1])
             pathlib.Path(f"{path}.affinity").write_text(
                 f"observed_cpus: {record_run.format_cpu_list(cpus).replace(' ', '')}\nplacement: declared\n")
         return subprocess.CompletedProcess(args, 0, stdout="all comparisons within tolerance", stderr="")
 
-    def write_csv(self, path, families, shapes, rows, threads, reps):
+    def write_csv(self, path, families, shapes, rows, threads, reps, dtypes=("f64",), regime="small", batch="1"):
         samples = json.dumps([0.4] * reps).replace(",", ";")
-        lines = [f'small,{family},f64,{n},{n},1,{row},{threads},0.4000,400.0000,ok,,"{samples.replace(";", ",")}",'
-                 f'{threads},{threads}' for family in families for n in shapes for row in rows]
+        lines = [f'{regime},{family},{dtype},{n},{n},{batch},{row},{threads},0.4000,400.0000,ok,,'
+                 f'"{samples.replace(";", ",")}",{threads},{threads}'
+                 for family in families for dtype in dtypes for n in shapes for row in rows]
         path.write_text("regime,family,dtype,m,n,batch,row,threads,total_ms,per_item_us,status,note,samples_ms,"
                         "pool_threads,vendor_threads\n" + "\n".join(lines) + "\n")
 
@@ -187,10 +194,20 @@ class RehearsalTest(unittest.TestCase):
         self.assertEqual(self.runs(), [])
 
     def test_an_exact_selection_is_rehearsed_on_its_own_smallest_shape(self):
-        code, err = self.record("--rehearse-only", "--cells", "small/mul/8/f64/-/1",
-                                "--cells", "small/solve/8/f64/-/1")
+        seen_families = []
+
+        def process(args, **kwargs):
+            done = self.process(args, **kwargs)
+            if "run" in args and "--family" in args:
+                seen_families.append(args[args.index("--family") + 1].split(","))
+            return done
+
+        with mock.patch.object(subprocess, "run", process):
+            code, err = self.record("--rehearse-only", "--cells", "small/mul/8/f64/-/1",
+                                    "--cells", "small/solve/8/f64/-/1")
         self.assertEqual(code, 0, err)
-        self.assertEqual([c[3] for c in self.calls if c[0] == "run"], [["8"], ["8"]])
+        self.assertEqual([c[3] for c in self.calls if c[0] == "run"], [["8"]])
+        self.assertEqual(seen_families, [["mul", "solve"]])
 
     def test_a_v2_campaign_rehearses_with_the_least_its_validator_accepts(self):
         campaign = self.root / "benchmarks/campaign.yaml"
@@ -325,6 +342,101 @@ class RehearsalTest(unittest.TestCase):
                  for dtype in dtypes for order in ("c", "f")]
         kept = {(c["family"], c["dtype"], c["order"]) for c in record_run.rehearsal_cells(cells)}
         self.assertEqual(kept, {("a", "f64", "c"), ("a", "f64", "f"), ("b", "c64", "c"), ("b", "c64", "f")})
+
+    def test_repeated_regime_with_two_dtypes_stops_at_rehearsal_not_after_timing(self):
+        campaign = self.root / "benchmarks/campaign.yaml"
+        data = yaml.safe_load(campaign.read_text())
+        data["timing"] = {"version": 2, "reps": 5, "aa": 3, "prime_ms": 500}
+        campaign.write_text(yaml.safe_dump(data, sort_keys=False))
+        path = self.root / test_toolkit.SUITE_REL
+        suite = yaml.safe_load(path.read_text())
+        suite["family_groups"] = {"g1": ["mul"], "g2": ["solve"]}
+        suite["runs"][0]["dtypes"] = ["f64", "c64"]
+        suite["runs"][0]["populations"] = [
+            {"regime": "small", "groups": ["g1"], "n": ["4", "8"], "batch": [1]},
+            {"regime": "small", "groups": ["g2"], "n": ["4", "8"], "batch": [1]},
+        ]
+        path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        descriptor.set_root(self.root)
+        (self.root / "fixturebench").write_text("binary\n")
+        self.patch(record_run, "toolkit_identity", mock.Mock(return_value={
+            "commit": self.original["library"]["commit"], "dirty": False,
+            "measured_path": str(test_toolkit.TOOLKIT)}))
+        code, err = self.record("--no-publish")
+        self.assertIsInstance(code, str, f"expected rehearsal refusal, got code={code!r}\n{err}")
+        self.assertIn("rehearsal failed at step 'validate_run'", code)
+        self.assertIn("$.verification_files: array items are not unique", code)
+        self.assertEqual(self.timed_calls(), [], "no real cell should be timed before rehearsal fails")
+
+    def test_rehearsal_groups_families_sharing_dtype_batch_and_shape_into_one_process(self):
+        campaign = self.root / "benchmarks/campaign.yaml"
+        data = yaml.safe_load(campaign.read_text())
+        data["measured"]["order_env"] = "FIXTURE_ORDER"
+        campaign.write_text(yaml.safe_dump(data, sort_keys=False))
+        path = self.root / test_toolkit.SUITE_REL
+        suite = yaml.safe_load(path.read_text())
+        suite["family_groups"] = {
+            "wide": ["f1", "f2", "f3", "f4", "f5", "f6"],
+            "mid": ["f1", "f2", "f3", "f4"],
+            "one": ["f1"],
+        }
+        suite["runs"][0]["dtypes"] = ["f64", "c64"]
+        suite["runs"][0]["order"] = ["c", "f"]
+        suite["runs"][0]["populations"] = [
+            {"regime": "small", "groups": ["wide"], "n": ["4", "8"], "batch": [1]},
+            {"regime": "medium", "groups": ["mid"], "n": ["16", "32"], "batch": [1]},
+            {"regime": "single", "groups": ["one"], "n": ["4", "8"], "batch": [4]},
+        ]
+        path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        descriptor.set_root(self.root)
+        verify_invocations = []
+        run_invocations = []
+
+        def process(args, **kwargs):
+            done = self.process(args, **kwargs)
+            if "--dtype" in args:
+                order = kwargs["env"].get("FIXTURE_ORDER")
+                entry = (
+                    args[args.index("--regime") + 1] if "--regime" in args else None,
+                    args[args.index("--family") + 1].split(","),
+                    args[args.index("--dtype") + 1].split(","),
+                    args[args.index("--n") + 1].split(","),
+                    args[args.index("--batch") + 1],
+                    order,
+                )
+                if "verify" in args:
+                    verify_invocations.append(entry)
+                elif "run" in args:
+                    run_invocations.append(entry)
+                if "--csv" in args:
+                    csv_path = pathlib.Path(args[args.index("--csv") + 1])
+                    header, *rows = csv_path.read_text().splitlines()
+                    csv_path.write_text("\n".join([f"{header},order", *(f"{row},{order}" for row in rows)]) + "\n")
+            return done
+
+        with mock.patch.object(subprocess, "run", process):
+            code, err = self.record("--rehearse-only")
+        self.assertEqual(code, 0, err)
+        # Rehearsal process counts per pass:
+        # small (6 families, 2 dtypes) -> 2 processes (5 families in f64, 1 in c64)
+        # medium (4 families, 2 dtypes) -> 2 processes (3 families in f64, 1 in c64)
+        # single (1 family, 2 dtypes) -> 1 process (1 family, f64+c64)
+        # Total: 5 processes per pass instead of 12 (6 + 4 + 2).
+        self.assertEqual(len(run_invocations), 5, run_invocations)
+        self.assertEqual(len(verify_invocations), 5, verify_invocations)
+        # Every population still covers all of its families and both dtypes on its smallest shape/batch.
+        by_regime = {}
+        for regime, families, dtypes_used, shapes, batch, order in run_invocations:
+            by_regime.setdefault(regime, []).append((families, dtypes_used, shapes, batch, order))
+        self.assertEqual(len(by_regime["small"]), 2)
+        self.assertEqual({f for fams, *_ in by_regime["small"] for f in fams},
+                         {"f1", "f2", "f3", "f4", "f5", "f6"})
+        self.assertEqual({d for _, ds, *_ in by_regime["small"] for d in ds}, {"f64", "c64"})
+        self.assertEqual(len(by_regime["medium"]), 2)
+        self.assertEqual({f for fams, *_ in by_regime["medium"] for f in fams}, {"f1", "f2", "f3", "f4"})
+        self.assertEqual({d for _, ds, *_ in by_regime["medium"] for d in ds}, {"f64", "c64"})
+        self.assertEqual(len(by_regime["single"]), 1)
+        self.assertEqual(by_regime["single"][0], (["f1"], ["f64", "c64"], ["4"], "4", "c"))
 
     def test_a_later_arm_disagreeing_across_implementations_leaves_no_arm_timed(self):
         reference = self.root / "reference"
@@ -556,6 +668,10 @@ class RehearsalTest(unittest.TestCase):
         (self.root / "bin").mkdir(exist_ok=True)
         # `true` is /usr/bin/true on macOS; `copy`, not `copy2`: its protected file flags cannot be copied.
         shutil.copy(shutil.which("true"), self.root / "bin" / "bench")
+        if shutil.which("ldd") is None:
+            fake_ldd = self.root / "bin" / "ldd"
+            fake_ldd.write_text("#!/bin/sh\necho 'libc.so.6 => /lib/libc.so.6'\n")
+            fake_ldd.chmod(0o755)
         for base in (self.root, self.checkout):
             pinned = base / "benchmarks" / "scripts" / "pinned.sh"
             pinned.parent.mkdir(parents=True, exist_ok=True)
@@ -563,8 +679,11 @@ class RehearsalTest(unittest.TestCase):
         (self.root / "job.sbatch").write_text("#!/bin/sh\n")
 
     def _local_submit_dry_run(self, *extra, cwd):
+        env = dict(os.environ)
+        env["PATH"] = f"{self.root / 'bin'}{os.pathsep}{env.get('PATH', '')}"
+
         def runner(cmd):
-            done = REAL_SUBPROCESS_RUN(cmd, cwd=str(cwd), capture_output=True, text=True)
+            done = REAL_SUBPROCESS_RUN(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
             return submit.CommandResult(done.returncode, done.stdout, done.stderr)
 
         self.age_fixture_runs()

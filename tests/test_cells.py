@@ -156,6 +156,30 @@ class SelectorUnitTest(unittest.TestCase):
         self.assertEqual(len(expected), 2)
         self.assertTrue(all(cell[0] == "small" and cell[1] == "mul" for cell in expected))
 
+    def test_group_for_invocation_combines_exact_cartesian_slices(self):
+        # Families sharing dtype, batch and shape combine into one process; differing shapes stay split.
+        selected = [
+            {"regime": "r", "family": "f1", "dtype": "f64", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "f2", "dtype": "c64", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "f3", "dtype": "f64", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "f4", "dtype": "f64", "shape": "8", "batch": 1, "threads": 1},
+        ]
+        self.assertEqual(cells.group_for_invocation(selected), [
+            {"families": ["f1", "f3"], "dtypes": ["f64"], "batch": 1, "shapes": ["4"]},
+            {"families": ["f2"], "dtypes": ["c64"], "batch": 1, "shapes": ["4"]},
+            {"families": ["f4"], "dtypes": ["f64"], "batch": 1, "shapes": ["8"]},
+        ])
+        # A single family across multiple dtypes with the same batch and shapes also runs in one process.
+        single_family = [
+            {"regime": "r", "family": "gemm", "dtype": "f32", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "gemm", "dtype": "f64", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "gemm", "dtype": "c32", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "gemm", "dtype": "c64", "shape": "4", "batch": 1, "threads": 1},
+        ]
+        self.assertEqual(cells.group_for_invocation(single_family), [
+            {"families": ["gemm"], "dtypes": ["f32", "f64", "c32", "c64"], "batch": 1, "shapes": ["4"]},
+        ])
+
 
 class SelectorRecordTest(unittest.TestCase):
     def setUp(self):

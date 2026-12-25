@@ -320,17 +320,46 @@ def check_complete_orders(selected, declared):
 
 
 def group_for_invocation(cells):
-    """Group cells into exact (family, dtype, batch) invocations carrying their shapes."""
-    groups: dict[tuple, list[str]] = {}
+    """Group cells into exact (families, dtypes, batch, shapes) invocations.
+
+    Families that share dtype, batch and the exact set of shapes run in one harness
+    process (`--family a,b,c`), and then invocations that share families, batch and
+    shapes combine their dtypes (`--dtype f64,c64`). Each invocation's Cartesian
+    product stays identical to the selected cells.
+    """
+    by_family: dict[tuple, list[str]] = {}
     for cell in cells:
-        key = (cell["family"], cell["dtype"], cell.get("batch", 1))
-        shapes = groups.setdefault(key, [])
+        key = (cell["family"], cell["dtype"], int(cell.get("batch", 1)))
+        shapes = by_family.setdefault(key, [])
         if cell["shape"] not in shapes:
             shapes.append(cell["shape"])
-    return [
-        {"family": family, "dtype": dtype, "batch": batch, "shapes": shapes}
-        for (family, dtype, batch), shapes in groups.items()
-    ]
+    by_dtype: dict[tuple, dict] = {}
+    for (family, dtype, batch), shapes in by_family.items():
+        merge_key = (dtype, batch, frozenset(shapes))
+        entry = by_dtype.get(merge_key)
+        if entry is None:
+            by_dtype[merge_key] = {
+                "families": [family],
+                "dtype": dtype,
+                "batch": batch,
+                "shapes": shapes,
+            }
+        else:
+            entry["families"].append(family)
+    merged: dict[tuple, dict] = {}
+    for entry in by_dtype.values():
+        merge_key = (frozenset(entry["families"]), entry["batch"], frozenset(entry["shapes"]))
+        combined = merged.get(merge_key)
+        if combined is None:
+            merged[merge_key] = {
+                "families": list(entry["families"]),
+                "dtypes": [entry["dtype"]],
+                "batch": entry["batch"],
+                "shapes": list(entry["shapes"]),
+            }
+        else:
+            combined["dtypes"].append(entry["dtype"])
+    return list(merged.values())
 
 
 def selected_record_cells(cells):

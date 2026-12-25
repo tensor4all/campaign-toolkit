@@ -1317,6 +1317,20 @@ def smallest_shape(shapes, family=""):
 PREFLIGHT_FULL_VERIFY_CELLS = 200
 
 
+def _cells_for_population(selected_cells, population):
+    """Return the selected cells belonging to one declared/covered population entry."""
+    families = set(population["families"])
+    shapes = {str(n) for n in population["n"]}
+    batches = {int(b) for b in population["batch"]}
+    return [
+        c for c in selected_cells
+        if c["regime"] == population["regime"]
+        and c["family"] in families
+        and str(c["shape"]) in shapes
+        and int(c.get("batch", 1)) in batches
+    ]
+
+
 def rehearsal_cells(selected, order=None):
     """Cover the families and dtypes of each population/thread row without crossing both axes."""
     groups = {}
@@ -1659,13 +1673,24 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
     if rehearsing and not args.cells:
         covered = [dict(p, n=[smallest_shape(p["n"])], batch=[min(p["batch"], key=int)]) for p in covered]
         if len(dtypes) > 1:
-            selected_cells = rehearsal_cells([
-                {"regime": p["regime"], "family": family, "shape": p["n"][0], "dtype": dtype,
-                 "order": layout, "threads": t, "batch": int(p["batch"][0])}
-                for p in covered for family in p["families"] for dtype in dtypes
-                for layout in (order or [""]) for t in threads
-            ], rehearsal_order)
-            covered = list({p["regime"]: p for p in covered}.values())
+            selected_cells = []
+            seen_cells = set()
+            for p in covered:
+                pop_cells = rehearsal_cells([
+                    {"regime": p["regime"], "family": family, "shape": p["n"][0], "dtype": dtype,
+                     "order": layout, "threads": t, "batch": int(p["batch"][0])}
+                    for family in p["families"] for dtype in dtypes
+                    for layout in (order or [""]) for t in threads
+                ], rehearsal_order)
+                for cell in pop_cells:
+                    key = cell_selector.cell_key(cell) + (int(cell.get("batch", 1)),)
+                    if key not in seen_cells:
+                        seen_cells.add(key)
+                        selected_cells.append(cell)
+            declared_full_cells = cell_selector.declared_cells(suite, collector_name or arm, args.profile)
+            selected_keys = {cell_selector.cell_key(c) + (int(c.get("batch", 1)),) for c in selected_cells}
+            full_keys = {cell_selector.cell_key(c) + (int(c.get("batch", 1)),) for c in declared_full_cells}
+            selector_full = selected_keys == full_keys
     if not covered or not threads:
         sys.exit("ERROR: the selected regimes/families/shapes leave no population or thread row; "
                  "nothing would be measured")
@@ -2048,10 +2073,11 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
     verified_n = []
     for population in covered:
         if selected_cells is not None:
-            regime_cells = [c for c in selected_cells if c["regime"] == population["regime"]]
-            selected_shapes = list(dict.fromkeys(c["shape"] for c in regime_cells))
+            pop_cells = _cells_for_population(selected_cells, population)
+            selected_shapes = list(dict.fromkeys(c["shape"] for c in pop_cells))
             population_n = timing_evidence.narrow_verify_shapes(selected_shapes, narrow_n)
         else:
+            pop_cells = None
             population_n = verify_population_shapes(population, narrow_n)
         verified_n.append({"regime": population["regime"], "shapes": [str(n) for n in population_n]})
         for t in verify_threads:
@@ -2060,9 +2086,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             if check_only and not cross_arm:
                 if selected_cells is not None:
                     census = len(timing_evidence.expected_cells({
-                        "run_spec": {"cells": [c for c in selected_cells
-                                               if c["regime"] == population["regime"]
-                                               and str(c["threads"]) == str(t) and c["shape"] in population_n],
+                        "run_spec": {"cells": [c for c in pop_cells
+                                               if str(c["threads"]) == str(t) and c["shape"] in population_n],
                                      "engines": list(engines)},
                         "threads": {"counts": [t]}}))
                 else:
@@ -2075,9 +2100,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             out = run_dir / f"{stem}.txt"
             guard = run_dir / f"{stem}.guard"
             if selected_cells is not None:
-                cells_group = [c for c in selected_cells
-                               if c["regime"] == population["regime"]
-                               and str(c["threads"]) == str(t)
+                cells_group = [c for c in pop_cells
+                               if str(c["threads"]) == str(t)
                                and c["shape"] in population_n]
                 if not cells_group:
                     continue
@@ -2100,8 +2124,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                          "--threads", str(t),
                          "--n", ",".join(invocation["shapes"]),
                          "--batch", str(invocation["batch"]),
-                         "--dtype", invocation["dtype"],
-                         "--family", invocation["family"],
+                         "--dtype", ",".join(invocation["dtypes"]),
+                         "--family", ",".join(invocation["families"]),
                          "--rows", ",".join(engines),
                          *(['--regime', population['regime'], '--csv', str(part_csv)]
                            if write_verify_csv else [])],
@@ -2276,9 +2300,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                 stem = f"run{rep}-{population['regime']}-{t}t"
                 cells_group = None
                 if selected_cells is not None:
-                    cells_group = [c for c in selected_cells
-                                   if c["regime"] == population["regime"]
-                                   and str(c["threads"]) == str(t)]
+                    cells_group = [c for c in _cells_for_population(selected_cells, population)
+                                   if str(c["threads"]) == str(t)]
                     if not cells_group:
                         continue
                 measured_spec = cpu_sets[str(t)]
@@ -2340,8 +2363,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                                  "--threads", str(t),
                                  "--n", ",".join(invocation["shapes"]),
                                  "--batch", str(invocation["batch"]),
-                                 "--dtype", invocation["dtype"],
-                                 "--family", invocation["family"],
+                                 "--dtype", ",".join(invocation["dtypes"]),
+                                 "--family", ",".join(invocation["families"]),
                                  "--regime", population["regime"],
                                  "--rows", ",".join(engines),
                                  "--reps", str(args.reps), "--prime-ms", str(args.prime_ms),
@@ -2489,7 +2512,12 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
     # timing cell of the run failed there is nothing to publish and the cause is the build or the
     # environment, not a cell, so the run stops here with the archives kept.
     if selected_cells is not None:
-        cells_total = args.aa * len({(c["regime"], str(c["threads"])) for c in selected_cells})
+        cells_total = args.aa * sum(
+            1
+            for population in covered
+            for t in threads
+            if any(str(c["threads"]) == str(t) for c in _cells_for_population(selected_cells, population))
+        )
     else:
         cells_total = args.aa * len(covered) * len(threads)
     if failed_cells and len(failed_cells) == cells_total:
