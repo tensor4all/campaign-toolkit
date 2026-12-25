@@ -3,12 +3,16 @@ import io
 import json
 import os
 import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from campaign_toolkit import record_run, submit, submit_chain
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class SubmitChainTests(unittest.TestCase):
@@ -138,3 +142,92 @@ class SubmitChainTests(unittest.TestCase):
         self.outcomes = [(79, True, 'baseline rejected\n')] * 3 + [(0, True, '')]
         self.assertEqual(self.cli('--pilot-job-id', '101')[0], 0)
         self.assertEqual(len(self.calls), 5)
+
+    def test_real_subprocess_post_measure_discard_and_sigkill(self):
+        shim_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (shim_dir / 'sitecustomize.py').write_text(
+            'import os, sys\n'
+            'mode = os.environ.get("CTK_TEST_WORKER_MODE")\n'
+            'if mode:\n'
+            '    from campaign_toolkit import record_run\n'
+            '    def _fake_main(argv=None, root=None, *, on_row=None, on_post_measure_discard=None):\n'
+            '        if mode == "ok":\n'
+            '            if on_row:\n'
+            '                on_row()\n'
+            '            return 0\n'
+            '        if mode == "discarded":\n'
+            '            if on_post_measure_discard:\n'
+            '                on_post_measure_discard()\n'
+            '            sys.exit("ERROR: run refused (exit 75) for warm 1T (repeat 0): '
+            'pinned.sh: no valid run on cpus 0")\n'
+            '        raise AssertionError(f"unexpected mode: {mode}")\n'
+            '    record_run.main = _fake_main\n',
+            encoding='utf-8',
+        )
+
+        modes = []
+        calls = []
+        receipts = []
+
+        def real_sbatch(argv):
+            calls.append(argv)
+            mode = modes.pop(0)
+            job = str(200 + len(calls))
+            wrap = next(arg for arg in argv if arg.startswith('--wrap=')).removeprefix('--wrap=')
+            err_path = Path(next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--error=')))
+            _, _, _, _, receipt_path, *_ = shlex.split(wrap)
+            receipts.append((mode, Path(receipt_path)))
+            env = dict(os.environ, SLURM_JOB_ID=job, CTK_TEST_WORKER_MODE=mode)
+            existing_pp = env.get('PYTHONPATH')
+            env['PYTHONPATH'] = os.pathsep.join(
+                [str(shim_dir), str(REPO_ROOT), *([existing_pp] if existing_pp else [])]
+            )
+            with err_path.open('wb') as err_fh:
+                if mode == 'sigkill':
+                    proc = subprocess.run(
+                        [sys.executable, '-c',
+                         'import os, signal, sys; '
+                         'sys.stderr.write("slurmstepd: error: Killed\\n"); '
+                         'sys.stderr.flush(); '
+                         'os.kill(os.getpid(), signal.SIGKILL)'],
+                        stderr=err_fh, stdout=subprocess.PIPE, env=env,
+                    )
+                    rc = 128 - proc.returncode if proc.returncode < 0 else proc.returncode
+                else:
+                    proc = subprocess.run(
+                        ['bash', '-c', wrap],
+                        stderr=err_fh, stdout=subprocess.PIPE, env=env,
+                    )
+                    rc = proc.returncode
+            return submit.CommandResult(rc, job + '\n', '')
+
+        def run_cli(*extra):
+            out, err = io.StringIO(), io.StringIO()
+            rc = submit.main(
+                ['--local', '--python', sys.executable, '--chain', str(self.path), '--submit', *extra],
+                sbatch_runner=real_sbatch, stdout=out, stderr=err,
+            )
+            return rc, out.getvalue() + err.getvalue()
+
+        modes.append('ok')
+        rc, text = run_cli('--run-pilot')
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(len(calls), 1)
+
+        # Three consecutive real-subprocess post-measure discards (exit-75 SystemExit) do not hold the 4th cell.
+        modes.extend(['discarded', 'discarded', 'discarded', 'ok'])
+        rc, text = run_cli('--pilot-job-id', '201')
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(len(calls), 5)
+        discarded_receipts = [json.loads(p.read_text()) for m, p in receipts if m == 'discarded']
+        self.assertEqual(len(discarded_receipts), 3)
+        self.assertTrue(all(r['row'] is False and r.get('measured') is True for r in discarded_receipts))
+
+        # Three consecutive real-subprocess SIGKILL terminations (no receipt written) do not hold the 4th cell.
+        modes.extend(['sigkill', 'sigkill', 'sigkill', 'ok'])
+        rc, text = run_cli('--pilot-job-id', '201')
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(len(calls), 9)
+        sigkill_receipts = [p for m, p in receipts if m == 'sigkill']
+        self.assertEqual(len(sigkill_receipts), 3)
+        self.assertTrue(all(not p.exists() for p in sigkill_receipts))
