@@ -732,6 +732,29 @@ class PublishJoinTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "mixed timing_policy"):
             publish_report.main([str(r1), str(r4), str(r8_tp)], root=self.root)
 
+    def test_refuses_mixed_upstream_revision_and_merges_population_skipped(self):
+        r1 = self._create_run(
+            1, mutator=lambda m, _: m["run_spec"]["populations"][0].update({"skipped": ["solve/4"]}),
+        )
+        r4 = self._create_run(
+            4, mutator=lambda m, _: m["run_spec"]["populations"][0].update({"skipped": ["solve/8"]}),
+        )
+        r8 = self._create_run(8)
+        _, joined, _ = publish_report.join_runs([r1, r4, r8])
+        self.assertEqual(joined["run_spec"]["populations"][0]["skipped"], ["solve/4", "solve/8"])
+
+        # Mixed upstream commit is rejected before publication.
+        up_a = {"url": "https://example.invalid/up", "commit": "1" * 40, "version": "1.0", "ref": "v1", "dirty": False}
+        up_b = {"url": "https://example.invalid/up", "commit": "2" * 40, "version": "1.0", "ref": "v1", "dirty": False}
+        m1 = campaign.load(r1 / "run.yaml")
+        m4 = campaign.load(r4 / "run.yaml")
+        m8 = campaign.load(r8 / "run.yaml")
+        m1["upstream"] = up_a
+        m4["upstream"] = up_a
+        m8["upstream"] = up_b
+        with self.assertRaisesRegex(SystemExit, "mixed upstream revision"):
+            publish_report.join_manifests([(r1, m1), (r4, m4), (r8, m8)])
+
 
 if __name__ == "__main__":
     unittest.main()
