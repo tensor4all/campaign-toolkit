@@ -1578,6 +1578,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             sys.exit(f"ERROR: --vendor {arm!r} is not one of the arms this suite declares ({arms})")
         if arm is not None and arm not in d.vendor_providers:
             sys.exit(f"ERROR: unknown vendor arm {arm!r}; this campaign knows {list(d.vendor_providers)}")
+    if (collector_name is None and arm is None
+            and any("{vendor}" in token for token in d.measured.get("build_argv") or [])):
+        sys.exit(f"ERROR: suite {args.suite_id!r}: measured.build_argv requires a vendor, but "
+                 "runs[0].engines has no vendor entry")
     declared_arms = list(dict.fromkeys([*arms, *collectors]))
     # A collector arm never builds the measured binary, so by default it preflights only collectors.
     default_arms = list(collectors) if collector_name is not None else declared_arms
