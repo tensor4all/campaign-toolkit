@@ -1052,6 +1052,10 @@ def render(manifest, suite, rows, run_dir, *, source_runs=None):
          else "- guards: none, no idle gate applied"),
         *(joined_quiet_cell_lines(source_runs) if source_runs is not None
           else quiet_cell_lines(manifest, run_dir)),
+        *(["- timestamps (per joined run): " + ", ".join(
+            f"{','.join(f'{t}T' for t in src_manifest['threads']['counts'])}: `{src_manifest['timestamp']}`"
+            for _, src_manifest in source_runs)]
+          if source_runs is not None else []),
         *(["- commands (per joined run):"] + [
             f"  - {','.join(f'{t}T' for t in src_manifest['threads']['counts'])}: `{src_manifest['command']}`"
             for _, src_manifest in source_runs
@@ -1077,6 +1081,13 @@ def render(manifest, suite, rows, run_dir, *, source_runs=None):
         f"- L3 domains: `{manifest['host'].get('l3_domains') or manifest['host']['l3']}`",
         f"- OS / arch: `{manifest['host']['os']}` / `{manifest['host']['arch']}`",
         f"- hostname: `{manifest['host']['hostname']}`",
+        *(["- hostnames (per joined run): " + ", ".join(
+            f"{','.join(f'{t}T' for t in src_manifest['threads']['counts'])}: "
+            f"`{(src_manifest.get('host') or {}).get('hostname') or '-'}`"
+            for _, src_manifest in source_runs)]
+          if source_runs is not None
+          and len({(src_manifest.get("host") or {}).get("hostname") for _, src_manifest in source_runs}) > 1
+          else []),
         "- CPU sets: " + ", ".join(f"{t}T -> `{c}`"
                                    for t, c in sorted(manifest["threads"]["cpu_sets"].items(),
                                                       key=lambda kv: int(kv[0]))),

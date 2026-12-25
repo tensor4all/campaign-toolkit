@@ -1,6 +1,9 @@
 """Tests for joining multiple archived per-thread-count runs into one published page (#191)."""
+import contextlib
+import copy
 import csv
 import hashlib
+import io
 import json
 import os
 import pathlib
@@ -754,6 +757,432 @@ class PublishJoinTest(unittest.TestCase):
         m8["upstream"] = up_b
         with self.assertRaisesRegex(SystemExit, "mixed upstream revision"):
             publish_report.join_manifests([(r1, m1), (r4, m4), (r8, m8)])
+
+    def test_b1_dropped_thread_count_stays_indexed_as_declaration_changed_and_readable(self):
+        r1 = self._create_run(1)
+        r4 = self._create_run(4)
+        r8 = self._create_run(8)
+        self.assertEqual(publish_report.main([str(r1), str(r4), str(r8)], root=self.root), 0)
+        page = publish_report.page_path(campaign.load(r1 / "run.yaml"))
+        self.assertTrue(page.exists())
+
+        # Later, the suite drops 8T from its declaration ([1, 4, 8] -> [1, 4]).
+        suite_path = self.root / SUITE_REL
+        suite = yaml.safe_load(suite_path.read_text())
+        suite["runs"][0]["threads"] = [1, 4]
+        suite["runs"][0]["cpu_sets"] = ["0", "0-3"]
+        suite_path.write_text(yaml.safe_dump(suite, sort_keys=False))
+
+        # Publishing a new join with the dropped 8T still fails closed.
+        with self.assertRaisesRegex(SystemExit, r"undeclared thread count\(s\) \[8\]"):
+            publish_report.main([str(r1), str(r4), str(r8)], root=self.root)
+
+        # Readers must NOT drop the existing joined page: gen_index reports `declaration-changed`.
+        found = gen_index.collect()
+        self.assertEqual(found["join_errors"], [])
+        self.assertEqual(len(found["pages"]), 1)
+        self.assertEqual(found["pages"][0]["coverage"], "declaration-changed")
+        self.assertEqual(gen_index.main(["--write"], root=self.root), 0)
+        self.assertIn("| declaration-changed | current |", (self.root / "result/INDEX.md").read_text())
+        self.assertEqual(gen_index.main(["--check"], root=self.root), 0)
+
+        # published_full returns False (declaration-changed, not unreadable None).
+        self.assertIs(publish_report.published_full(page, suite), False)
+
+        # figures.current_runs still reads the joined page with all three thread counts.
+        cur = figures.current_runs([page])
+        self.assertEqual(len(cur), 1)
+        self.assertEqual(cur[0][1]["threads"]["counts"], [1, 4, 8])
+
+        # check_generated still validates the joined page cleanly.
+        self.assertEqual(check_generated.main(["--root", str(self.root)], root=self.root), 0)
+
+    def test_b1_unreadable_join_is_reported_not_silently_skipped(self):
+        r1 = self._create_run(1)
+        r4 = self._create_run(4)
+        r8 = self._create_run(8)
+        self.assertEqual(publish_report.main([str(r1), str(r4), str(r8)], root=self.root), 0)
+        page = publish_report.page_path(campaign.load(r1 / "run.yaml"))
+        suite = yaml.safe_load((self.root / SUITE_REL).read_text())
+
+        # Corrupt r8/run.yaml so the join is genuinely invalid (mixed library revision).
+        m8 = campaign.load(r8 / "run.yaml")
+        m8["library"]["commit"] = self.rev2
+        (r8 / "run.yaml").write_text(yaml.safe_dump(m8, sort_keys=False))
+
+        # gen_index reports the unreadable join instead of silently dropping the page.
+        found = gen_index.collect()
+        self.assertEqual(len(found["join_errors"]), 1)
+        self.assertIn("mixed library revision", found["join_errors"][0])
+
+        err_check = io.StringIO()
+        with contextlib.redirect_stderr(err_check):
+            self.assertEqual(gen_index.main(["--check"], root=self.root), 1)
+        self.assertIn("unreadable joined runs", err_check.getvalue())
+        self.assertIn("mixed library revision", err_check.getvalue())
+
+        err_write = io.StringIO()
+        with contextlib.redirect_stderr(err_write):
+            self.assertEqual(gen_index.main(["--write"], root=self.root), 1)
+        self.assertIn("unreadable joined runs", err_write.getvalue())
+
+        # figures.current_runs fails loudly instead of silently skipping the chart.
+        with self.assertRaisesRegex(SystemExit, r"unreadable joined runs.*mixed library revision"):
+            figures.current_runs([page])
+
+        # check_generated fails and reports the refusal reason.
+        out_cg = io.StringIO()
+        with contextlib.redirect_stdout(out_cg):
+            self.assertEqual(check_generated.main(["--root", str(self.root), "--no-index"], root=self.root), 1)
+        self.assertIn("mixed library revision", out_cg.getvalue())
+
+        # published_full warns on stderr instead of silently swallowing the failure.
+        err_pf = io.StringIO()
+        with contextlib.redirect_stderr(err_pf):
+            self.assertIsNone(publish_report.published_full(page, suite))
+        self.assertIn("mixed library revision", err_pf.getvalue())
+
+        # Retired suite path in gen_index.py (:265) also reports unreadable joins.
+        suite_backup = (self.root / SUITE_REL).read_text()
+        (self.root / SUITE_REL).unlink()
+        try:
+            retired_found = gen_index.collect()
+            self.assertEqual(len(retired_found["join_errors"]), 1)
+            self.assertIn("mixed library revision", retired_found["join_errors"][0])
+        finally:
+            (self.root / SUITE_REL).write_text(suite_backup)
+
+        # Missing constituent run.yaml is also reported everywhere, never silently skipped.
+        (r8 / "run.yaml").unlink()
+        missing_found = gen_index.collect()
+        self.assertEqual(len(missing_found["join_errors"]), 1)
+        self.assertIn("missing run.yaml", missing_found["join_errors"][0])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(gen_index.main(["--check"], root=self.root), 1)
+        with self.assertRaisesRegex(SystemExit, "missing run.yaml"):
+            figures.current_runs([page])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(check_generated.main(["--root", str(self.root), "--no-index"], root=self.root), 1)
+        err_pf_missing = io.StringIO()
+        with contextlib.redirect_stderr(err_pf_missing):
+            self.assertIsNone(publish_report.published_full(page, suite))
+        self.assertIn("missing run.yaml", err_pf_missing.getvalue())
+
+    def test_b2_refuses_mixed_provenance_fields(self):
+        r1 = self._create_run(1)
+        r4 = self._create_run(4)
+        r8 = self._create_run(8)
+        base1 = campaign.load(r1 / "run.yaml")
+        base4 = campaign.load(r4 / "run.yaml")
+        base8 = campaign.load(r8 / "run.yaml")
+        # Populate optional provenance fields identically on all three runs first.
+        for m in (base1, base4, base8):
+            m["host"]["numa"] = {"nodes": 2, "balancing": "0", "cpulists": {"0": "0-3", "1": "4-7"}}
+            m["host"]["power"]["smt"] = {"active": "0", "control": "off"}
+            m["build"] = {
+                "toolchain": {
+                    "rustc": "rustc 1.85.0",
+                    "rustc_release": "1.85.0",
+                    "rustflags": "-C target-cpu=native",
+                    "target_cpu": "native",
+                }
+            }
+            m["harness"]["url"] = "https://example.invalid/campaign"
+            m["upstream"] = {
+                "url": "https://example.invalid/upstream",
+                "commit": "1" * 40,
+                "version": "1.0",
+                "ref": "v1.0",
+                "dirty": False,
+            }
+            m["providers"][0]["tag"] = "v0.1.0"
+
+        # Sanity: identical provenance joins cleanly.
+        publish_report.join_manifests([(r1, base1), (r4, base4), (r8, base8)])
+
+        cases = [
+            ("host.l3", lambda m: m["host"].update({"l3": "16 MiB"}), "mixed host or power state"),
+            ("host.l3_domains", lambda m: m["host"].update({"l3_domains": "0-3: 4 MiB; 4-7: 4 MiB"}),
+             "mixed host or power state"),
+            ("host.numa.nodes", lambda m: m["host"]["numa"].update({"nodes": 4}), "mixed host or power state"),
+            ("host.numa.balancing", lambda m: m["host"]["numa"].update({"balancing": "1"}),
+             "mixed host or power state"),
+            ("host.numa.cpulists", lambda m: m["host"]["numa"]["cpulists"].update({"0": "0-1"}),
+             "mixed host or power state"),
+            ("host.power.smt", lambda m: m["host"]["power"]["smt"].update({"active": "1"}),
+             "mixed host or power state"),
+            ("vendor.build_env", lambda m: m["vendor"].update({"build_env": "FIXTURE_DYNAMIC_ARCH=0"}),
+             "mixed vendor arm"),
+            ("vendor.procs", lambda m: m["vendor"].update({"procs": 16}), "mixed vendor arm"),
+            ("build.toolchain.rustc", lambda m: m["build"]["toolchain"].update({"rustc": "rustc 1.86.0"}),
+             "mixed build.toolchain"),
+            ("build.toolchain.rustflags",
+             lambda m: m["build"]["toolchain"].update({"rustflags": "-C target-cpu=znver4"}),
+             "mixed build.toolchain"),
+            ("build.toolchain.target_cpu", lambda m: m["build"]["toolchain"].update({"target_cpu": "znver4"}),
+             "mixed build.toolchain"),
+            ("build.toolchain.missing", lambda m: m.pop("build"), "mixed build.toolchain"),
+            ("threads.env", lambda m: m["threads"]["env"].update({"OMP_NUM_THREADS": "1"}),
+             "mixed threads.env"),
+            ("library.url", lambda m: m["library"].update({"url": "https://example.invalid/other-rs"}),
+             "mixed library revision"),
+            ("upstream.url", lambda m: m["upstream"].update({"url": "https://example.invalid/other-up"}),
+             "mixed upstream revision"),
+            ("harness.url", lambda m: m["harness"].update({"url": "https://example.invalid/other-campaign"}),
+             "mixed harness revision"),
+            ("providers.tag", lambda m: m["providers"][0].update({"tag": "v0.2.0"}),
+             "mixed provider metadata"),
+        ]
+        for label, mutate, expected_msg in cases:
+            with self.subTest(field=label):
+                m8 = copy.deepcopy(base8)
+                mutate(m8)
+                with self.assertRaisesRegex(SystemExit, expected_msg):
+                    publish_report.join_manifests([(r1, base1), (r4, base4), (r8, m8)])
+
+    def test_b2_prints_per_run_differing_fields(self):
+        self._enable_v2_descriptor()
+        r1 = self._create_run(
+            1, v2=True, timestamp="2026-12-24T12:00:01Z",
+            mutator=lambda m, _: m["host"].update({"hostname": "node01"}),
+        )
+        r4 = self._create_run(
+            4, v2=True, timestamp="2026-12-24T12:05:04Z", observer_caveat="shared domain 4T",
+            mutator=lambda m, _: m["host"].update({"hostname": "node02"}),
+        )
+        r8 = self._create_run(
+            8, v2=True, timestamp="2026-12-24T12:10:08Z", observer_caveat="whole host 8T",
+            mutator=lambda m, _: m["host"].update({"hostname": "node01"}),
+        )
+        self.assertEqual(publish_report.main([str(r1), str(r4), str(r8)], root=self.root), 0)
+        page = publish_report.page_path(campaign.load(r1 / "run.yaml"))
+        text = page.read_text()
+        self.assertIn("- timestamps (per joined run): 1T: `2026-12-24T12:00:01Z`, "
+                      "4T: `2026-12-24T12:05:04Z`, 8T: `2026-12-24T12:10:08Z`", text)
+        self.assertIn("- hostnames (per joined run): 1T: `node01`, 4T: `node02`, 8T: `node01`", text)
+        self.assertIn("4T: shared domain 4T; 8T: whole host 8T", text)
+        self.assertIn("recorder affinity `4T: 0-3; 8T: 0-7`", text)
+        self.assertEqual(check_generated.main(["--root", str(self.root)], root=self.root), 0)
+
+    def test_b3_all_fail_closed_rejections_table_driven(self):
+        self._enable_v2_descriptor()
+        r1 = self._create_run(1, v2=True)
+        r4 = self._create_run(4, v2=True)
+        r8 = self._create_run(8, v2=True)
+        base1 = campaign.load(r1 / "run.yaml")
+        base4 = campaign.load(r4 / "run.yaml")
+        base8 = campaign.load(r8 / "run.yaml")
+
+        # 1. Arity and duplicate-dir checks in join_manifests & publish_joined.
+        with self.assertRaisesRegex(SystemExit, "joining runs requires at least two run directories"):
+            publish_report.join_manifests([(r1, base1)])
+        with self.assertRaisesRegex(SystemExit, "publish_joined requires at least two run directories"):
+            publish_report.publish_joined([r1])
+        with self.assertRaisesRegex(SystemExit, "duplicate run directory"):
+            publish_report.join_manifests([(r1, base1), (r1, base1)])
+
+        # 2. Missing suite declaration with check_coverage=True.
+        no_suite_1 = copy.deepcopy(base1)
+        no_suite_4 = copy.deepcopy(base4)
+        no_suite_1["suite_id"] = "nonexistent-suite"
+        no_suite_4["suite_id"] = "nonexistent-suite"
+        with self.assertRaisesRegex(SystemExit, "has no declaration; nothing to publish against"):
+            publish_report.join_manifests([(r1, no_suite_1), (r4, no_suite_4)], suite=None, check_coverage=True)
+
+        # 3. Table-driven cross-run manifest rejections covering every check in join_manifests.
+        def _set_collector(m, name="py-ref", cmd=None, env=None, skipped=None):
+            m.pop("vendor", None)
+            m["collector"] = {
+                "name": name,
+                "command": cmd if cmd is not None else ["python3", "ref.py"],
+                "env": env if env is not None else {"OMP_NUM_THREADS": "{threads}"},
+                "skipped_families": skipped if skipped is not None else {},
+            }
+
+        def _set_verify_diag(m, **overrides):
+            v = {
+                "grid": {"n": ["4", "8"]},
+                "diagnostics": ["sum", "sum_sq", "max_abs", "weighted"],
+                "tolerance": 1e-9,
+                "full_tensor_below": 64,
+                "full_tensor_rtol": 1e-8,
+                "full_tensor_atol": 1e-10,
+                "arms": ["algo", "openblas"],
+                "ok": True,
+                "status": "clean",
+                "cells": [],
+            }
+            v.update(overrides)
+            m["verification"] = v
+
+        def _exact_cell(threads, family="mul", shape="4", batch=1):
+            return {
+                "regime": "small", "family": family, "shape": shape,
+                "dtype": "f64", "order": "", "threads": threads, "batch": batch,
+            }
+
+        manifest_cases = [
+            ("mixed_suite_id", None, lambda m: m.update({"suite_id": "other-suite"}),
+             "mixed suite_id"),
+            ("mixed_suite_file", None, lambda m: m.update({"suite_file": "benchmarks/suites/other.yaml"}),
+             "mixed suite declaration"),
+            ("mixed_suite_sha256", None, lambda m: m.update({"suite_sha256": "0" * 64}),
+             "mixed suite declaration"),
+            ("mixed_target_profile", None, lambda m: m.update({"target_profile": "other-cpu"}),
+             "mixed target_profile"),
+            ("mixed_vendor_linkage", None, lambda m: m["vendor"].update({"linkage": "shared"}),
+             "mixed vendor arm"),
+            ("mixed_collector_name", lambda ms: [_set_collector(x) for x in ms],
+             lambda m: _set_collector(m, name="other-col"),
+             "mixed external collector"),
+            ("mixed_collector_command", lambda ms: [_set_collector(x) for x in ms],
+             lambda m: _set_collector(m, cmd=["python3", "other.py"]),
+             "mixed external collector"),
+            ("mixed_collector_env", lambda ms: [_set_collector(x) for x in ms],
+             lambda m: _set_collector(m, env={"OMP_NUM_THREADS": "1"}),
+             "mixed external collector"),
+            ("mixed_collector_skipped", lambda ms: [_set_collector(x) for x in ms],
+             lambda m: _set_collector(m, skipped={"solve": "unsupported"}),
+             "mixed external collector"),
+            ("mixed_library_dirty", None, lambda m: m["library"].update({"dirty": True}),
+             "mixed library revision"),
+            ("mixed_library_features", None, lambda m: m["library"].update({"features": ["other"]}),
+             "mixed library revision"),
+            ("mixed_timing_policy_version", None,
+             lambda m: m["timing_policy"].update({"version": 1}),
+             "mixed timing_policy"),
+            ("mixed_harness_dirty", None, lambda m: m["harness"].update({"dirty": True}),
+             "mixed harness revision"),
+            ("mixed_toolkit_dirty", None, lambda m: m["toolkit"].update({"dirty": True}),
+             "mixed toolkit revision"),
+            ("mixed_binary_sha256", None, lambda m: m["binary"].update({"sha256": "f" * 64}),
+             "mixed binary SHA-256"),
+            ("mixed_providers_version", None, lambda m: m["providers"][1].update({"version": "0.4.0"}),
+             "mixed provider metadata"),
+            ("mixed_providers_sha256", None, lambda m: m["providers"][1].update({"sha256": "9" * 64}),
+             "mixed provider metadata"),
+            ("mixed_timing_policy_reps", None, lambda m: m["timing_policy"].update({"repetitions": 5}),
+             "mixed timing_policy"),
+            ("mixed_host_cpu", None, lambda m: m["host"].update({"cpu": "Other CPU"}),
+             "mixed host or power state"),
+            ("mixed_host_role", None, lambda m: m["host"].update({"role": "development"}),
+             "mixed host or power state"),
+            ("mixed_threads_pinned", None, lambda m: m["threads"].update({"pinned": False}),
+             "mixed threads.pinned"),
+            ("mixed_threads_env", None, lambda m: m["threads"]["env"].update({"OPENBLAS_NUM_THREADS": "1"}),
+             "mixed threads.env"),
+            ("mixed_harness_env", lambda ms: [x.update({"harness_env": {"FOO": "1"}}) for x in ms],
+             lambda m: m.update({"harness_env": {"FOO": "2"}}),
+             "mixed harness_env"),
+            ("mixed_guards_attempts", None, lambda m: m["guards"].update({"attempts": 9}),
+             "mixed guards configuration"),
+            ("mixed_guards_missing", None, lambda m: m.update({"guards": {}}),
+             "mixed guards configuration"),
+            ("mixed_verification_grid_n",
+             lambda ms: [_set_verify_diag(x) for x in ms],
+             lambda m: _set_verify_diag(m, grid={"n": ["4"]}),
+             "mixed verification settings"),
+            ("mixed_verification_tolerance",
+             lambda ms: [_set_verify_diag(x) for x in ms],
+             lambda m: _set_verify_diag(m, tolerance=1e-6),
+             "mixed verification settings"),
+            ("mixed_run_spec_engines", None,
+             lambda m: m["run_spec"].update({"engines": ["algo-lane", "blas-openblas"]}),
+             "mixed run_spec.engines"),
+            ("mixed_run_spec_dtypes", None,
+             lambda m: m["run_spec"].update({"dtypes": ["f32"]}),
+             "mixed run_spec.dtypes"),
+            ("mixed_run_spec_aa", None,
+             lambda m: m["run_spec"].update({"aa": 5}),
+             "mixed run_spec.aa"),
+            ("mixed_run_spec_order", None,
+             lambda m: m["run_spec"].update({"order": ["c"]}),
+             "mixed run_spec.order"),
+            ("mixed_exact_cells_vs_population_grid", None,
+             lambda m: m["run_spec"].update({"cells": [_exact_cell(8)]}),
+             "cannot join exact-cell run with population-grid run"),
+            ("mixed_run_spec_populations", None,
+             lambda m: m["run_spec"]["populations"][0].update({"n": ["4", "8", "16"]}),
+             "mixed run_spec.populations"),
+            ("empty_thread_counts", None,
+             lambda m: m["threads"].update({"counts": []}),
+             "declares no thread counts"),
+            ("duplicate_thread_count", None,
+             lambda m: m["threads"].update({"counts": [4]}),
+             "duplicate thread count 4T"),
+            ("undeclared_thread_count", None,
+             lambda m: m["threads"].update({"counts": [16]}),
+             r"undeclared thread count\(s\) \[16\]"),
+            ("duplicate_exact_cell",
+             lambda ms: [
+                 ms[0]["run_spec"].update({"cells": [_exact_cell(1)]}),
+                 ms[1]["run_spec"].update({"cells": [_exact_cell(4)]}),
+                 ms[2]["run_spec"].update({"cells": [_exact_cell(8)]}),
+             ],
+             lambda m: m["run_spec"].update({"cells": [_exact_cell(1)]}),
+             "duplicate cell"),
+            ("partial_threads_allocation", None,
+             lambda m: m["threads"].pop("allocation"),
+             "some joined runs record threads.allocation and others do not"),
+            ("mixed_allocation_source", None,
+             lambda m: m["threads"]["allocation"].update({"source": "sched_getaffinity"}),
+             "mixed threads.allocation.source"),
+            ("mixed_allocation_required_placement", None,
+             lambda m: m["threads"]["allocation"].update({"required_placement": "declared"}),
+             "mixed threads.allocation.required_placement"),
+            ("partial_threads_frequency", None,
+             lambda m: m["threads"].pop("frequency"),
+             "some joined runs record threads.frequency and others do not"),
+            ("mixed_frequency_interval", None,
+             lambda m: m["threads"]["frequency"].update({"interval_s": 1.0}),
+             "mixed threads.frequency interval_s/source"),
+        ]
+        for name, prep, mutate_third, expected_msg in manifest_cases:
+            with self.subTest(case=name):
+                ms = [copy.deepcopy(base1), copy.deepcopy(base4), copy.deepcopy(base8)]
+                if prep is not None:
+                    prep(ms)
+                mutate_third(ms[2])
+                with self.assertRaisesRegex(SystemExit, expected_msg):
+                    publish_report.join_manifests([(r1, ms[0]), (r4, ms[1]), (r8, ms[2])])
+
+        # 4. join_runs & render_joined_page fail-closed checks (missing run.yaml, result_files, outside root).
+        missing_dir = self.root / "data/results/fixture-cpu/fixture-kernels/does-not-exist"
+        with self.assertRaisesRegex(SystemExit, "does not exist; nothing published"):
+            publish_report.join_runs([r1, r4, missing_dir])
+
+        r8_empty_files = self._create_run(
+            8, name="20261224T120008Z-emptyfiles", v2=True,
+            mutator=lambda m, _: m.update({"result_files": []}),
+        )
+        with self.assertRaisesRegex(SystemExit, "names no result files"):
+            publish_report.join_runs([r1, r4, r8_empty_files])
+
+        r8_missing_csv = self._create_run(8, name="20261224T120008Z-missingcsv", v2=True)
+        (r8_missing_csv / "run0-small-8t.csv").unlink()
+        with self.assertRaisesRegex(SystemExit, "is missing result files named by run.yaml"):
+            publish_report.join_runs([r1, r4, r8_missing_csv])
+
+        outside_dir = pathlib.Path(self.tmp.name) / "outside-run"
+        shutil.copytree(r8, outside_dir)
+        with self.assertRaisesRegex(SystemExit, "is outside the campaign root"):
+            publish_report.render_joined_page([r1, r4, outside_dir])
+
+        # 5. Different target published page when page_name includes {timing}.
+        cfg_path = self.root / "benchmarks/campaign.yaml"
+        cfg_orig = cfg_path.read_text()
+        try:
+            cfg = yaml.safe_load(cfg_orig)
+            cfg["page_name"] = "{library12}{version}{vendor}{dirty}{timing}"
+            cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False))
+            descriptor.set_root(self.root)
+            m8_v1 = copy.deepcopy(base8)
+            m8_v1["timing_policy"]["version"] = 1
+            with self.assertRaisesRegex(SystemExit, "joined runs target different published pages"):
+                publish_report.join_manifests([(r1, base1), (r4, base4), (r8, m8_v1)])
+        finally:
+            cfg_path.write_text(cfg_orig)
+            descriptor.set_root(self.root)
 
 
 if __name__ == "__main__":

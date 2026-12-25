@@ -40,22 +40,33 @@ SECTIONS = (('throughput', 'Throughput against size',
 
 
 def current_runs(pages):
-    """[(run dir or tuple of joined run dirs, manifest)] behind the given pages, in page order;
-    unreadable sources are skipped."""
+    """[(run dir or tuple of joined run dirs, manifest)] behind the given pages, in page order.
+
+    Single-run pages without a readable provenance header or archived `run.yaml` are skipped; an
+    unreadable multi-run join raises `SystemExit` rather than silently disappearing from figures.
+    """
     out = []
     for page in pages:
         sources = page_sources(page)
-        if not sources or not all((s / 'run.yaml').exists() for s in sources):
+        if not sources:
             continue
         if len(sources) == 1:
+            if not (sources[0] / 'run.yaml').exists():
+                continue
             out.append((sources[0], load(sources[0] / 'run.yaml')))
         else:
+            missing = [s for s in sources if not (s / 'run.yaml').exists()]
+            if missing:
+                raise SystemExit(
+                    f"ERROR: {page}: joined source run(s) missing run.yaml: "
+                    + ", ".join(str(s) for s in missing)
+                )
             from . import publish_report
             try:
                 ordered, joined = publish_report.join_manifests(
                     [(s, load(s / 'run.yaml')) for s in sources], check_coverage=False)
-            except SystemExit:
-                continue
+            except SystemExit as exc:
+                raise SystemExit(f"ERROR: {page}: unreadable joined runs: {exc}") from exc
             out.append((tuple(s for s, _ in ordered), joined))
     return out
 

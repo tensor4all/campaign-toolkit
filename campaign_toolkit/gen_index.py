@@ -158,7 +158,7 @@ def collect():
     references = {identity: reference_rev(d.pin_file(identity)) for identity in d.identities}
     checkouts = {identity: d.checkout_dir(identity) for identity in d.identities}
     have_checkouts = all((checkout / ".git").exists() for checkout in checkouts.values())
-    pages, declared = {}, []
+    pages, declared, join_errors = {}, [], {}
     for suite in suites:
         suite_engines = run_spec(suite)["engines"]
         v_arms = [(arm, False) for arm in vendor_engines(suite_engines)]
@@ -195,16 +195,22 @@ def collect():
                     resolved_sources = [s.resolve() for s in sources]
                     if mf.parent.resolve() not in resolved_sources:
                         continue
-                    if rel in pages:
+                    if rel in pages or rel in join_errors:
                         continue
-                    if not all((s / "run.yaml").exists() for s in resolved_sources):
+                    missing_srcs = [s for s in resolved_sources if not (s / "run.yaml").exists()]
+                    if missing_srcs:
+                        join_errors[rel] = (
+                            f"{rel}: joined source run(s) missing run.yaml: "
+                            + ", ".join(str(s) for s in missing_srcs)
+                        )
                         continue
                     from . import publish_report
                     try:
                         ordered, m = publish_report.join_manifests(
                             [(s, load(s / "run.yaml")) for s in resolved_sources],
                             suite=suite, check_coverage=False)
-                    except SystemExit:
+                    except SystemExit as exc:
+                        join_errors[rel] = f"{rel}: unreadable joined runs: {exc}"
                         continue
                     row_run_dir = ordered[0][0]
                 else:
@@ -253,16 +259,22 @@ def collect():
             resolved_sources = [s.resolve() for s in sources]
             if mf.parent.resolve() not in resolved_sources:
                 continue
-            if rel in pages:
+            if rel in pages or rel in join_errors:
                 continue
-            if not all((s / "run.yaml").exists() for s in resolved_sources):
+            missing_srcs = [s for s in resolved_sources if not (s / "run.yaml").exists()]
+            if missing_srcs:
+                join_errors[rel] = (
+                    f"{rel}: joined source run(s) missing run.yaml: "
+                    + ", ".join(str(s) for s in missing_srcs)
+                )
                 continue
             from . import publish_report
             try:
                 ordered, m = publish_report.join_manifests(
                     [(s, load(s / "run.yaml")) for s in resolved_sources],
                     suite=None, check_coverage=False)
-            except SystemExit:
+            except SystemExit as exc:
+                join_errors[rel] = f"{rel}: unreadable joined runs: {exc}"
                 continue
             row_run_dir = ordered[0][0]
         else:
@@ -287,7 +299,8 @@ def collect():
                                       d.identity(identity).get("url"))
                 for identity in d.identities}
     return dict(pages=list(pages.values()), declared=declared, references=references, resolved=resolved,
-                profiles=profiles, suites=[s["id"] for s in suites], have_checkouts=have_checkouts)
+                profiles=profiles, suites=[s["id"] for s in suites], have_checkouts=have_checkouts,
+                join_errors=list(join_errors.values()))
 
 
 def unmeasured(pages, declared):
@@ -617,7 +630,8 @@ def main(argv=None, root=None):
     text = render(published, declared, references, generated, resolved)
     history_text = render_history(published, declared, references, generated, resolved)
 
-    problems = []
+    join_errors = list(found.get("join_errors") or ())
+    problems = list(join_errors)
     if not have_checkouts and published:
         # Currency is a property of recorded evidence. With nothing recorded there is
         # nothing to compute, so an absent checkout is only a note; with a page in the
@@ -649,6 +663,10 @@ def main(argv=None, root=None):
 
     outputs = [(d.index_path, text), (history_path(), history_text)]
     if args.write:
+        if join_errors:
+            for p in join_errors:
+                print(f"FAIL {p}", file=sys.stderr)
+            return 1
         d.index_path.parent.mkdir(parents=True, exist_ok=True)
         for path, body in outputs:
             path.write_text(body)

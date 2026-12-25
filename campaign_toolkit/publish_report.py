@@ -70,12 +70,16 @@ def published_full(report, suite):
         if not manifest.exists():
             return None
         return coverage_of(suite, load(manifest)) == "full"
-    if not all((src / "run.yaml").exists() for src in sources):
+    missing = [src for src in sources if not (src / "run.yaml").exists()]
+    if missing:
+        print(f"WARNING: {report}: joined source run(s) missing run.yaml: "
+              + ", ".join(str(s) for s in missing), file=sys.stderr)
         return None
     try:
         _, joined = join_manifests([(src, load(src / "run.yaml")) for src in sources],
                                    suite=suite, check_coverage=False)
-    except SystemExit:
+    except SystemExit as exc:
+        print(f"WARNING: {report}: unreadable joined runs: {exc}", file=sys.stderr)
         return None
     return coverage_of(suite, joined) == "full"
 
@@ -233,6 +237,7 @@ def _validate_single_run(run_dir, d):
 
 def _power_key(manifest):
     power = (manifest.get("host") or {}).get("power") or {}
+    smt = power.get("smt") or {}
     return (
         hostinfo.boost_decision(power)["disabled"],
         power.get("governor"),
@@ -240,7 +245,15 @@ def _power_key(manifest):
         power.get("energy_performance_preference"),
         power.get("amd_pstate_status"),
         power.get("platform_profile"),
+        (smt.get("active"), smt.get("control")) if smt else None,
     )
+
+
+def _numa_key(numa):
+    if not numa:
+        return None
+    cpulists = tuple(sorted((str(k), str(v)) for k, v in (numa.get("cpulists") or {}).items()))
+    return (numa.get("nodes"), numa.get("balancing"), cpulists)
 
 
 def _vendor_key(manifest):
@@ -248,7 +261,15 @@ def _vendor_key(manifest):
     if not v:
         return None
     return (v.get("name"), v.get("version"), v.get("linkage"),
-            v.get("corename"), v.get("parallel"), v.get("config"))
+            v.get("corename"), v.get("parallel"), v.get("config"),
+            v.get("procs"), v.get("build_env"))
+
+
+def _build_key(manifest):
+    tc = (manifest.get("build") or {}).get("toolchain") or {}
+    if not tc:
+        return None
+    return (tc.get("rustc"), tc.get("rustc_release"), tc.get("rustflags"), tc.get("target_cpu"))
 
 
 def _collector_key(manifest):
@@ -256,12 +277,13 @@ def _collector_key(manifest):
     if not c:
         return None
     env = tuple(sorted((c.get("env") or {}).items()))
-    return (c.get("name"), tuple(c.get("command") or ()), env)
+    skipped = tuple(sorted((c.get("skipped_families") or {}).items()))
+    return (c.get("name"), tuple(c.get("command") or ()), env, skipped)
 
 
 def _providers_key(manifest):
     return tuple(
-        (p.get("name"), p.get("version"), p.get("commit"), p.get("sha256"))
+        (p.get("name"), p.get("version"), p.get("commit"), p.get("tag"), p.get("sha256"))
         for p in (manifest.get("providers") or ())
         if isinstance(p, dict)
     )
@@ -293,6 +315,7 @@ def _population_grid_key(manifest):
 def _host_key(manifest):
     h = manifest.get("host") or {}
     return (h.get("cpu"), h.get("logical_cpus"),
+            h.get("l3"), h.get("l3_domains"), _numa_key(h.get("numa")),
             h.get("os"), h.get("arch"), h.get("role", "development"),
             _power_key(manifest))
 
@@ -376,23 +399,27 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
             sys.exit(f"ERROR: {first['suite_id']!r} has no declaration; nothing to publish against")
 
     first_page = page_relative(first["target_profile"], first["suite_id"], first)
-    first_lib = (first["library"].get("commit"), first["library"].get("dirty"),
-                 first["library"].get("version"), tuple(first["library"].get("features") or ()))
+    first_lib = (first["library"].get("url"), first["library"].get("commit"),
+                 first["library"].get("dirty"), first["library"].get("version"),
+                 tuple(first["library"].get("features") or ()))
     first_up = first.get("upstream")
-    first_up_key = ((first_up.get("commit"), first_up.get("dirty"),
+    first_up_key = ((first_up.get("url"), first_up.get("commit"), first_up.get("dirty"),
                      first_up.get("ref"), first_up.get("version"))
                     if first_up is not None else None)
-    first_harness = ((first.get("harness") or {}).get("commit"),
+    first_harness = ((first.get("harness") or {}).get("url"),
+                     (first.get("harness") or {}).get("commit"),
                      (first.get("harness") or {}).get("dirty"))
     first_tk = first.get("toolkit")
     first_tk_key = (first_tk.get("commit"), first_tk.get("dirty")) if first_tk is not None else None
     first_bin = (first.get("binary") or {}).get("sha256") if "binary" in first else None
+    first_build = _build_key(first)
     first_vendor = _vendor_key(first)
     first_collector = _collector_key(first)
     first_providers = _providers_key(first)
     first_tp = _timing_policy_key(first)
     first_host = _host_key(first)
     first_pinned = (first.get("threads") or {}).get("pinned") is not False
+    first_threads_env = (first.get("threads") or {}).get("env") or {}
     first_env = first.get("harness_env") or {}
     first_guards = _guards_key(first)
     first_verify = _verify_header_key(first)
@@ -417,14 +444,15 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
             sys.exit(f"ERROR: mixed external collector across joined runs ({first_collector!r} in {first_dir}, "
                      f"{_collector_key(m)!r} in {run_dir}); nothing published")
 
-        lib_key = (m["library"].get("commit"), m["library"].get("dirty"),
-                   m["library"].get("version"), tuple(m["library"].get("features") or ()))
+        lib_key = (m["library"].get("url"), m["library"].get("commit"),
+                   m["library"].get("dirty"), m["library"].get("version"),
+                   tuple(m["library"].get("features") or ()))
         if lib_key != first_lib:
             sys.exit(f"ERROR: mixed library revision across joined runs "
                      f"({first['library'].get('commit')!r} in {first_dir}, "
                      f"{m['library'].get('commit')!r} in {run_dir}); nothing published")
         up = m.get("upstream")
-        up_key = ((up.get("commit"), up.get("dirty"), up.get("ref"), up.get("version"))
+        up_key = ((up.get("url"), up.get("commit"), up.get("dirty"), up.get("ref"), up.get("version"))
                   if up is not None else None)
         if up_key != first_up_key:
             sys.exit(f"ERROR: mixed upstream revision across joined runs "
@@ -433,10 +461,12 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
         if page_relative(m["target_profile"], m["suite_id"], m) != first_page:
             sys.exit(f"ERROR: joined runs target different published pages ({first_page} vs "
                      f"{page_relative(m['target_profile'], m['suite_id'], m)}); nothing published")
-        harness_key = ((m.get("harness") or {}).get("commit"), (m.get("harness") or {}).get("dirty"))
+        harness_key = ((m.get("harness") or {}).get("url"),
+                       (m.get("harness") or {}).get("commit"),
+                       (m.get("harness") or {}).get("dirty"))
         if harness_key != first_harness:
             sys.exit(f"ERROR: mixed harness revision across joined runs "
-                     f"({first_harness[0]!r} in {first_dir}, {harness_key[0]!r} in {run_dir}); nothing published")
+                     f"({first_harness[1]!r} in {first_dir}, {harness_key[1]!r} in {run_dir}); nothing published")
         tk = m.get("toolkit")
         tk_key = (tk.get("commit"), tk.get("dirty")) if tk is not None else None
         if tk_key != first_tk_key:
@@ -447,6 +477,9 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
         if bin_sha != first_bin:
             sys.exit(f"ERROR: mixed binary SHA-256 across joined runs "
                      f"({first_bin!r} in {first_dir}, {bin_sha!r} in {run_dir}); nothing published")
+        if _build_key(m) != first_build:
+            sys.exit(f"ERROR: mixed build.toolchain across joined runs ({first_dir} vs {run_dir}); "
+                     f"nothing published")
         if _providers_key(m) != first_providers:
             sys.exit(f"ERROR: mixed provider metadata across joined runs ({first_dir} vs {run_dir}); "
                      f"nothing published")
@@ -458,6 +491,9 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
                      f"nothing published")
         if ((m.get("threads") or {}).get("pinned") is not False) != first_pinned:
             sys.exit(f"ERROR: mixed threads.pinned across joined runs ({first_dir} vs {run_dir}); "
+                     f"nothing published")
+        if ((m.get("threads") or {}).get("env") or {}) != first_threads_env:
+            sys.exit(f"ERROR: mixed threads.env across joined runs ({first_dir} vs {run_dir}); "
                      f"nothing published")
         if (m.get("harness_env") or {}) != first_env:
             sys.exit(f"ERROR: mixed harness_env across joined runs ({first_dir} vs {run_dir}); "
@@ -499,14 +535,14 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
             seen_threads[t] = run_dir
 
     declared_threads = threads_for(suite, first["target_profile"]) if suite is not None else sorted(seen_threads)
-    if suite is not None:
+    if suite is not None and check_coverage:
         unexpected = [t for t in sorted(seen_threads) if t not in declared_threads]
         if unexpected:
             sys.exit(f"ERROR: joined runs include undeclared thread count(s) {unexpected} for "
                      f"{first['suite_id']} on {first['target_profile']} (declared {declared_threads}); "
                      f"nothing published")
         missing = [t for t in declared_threads if t not in seen_threads]
-        if check_coverage and missing:
+        if missing:
             sys.exit(f"ERROR: missing declared thread count(s) {missing} for {first['suite_id']} "
                      f"on {first['target_profile']} (declared {declared_threads}, got {sorted(seen_threads)}); "
                      f"nothing published")
@@ -522,11 +558,15 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
                              f"nothing published")
                 seen_cells[key] = run_dir
 
-    # Canonical deterministic order: by position of minimum thread count in declared_threads, then path.
-    order_index = {t: idx for idx, t in enumerate(declared_threads)}
+    # Canonical deterministic order: by declared_threads when all recorded thread counts belong to
+    # the current declaration, else sorted ascending so an older joined page whose suite dropped a
+    # thread count keeps every recorded budget for `coverage_of` -> `declaration-changed`.
+    thread_order = (list(declared_threads) if set(seen_threads) <= set(declared_threads)
+                    else sorted(seen_threads))
+    order_index = {t: idx for idx, t in enumerate(thread_order)}
     ordered = sorted(
         normalized,
-        key=lambda item: (min(order_index.get(t, t) for t in item[1]["threads"]["counts"]), str(item[0])),
+        key=lambda item: (min(order_index[t] for t in item[1]["threads"]["counts"]), str(item[0])),
     )
     ordered_manifests = [m for _, m in ordered]
 
@@ -538,7 +578,7 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
     if len(hostnames) > 1:
         joined["host"]["hostname"] = ", ".join(hostnames)
     joined["timestamp"] = max(m["timestamp"] for m in ordered_manifests)
-    joined["threads"]["counts"] = [t for t in declared_threads if t in seen_threads]
+    joined["threads"]["counts"] = [t for t in thread_order if t in seen_threads]
     joined["threads"]["cpu_sets"] = {}
     for m in ordered_manifests:
         joined["threads"]["cpu_sets"].update(m["threads"].get("cpu_sets") or {})
@@ -551,9 +591,13 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
     if any(a is not None for a in allocs) and not all(a is not None for a in allocs):
         sys.exit("ERROR: some joined runs record threads.allocation and others do not; nothing published")
     if allocs[0] is not None:
+        alloc_sources = {a.get("source") for a in allocs}
+        if len(alloc_sources) > 1:
+            sys.exit(f"ERROR: mixed threads.allocation.source {sorted(str(s) for s in alloc_sources)} "
+                     f"across joined runs; nothing published")
         req_placements = {a.get("required_placement") for a in allocs}
         if len(req_placements) > 1:
-            sys.exit(f"ERROR: mixed threads.allocation.required_placement {sorted(req_placements)} "
+            sys.exit(f"ERROR: mixed threads.allocation.required_placement {sorted(str(p) for p in req_placements)} "
                      f"across joined runs; nothing published")
         merged_alloc = copy.deepcopy(allocs[0])
         merged_alloc["rows"] = {}
@@ -567,6 +611,9 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
     if any(f is not None for f in freqs) and not all(f is not None for f in freqs):
         sys.exit("ERROR: some joined runs record threads.frequency and others do not; nothing published")
     if freqs[0] is not None:
+        freq_meta = {(f.get("interval_s"), f.get("source")) for f in freqs}
+        if len(freq_meta) > 1:
+            sys.exit("ERROR: mixed threads.frequency interval_s/source across joined runs; nothing published")
         merged_freq = copy.deepcopy(freqs[0])
         merged_freq["rows"] = {}
         for f in freqs:
@@ -590,8 +637,11 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
     if caveats:
         merged_obs = dict((joined["threads"].get("observer") or {}))
         merged_obs["caveat"] = "; ".join(f"{label}: {text}" for label, text, _ in caveats)
-        if caveats[0][2] is not None:
-            merged_obs["affinity"] = caveats[0][2]
+        affinities = [aff for _, _, aff in caveats if aff is not None]
+        if len(set(affinities)) > 1:
+            merged_obs["affinity"] = "; ".join(f"{label}: {aff or '-'}" for label, _, aff in caveats)
+        elif affinities:
+            merged_obs["affinity"] = affinities[0]
         joined["threads"]["observer"] = merged_obs
 
     # Merge guards.logs.
@@ -742,17 +792,19 @@ def _write_published_page(d, report, suite, manifest, content, source_label):
         report.write_text(content)
         print(f"published {report.relative_to(d.root)} from {source_label} "
               f"(coverage={'full' if covers else 'partial'})")
-    elif published_full(report, suite):
-        print(f"kept the existing {report.relative_to(d.root)}: this run is partial and the page "
-              f"already there covers the whole declaration")
-    elif published_full(report, suite) is None:
-        print(f"kept the existing {report.relative_to(d.root)}: its provenance cannot be read, so "
-              f"this partial run will not overwrite it. Re-publish it from its own run, or say "
-              f"in the commit message why it is being replaced.")
     else:
-        report.write_text(content)
-        print(f"replaced the partial {report.relative_to(d.root)} with this run "
-              f"(coverage=partial): the page it held did not cover the whole declaration")
+        existing_full = published_full(report, suite)
+        if existing_full:
+            print(f"kept the existing {report.relative_to(d.root)}: this run is partial and the page "
+                  f"already there covers the whole declaration")
+        elif existing_full is None:
+            print(f"kept the existing {report.relative_to(d.root)}: its provenance cannot be read, so "
+                  f"this partial run will not overwrite it. Re-publish it from its own run, or say "
+                  f"in the commit message why it is being replaced.")
+        else:
+            report.write_text(content)
+            print(f"replaced the partial {report.relative_to(d.root)} with this run "
+                  f"(coverage=partial): the page it held did not cover the whole declaration")
     return descriptor.run_module("gen_index", ["--write"], root=d.root).returncode
 
 
