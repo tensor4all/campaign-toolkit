@@ -95,12 +95,36 @@ class SubmitChainTests(unittest.TestCase):
         self.assertIn('--dependency=afterany:103', self.calls[3])
 
     def test_valid_row_interrupts_startup_failures(self):
-        with patch.dict(os.environ, SSH_CONNECTION='client 123 host 22'):
-            self.assertEqual(self.pilot()[0], 0)
+        self.assertEqual(self.pilot()[0], 0)
         failed = (1, False, 'startup error\n')
-        self.outcomes = [(137, None, 'startup error\n'), (0, True, ''), failed, failed]
-        with patch.dict(os.environ, SSH_CONNECTION='client 456 host 22'):
-            self.assertEqual(self.cli('--pilot-job-id', '101')[0], 0)
+        self.outcomes = [failed, (0, True, ''), failed, failed]
+        self.assertEqual(self.cli('--pilot-job-id', '101')[0], 0)
+        self.assertEqual(len(self.calls), 5)
+
+    def test_unrelated_session_env_does_not_invalidate_pilot(self):
+        with patch.dict(os.environ, TERM='xterm-256color', EDITOR='vim', SSH_CONNECTION='client 123 host 22'):
+            self.assertEqual(self.pilot()[0], 0)
+        self.outcomes = [(0, True, '')] * 4
+        with patch.dict(os.environ, TERM='dumb', EDITOR='nano', SSH_CONNECTION='client 456 host 22'):
+            rc, text = self.cli('--pilot-job-id', '101')
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(len(self.calls), 5)
+
+    def test_measurement_env_change_invalidates_pilot(self):
+        with patch.dict(os.environ, {'FBENCH_ALLOW_BOOST': '0'}):
+            self.assertEqual(self.pilot()[0], 0)
+        self.outcomes = [(0, True, '')] * 4
+        with patch.dict(os.environ, {'FBENCH_ALLOW_BOOST': '1'}):
+            rc, text = self.cli('--pilot-job-id', '101')
+        self.assertEqual(rc, 2)
+        self.assertIn('--run-pilot', text)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_missing_receipts_do_not_hold_chain(self):
+        self.assertEqual(self.pilot()[0], 0)
+        self.outcomes = [(137, None, 'slurmstepd: error: Killed\n')] * 3 + [(0, True, '')]
+        rc, text = self.cli('--pilot-job-id', '101')
+        self.assertEqual(rc, 0, text)
         self.assertEqual(len(self.calls), 5)
 
     def test_post_measure_discards_do_not_hold_chain(self):

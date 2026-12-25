@@ -780,7 +780,8 @@ it running for the duration. After three consecutive jobs with no measurement
 row and the same last stderr line, it reports the line and leaves the remaining
 jobs unsubmitted. A measured row refused by an acceptance check, or a
 measurement discarded by the post-run idle check, breaks the streak. A missing
-receipt counts as no row. Receipts and stderr are kept in `target/campaign-submit/`.
+receipt counts as no receipt / no row and does not accumulate toward the
+three-stop. Receipts and stderr are kept in `target/campaign-submit/`.
 Without `--submit`, a managed chain previews its first submission only.
 
 ### Single jobs

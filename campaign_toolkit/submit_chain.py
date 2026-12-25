@@ -18,6 +18,33 @@ import yaml
 from .submit import SubmitError, run_submit
 
 _AXES = {"shape", "dtype", "threads"}
+_MEASUREMENT_ENV_EXACT = frozenset({
+    "PATH", "PYTHONPATH", "PYTHONHOME", "PYTHONOPTIMIZE", "PYTHONNOUSERSITE",
+    "LD_LIBRARY_PATH", "LD_PRELOAD", "LIBRARY_PATH", "CPATH",
+    "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "PKG_CONFIG_PATH", "TMPDIR",
+    "CC", "CXX", "FC", "AR", "LD", "CFLAGS", "CXXFLAGS", "FFLAGS", "LDFLAGS", "CPPFLAGS",
+    "RUSTFLAGS", "RUSTDOCFLAGS", "RUSTC", "RUSTC_WRAPPER", "RUSTUP_TOOLCHAIN",
+    "MKLROOT", "AOCL_ROOT", "ROCM_PATH", "CUDA_HOME", "CUDA_PATH", "ONEAPI_ROOT",
+    "RAYON_NUM_THREADS", "GOTO_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "NUMEXPR_NUM_THREADS",
+    "JULIA_DEPOT_PATH", "JULIA_PROJECT", "JULIA_NUM_THREADS",
+    "IDLE_PROFILE_DIRS",
+})
+_MEASUREMENT_ENV_PREFIXES = (
+    "CAMPAIGN_", "PINNED_", "FBENCH_", "BENCH_",
+    "CARGO_", "RUST_", "RUSTC_", "RUSTUP_",
+    "CMAKE_", "LLVM_", "CLANG_", "GCC_", "INTEL_", "ONEAPI_",
+    "MKL_", "AOCL_", "BLIS_", "OPENBLAS_", "OMP_", "GOMP_", "KMP_", "TBB_", "FLAME_",
+    "LAPACK_", "BLAS_",
+    "CUDA_", "ROCR_", "ROCM_", "HIP_", "HSA_", "GPU_", "NCCL_", "CUBLAS_", "CUDNN_", "MAGMA_",
+)
+
+
+def _measurement_env(environ):
+    return {
+        k: v for k, v in environ.items()
+        if (k in _MEASUREMENT_ENV_EXACT or k.startswith(_MEASUREMENT_ENV_PREFIXES))
+        and not k.startswith("CAMPAIGN_SUBMIT_")
+    }
 
 
 def _load(path):
@@ -83,11 +110,9 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
     python = str(Path(python).absolute())
     # Keep receipts under a single campaign-local, shared filesystem location.
     state = Path.cwd() / "target" / "campaign-submit"
-    # Slurm exports ALL by default, including recorder policy and build settings.
-    # Hash rather than persist inherited environment values (which may be secrets).
-    inherited = {k: v for k, v in os.environ.items()
-                 if k not in {"_", "SHLVL", "PWD", "OLDPWD", "XDG_SESSION_ID"}
-                 and not k.startswith(("SSH_", "TMUX"))}
+    # Slurm exports ALL by default; hash only measurement-relevant inherited variables
+    # (not terminal/session vars like TERM, EDITOR, SSH_*) and never persist raw values.
+    inherited = _measurement_env(os.environ)
     identity = hashlib.sha256(json.dumps([asdict(spec), base, fixed, python, inherited],
                                          sort_keys=True).encode()).hexdigest()
     previous = args.pilot_job_id
@@ -140,7 +165,8 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
             return 0
         previous = result["job_id"]
         observed = _read(receipt)
-        if not isinstance(observed, dict) or observed.get("job") != previous:
+        has_receipt = isinstance(observed, dict) and observed.get("job") == previous
+        if not has_receipt:
             observed = {}
         row = observed.get("row") is True
         if args.run_pilot:
@@ -150,7 +176,7 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
             print(f"[pilot] use --pilot-job-id {previous}", file=out)
             return 0
         line = None
-        if not row and observed.get("measured") is not True and errors.is_file():
+        if has_receipt and not row and observed.get("measured") is not True and errors.is_file():
             line = next((s.strip() for s in reversed(errors.read_text(errors="replace").splitlines())
                          if s.strip()), None)
         streak = (streak + 1 if line == last else 1) if line else 0

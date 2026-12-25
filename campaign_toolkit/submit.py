@@ -1010,11 +1010,108 @@ def build_test_e_cmd(spec: JobSpec, path: str) -> list[str]:
     return ["test", "-e", path]
 
 
-def build_read_pinned_cmd(spec: JobSpec, path: str) -> list[str]:
-    """Build the command to read ``benchmarks/scripts/pinned.sh`` on the target host."""
+def build_read_file_cmd(spec: JobSpec, path: str) -> list[str]:
+    """Build the command to read a file on the target host (or locally)."""
     if spec.host:
         return [*_ssh_prefix(spec), "cat", "--", shlex.quote(path)]
     return ["cat", "--", path]
+
+
+def build_read_pinned_cmd(spec: JobSpec, path: str) -> list[str]:
+    """Build the command to read ``benchmarks/scripts/pinned.sh`` on the target host."""
+    return build_read_file_cmd(spec, path)
+
+
+_SBATCH_DIRECTIVE_RE = re.compile(r"^#SBATCH(?:[ \t]+(.*))?$")
+_SBATCH_BOOL_SHORT_FLAGS = frozenset("HOQsvVhW")
+
+
+def _is_dependency_sbatch_arg(arg: str) -> bool:
+    """Return True if ``arg`` is a Slurm ``-d`` / ``--dependency`` option token."""
+    if arg.startswith("--"):
+        opt = arg.split("=", 1)[0]
+        return opt.startswith("--dep") and "--dependency".startswith(opt)
+    if arg.startswith("-") and len(arg) >= 2:
+        for ch in arg[1:]:
+            if ch == "d":
+                return True
+            if ch not in _SBATCH_BOOL_SHORT_FLAGS:
+                return False
+    return False
+
+
+def find_script_dependency_directive(text: str, *, script_path: str = "<script>") -> tuple[int, str] | None:
+    """Inspect a batch script's leading ``#SBATCH`` lines for dependency directives.
+
+    Follows Slurm's ``sbatch`` scanning rule (stops at the first non-blank,
+    non-comment line). Fails closed on unparseable ``#SBATCH`` quoting.
+    Returns ``(lineno, stripped_line)`` if a dependency directive is found, else ``None``.
+    """
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("#"):
+            break
+        m = _SBATCH_DIRECTIVE_RE.match(raw_line)
+        if not m:
+            continue
+        rest = (m.group(1) or "").strip()
+        if not rest:
+            continue
+        try:
+            tokens = shlex.split(rest, comments=True)
+        except ValueError as exc:
+            raise SubmitError(
+                f"batch script {script_path} line {lineno} has an unparseable #SBATCH directive "
+                f"({stripped}): {exc}",
+                exit_code=2,
+            ) from exc
+        for token in tokens:
+            if token == "--":
+                break
+            if _is_dependency_sbatch_arg(token):
+                return lineno, stripped
+    return None
+
+
+def verify_script_directives(
+    spec: JobSpec,
+    resolved: dict[str, Any],
+    *,
+    ssh_runner: Runner = default_runner,
+) -> None:
+    """Read the batch script on the target host and refuse any ``#SBATCH`` dependency directive."""
+    if not spec.script:
+        return
+    entries: list[ResolvedPath] = resolved.get("entries") or []
+    script_entry = next((e for e in entries if e.role == "script"), None)
+    script_path = script_entry.path if script_entry else spec.script
+    target_label = spec.host or "local host"
+    cmd = build_read_file_cmd(spec, script_path)
+    res = ssh_runner(cmd)
+    if spec.host and res.returncode == 255:
+        detail = (res.stderr or res.stdout or "ssh connection failed").strip()
+        raise SubmitError(
+            f"ssh verification failed on {target_label} while reading batch script "
+            f"{script_path!r}: {detail}",
+            exit_code=1,
+        )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise SubmitError(
+            f"failed to read batch script {script_path!r} on {target_label} "
+            f"to inspect #SBATCH directives: {detail}",
+            exit_code=1,
+        )
+    found = find_script_dependency_directive(res.stdout, script_path=script_path)
+    if found is not None:
+        lineno, line = found
+        raise SubmitError(
+            f"batch script {script_path} line {lineno} sets a Slurm dependency ({line}); "
+            "use --chain for afterok/afterany; pass other dependencies via --dependency",
+            exit_code=2,
+        )
 
 
 def parse_boundary_protocol(text: str) -> tuple[str, int] | None:
@@ -1630,6 +1727,7 @@ def run_submit(
     resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
     entries: list[ResolvedPath] = resolved["entries"]
     verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
+    verify_script_directives(spec, resolved, ssh_runner=ssh_runner)
     protocol_result = verify_boundary_protocol(
         spec, resolved, ssh_runner=ssh_runner, defer_state=not is_submit,
     )
@@ -1995,9 +2093,7 @@ def main(
         if args.run_pilot or args.pilot_job_id:
             raise SubmitError("pilot options require --chain", exit_code=2)
         if (re.search(r"(?:^|[,?])\s*(?:afterok|afterany)(?=[:\s,?]|$)", spec.dependency or "")
-                or any(arg.startswith("-d") and not arg.startswith("--")
-                       or (arg.startswith("--dep") and "--dependency".startswith(arg.split("=", 1)[0]))
-                       for arg in spec.sbatch_args)):
+                or any(_is_dependency_sbatch_arg(arg) for arg in spec.sbatch_args)):
             raise SubmitError("use --chain for afterok/afterany; pass other dependencies via --dependency",
                               exit_code=2)
         result = run_submit(
