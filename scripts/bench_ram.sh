@@ -600,6 +600,14 @@ if [[ "$CANCEL_RC" -ne 0 ]]; then
 fi
 CHILD_PID=""
 
+# The recorder's "measured, not accepted" (#186): the measurement itself is complete, so the outputs
+# are kept and accepted as measured; only the final exit status carries the refusal.
+NOT_ACCEPTED_RC=0
+if [[ "$cmd_rc" -eq 79 ]]; then
+    NOT_ACCEPTED_RC=79
+    cmd_rc=0
+fi
+
 cell_outcome="accepted"
 if [[ "$cmd_rc" -gt 128 ]]; then
     cell_outcome="killed"
@@ -654,6 +662,13 @@ if summary is not None:
 ' "$STAGE_OUT" 2>/dev/null || true)
 
 REGISTERED_RUN_DIRS=()
+# Each recorder's own exit status, by run directory: one arm's failure says nothing about another.
+declare -A RUN_DIR_RCS=()
+if [[ "$QUIET_SERVICES" -eq 1 && -s "$RUN_DIRS_FILE.rc" ]]; then
+    while IFS=$'\t' read -r rc_dir rc_value; do
+        [[ -n "$rc_dir" && "$rc_value" =~ ^[0-9]+$ ]] && RUN_DIR_RCS["$rc_dir"]=$rc_value
+    done < "$RUN_DIRS_FILE.rc"
+fi
 if [[ "$QUIET_SERVICES" -eq 1 && -s "$RUN_DIRS_FILE" ]]; then
     while IFS= read -r line; do
         [[ -n "$line" ]] && REGISTERED_RUN_DIRS+=("$line")
@@ -686,7 +701,19 @@ if [[ "$QUIET_SERVICES" -eq 1 && ${#REGISTERED_RUN_DIRS[@]} -gt 0 ]]; then
             want_publish="0"
         fi
         [[ -n "$rdir" && -d "$rdir" ]] || continue
-        "$PYTHON_BIN" - "$rdir" "$services_json" "$croot" "$STAGE_CLEANED" "$RESTORED_OK" "$cmd_rc" "$cell_outcome" <<'PY'
+        # A run that reported no status of its own takes the command's (fail closed).
+        arm_rc=${RUN_DIR_RCS["$rdir"]:-$cmd_rc}
+        [[ "$arm_rc" -ne 79 ]] || arm_rc=0  # measured, not accepted: the measurement is complete
+        arm_outcome="accepted"
+        if [[ "$arm_rc" -gt 128 ]]; then
+            arm_outcome="killed"
+        elif [[ "$arm_rc" -eq 74 || "$arm_rc" -eq 75 ]]; then
+            arm_outcome="refused"
+        elif [[ "$arm_rc" -ne 0 ]]; then
+            arm_outcome="failed"
+        fi
+        finalize_rc=0
+        "$PYTHON_BIN" - "$rdir" "$services_json" "$croot" "$STAGE_CLEANED" "$RESTORED_OK" "$arm_rc" "$arm_outcome" "${want_publish:-0}" "$budget_rc" "$TOOLKIT_ROOT" <<'PY' || finalize_rc=$?
 import json, os, pathlib, subprocess, sys
 import yaml
 run_dir = pathlib.Path(sys.argv[1])
@@ -696,6 +723,12 @@ cleaned = sys.argv[4] == "1"
 restored_ok = sys.argv[5] == "1"
 cmd_rc = int(sys.argv[6])
 outer_outcome = sys.argv[7]
+want_publish = sys.argv[8] == "1"
+budget_rc = int(sys.argv[9])
+toolkit_root = sys.argv[10]
+
+if toolkit_root and toolkit_root not in sys.path:
+    sys.path.append(toolkit_root)
 
 def finalize(rec, source):
     if not isinstance(rec, dict):
@@ -733,6 +766,16 @@ def finalize(rec, source):
         rec["accepted"] = True
         rec["cell_outcome"] = "accepted"
 
+def mark_not_accepted(manifest, step, error):
+    from campaign_toolkit import run_state
+    if not run_state.timing_complete(manifest):
+        # A hole in the grid is not a complete measurement: refused (78), never marked.
+        print(run_state.incomplete_message(run_dir, manifest, step, error), file=sys.stderr)
+        sys.exit(78)
+    record = run_state.state_record(manifest, publish=want_publish, step=step, error=error)
+    run_state.write_state(run_dir, record)
+    print(run_state.not_accepted_message(run_dir, croot or os.getcwd(), step, error), file=sys.stderr)
+
 qpath = run_dir / "quiet.json"
 if qpath.is_file():
     rec = json.loads(qpath.read_text())
@@ -744,16 +787,58 @@ if mpath.is_file():
     if isinstance(manifest, dict) and isinstance(manifest.get("quiet_cell"), dict):
         finalize(manifest["quiet_cell"], f"{mpath}: quiet_cell")
         mpath.write_text(yaml.safe_dump(manifest, sort_keys=False))
+        is_full_manifest = all(k in manifest for k in ("suite_id", "target_profile", "threads"))
         if croot and (run_dir / "report.md").is_file():
-            subprocess.run(
+            env = dict(os.environ, CAMPAIGN_ROOT=croot)
+            if toolkit_root:
+                parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+                if toolkit_root not in parts:
+                    parts.append(toolkit_root)
+                env["PYTHONPATH"] = os.pathsep.join(parts)
+            proc = subprocess.run(
                 [sys.executable, "-m", "campaign_toolkit.report_run", "--run-dir", str(run_dir)],
-                env=dict(os.environ, CAMPAIGN_ROOT=croot),
+                env=env,
+                capture_output=True,
+                text=True,
                 check=False,
             )
+            out = (proc.stdout or "") + (proc.stderr or "")
+            if out:
+                print(out, end="" if out.endswith("\n") else "\n", file=sys.stderr)
+            if proc.returncode != 0:
+                if cmd_rc == 0 and budget_rc == 0:
+                    if is_full_manifest:
+                        mark_not_accepted(manifest, "report_run", out.strip() or f"exit {proc.returncode}")
+                    sys.exit(79)
+        if cmd_rc == 0 and budget_rc == 0 and (not restored_ok or not cleaned) and is_full_manifest:
+            if not (run_dir / "STATE").exists():
+                problems = []
+                if not restored_ok:
+                    problems.append("quiet_cell.restored_ok is false: service restoration was not verified")
+                if not cleaned:
+                    problems.append("quiet_cell.ram_stage.cleaned is false: RAM stage could not be removed")
+                mark_not_accepted(manifest, "publication", "\n".join(problems))
+            sys.exit(79)
 PY
-        if [[ -n "$croot" && "${want_publish:-0}" == "1" && "$ACCEPTED" -eq 1 && "$RESTORED_OK" -eq 1 && "$STAGE_CLEANED" -eq 1 ]]; then
-            if ! CAMPAIGN_ROOT="$croot" "$PYTHON_BIN" -m campaign_toolkit.publish_report "$rdir"; then
-                PUBLISH_RC=1
+        if [[ "$finalize_rc" -eq 78 ]]; then
+            PUBLISH_RC=1
+            continue
+        elif [[ "$finalize_rc" -eq 79 ]]; then
+            [[ "$PUBLISH_RC" -eq 1 ]] || PUBLISH_RC=79
+            continue
+        elif [[ "$finalize_rc" -ne 0 ]]; then
+            exit "$finalize_rc"
+        fi
+        if [[ -n "$croot" && "${want_publish:-0}" == "1" && "$arm_rc" -eq 0 && "$budget_rc" -eq 0 && "$RESTORED_OK" -eq 1 && "$STAGE_CLEANED" -eq 1 && ! -e "$rdir/STATE" ]]; then
+            if ! CAMPAIGN_ROOT="$croot" PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TOOLKIT_ROOT" "$PYTHON_BIN" -m campaign_toolkit.publish_report "$rdir"; then
+                state_rc=0
+                CAMPAIGN_ROOT="$croot" PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$TOOLKIT_ROOT" "$PYTHON_BIN" -m campaign_toolkit.run_state "$rdir" publish_report \
+                    "the deferred publication failed; see the job log" || state_rc=$?
+                if [[ "$state_rc" -eq 79 && "$PUBLISH_RC" -ne 1 ]]; then
+                    PUBLISH_RC=79
+                else
+                    PUBLISH_RC=1
+                fi
             fi
         fi
     done
@@ -767,11 +852,26 @@ if [[ "$budget_rc" -ne 0 ]]; then
 fi
 if [[ "$RESTORED_OK" -eq 0 ]]; then
     echo "ERROR: bench_ram.sh: user service restoration could not be verified" >&2
+    if [[ "$PUBLISH_RC" -ne 0 ]]; then
+        exit "$PUBLISH_RC"
+    fi
+    if [[ "$NOT_ACCEPTED_RC" -ne 0 ]]; then
+        exit "$NOT_ACCEPTED_RC"
+    fi
     exit 3
 fi
 if [[ "$STAGE_CLEANED" -eq 0 ]]; then
     echo "ERROR: bench_ram.sh: RAM stage $STAGE_ROOT could not be removed" >&2
+    if [[ "$PUBLISH_RC" -ne 0 ]]; then
+        exit "$PUBLISH_RC"
+    fi
+    if [[ "$NOT_ACCEPTED_RC" -ne 0 ]]; then
+        exit "$NOT_ACCEPTED_RC"
+    fi
     exit 3
+fi
+if [[ "$NOT_ACCEPTED_RC" -ne 0 ]]; then
+    exit "$NOT_ACCEPTED_RC"
 fi
 if [[ "$PUBLISH_RC" -ne 0 ]]; then
     exit "$PUBLISH_RC"

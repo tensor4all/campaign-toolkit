@@ -151,7 +151,7 @@ def spec_of(suite):
     return suite["runs"][0]
 
 
-def check_declaration(manifest, suite, spec, errors):
+def check_declaration(manifest, suite, spec, errors, *, rehearsal=False):
     """The checks that only make sense against the declaration as it stands today.
 
     A manifest was correct under the declaration it was written against and that declaration
@@ -251,6 +251,12 @@ def check_declaration(manifest, suite, spec, errors):
         }
         cells_full = recorded_keys == full_keys
         try:
+            orders = spec.get("order")
+            order_env = descriptor.current().measured.get("order_env")
+            if rehearsal and order_env and orders:
+                if rs.get("order") != orders[:1] or any(c["order"] != orders[0] for c in recorded_cells):
+                    errors.append("run_spec.cells: rehearsal must use the first declared order")
+                declared_full = [c for c in declared_full if c["order"] == orders[0]]
             cells.check_complete_orders(recorded_cells, declared_full)
         except (cells.CellSelectionError, KeyError, TypeError) as exc:
             errors.append(f"run_spec.cells: {exc}")
@@ -938,7 +944,7 @@ def quiet_cell_errors(manifest, run_dir=None):
     return errors
 
 
-def validate(path, check_git=True, allow_pre_release=False):
+def validate(path, check_git=True, allow_pre_release=False, *, rehearsal=False):
     errors = []
     manifest = load(path)
     schema = json.loads((descriptor.schemas_dir() / "benchmark-run.schema.json").read_text())
@@ -1001,7 +1007,7 @@ def validate(path, check_git=True, allow_pre_release=False):
                   f"(recorded suite_sha256 {manifest.get('suite_sha256') or 'absent'}); "
                   f"declaration-derived checks skipped", file=sys.stderr)
         else:
-            check_declaration(manifest, suite, spec_of(suite), errors)
+            check_declaration(manifest, suite, spec_of(suite), errors, rehearsal=rehearsal)
 
     check_result_rows(path, manifest, errors)
     check_failed_cells(path, manifest, errors)
@@ -1028,10 +1034,12 @@ def main(argv=None, root=None):
     ap.add_argument("--no-git", action="store_true")
     ap.add_argument("--allow-pre-release", action="store_true",
                     help="validate unpublished candidate evidence, not for publication")
+    ap.add_argument("--rehearsal", action="store_true", help="validate scratch rehearsal evidence")
     args = ap.parse_args(argv)
     failed = False
     for m in args.manifest:
-        errors = validate(m, check_git=not args.no_git, allow_pre_release=args.allow_pre_release)
+        errors = validate(m, check_git=not args.no_git, allow_pre_release=args.allow_pre_release,
+                          rehearsal=args.rehearsal)
         if errors:
             failed = True
             print(f"FAIL {m}")

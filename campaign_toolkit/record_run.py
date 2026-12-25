@@ -41,11 +41,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 import yaml
 
-from . import allocation, descriptor, diagnostics, hostinfo, observer_audit, frequency, quiet_cell
+from . import allocation, descriptor, diagnostics, hostinfo, observer_audit, frequency, quiet_cell, run_state
 from . import cells as cell_selector
 from . import link_preflight, timing_evidence
 from .campaign import (canonical_engines, check_cpu_sets, collector_engines, cpu_sets_for,
@@ -1307,6 +1308,112 @@ def covers_declared_engines(engines, suite, arm, collector=None) -> bool:
     return canonical_engines(engines) == canonical_engines(engines_for_arm(suite, vendor=arm, collector=collector))
 
 
+def smallest_shape(shapes, family=""):
+    """The shape of `shapes` with the fewest elements (the first one on a tie)."""
+    return min(shapes, key=lambda shape: math.prod(int(v) for v in cell_selector.shape_dims(shape, family) if v))
+
+
+# Another arm's preflight runs the full-grid verify of a (population, thread row) only up to this many
+# cells; a larger one is left to the rehearsal's narrowed verify (#186's time target).
+PREFLIGHT_FULL_VERIFY_CELLS = 200
+
+
+def _cells_for_population(selected_cells, population):
+    """Return the selected cells belonging to one declared/covered population entry."""
+    families = set(population["families"])
+    shapes = {str(n) for n in population["n"]}
+    batches = {int(b) for b in population["batch"]}
+    return [
+        c for c in selected_cells
+        if c["regime"] == population["regime"]
+        and c["family"] in families
+        and str(c["shape"]) in shapes
+        and int(c.get("batch", 1)) in batches
+    ]
+
+
+def rehearsal_cells(selected, order=None):
+    """Cover the families and dtypes of each population/thread row without crossing both axes."""
+    groups = {}
+    for cell in selected:
+        groups.setdefault((cell["regime"], str(cell["threads"])), []).append(cell)
+    kept = []
+    for cells in groups.values():
+        pairs = {}
+        for cell in cells:
+            pairs.setdefault((cell["family"], cell["dtype"]), []).append(cell)
+        families = {family for family, _ in pairs}
+        dtypes = {dtype for _, dtype in pairs}
+        while families or dtypes:
+            family, dtype = max(pairs, key=lambda pair: (pair[0] in families) + (pair[1] in dtypes))
+            candidates = pairs.pop((family, dtype))
+            shape = smallest_shape([c["shape"] for c in candidates])
+            batch = min(c.get("batch", 1) for c in candidates if c["shape"] == shape)
+            kept.extend(c for c in candidates if c["shape"] == shape and c.get("batch", 1) == batch
+                        and (order is None or c["order"] == order))
+            families.discard(family)
+            dtypes.discard(dtype)
+    return kept
+
+
+def measuring_toolkit_commit():
+    """The toolkit revision a recording names as the one that measured it."""
+    return run_state.toolkit_commit()
+
+
+def preflight_arms(argv, root, arms):
+    """Preflight every other arm of the job before this invocation times anything (#186).
+
+    One binary links one library, so each arm is recorded by its own invocation; without this, a
+    later arm's defect is found only after the earlier arms have been timed. Each arm is built,
+    verified on its full grid, compared across implementations and rehearsed, in a scratch
+    directory. It runs before this arm's own build, which therefore is the last one.
+    """
+    total_started = time.monotonic()
+    for name in arms:
+        print(f"preflight: arm {name!r} of this job, before any cell is timed", file=sys.stderr)
+        started = time.monotonic()
+        try:
+            with contextlib.ExitStack() as stack:
+                _main(argv=argv, root=root, stack=stack, ram_active=[False], preflight=name)
+        except (SystemExit, Exception) as exc:
+            sys.exit(f"ERROR: preflight of arm {name!r} failed; no cell was timed (a job that does not "
+                     f"record this arm names the arms it records with --job-arms):\n{exc}")
+        print(f"preflight: arm {name!r} passed in {time.monotonic() - started:.1f} s", file=sys.stderr)
+    if arms:
+        # The job log is where the preflight's cost on a real host is read (#186's time target).
+        print(f"preflight: {len(arms)} other arm(s) took {time.monotonic() - total_started:.1f} s in total",
+              file=sys.stderr)
+
+
+def rehearse(argv, root, pin, cross_verification=None, preflight=None):
+    """Run the whole recording path once, small and short, before anything is timed (#186).
+
+    Every thread row and population of this invocation at its smallest shape goes through the same
+    code as the real run: verify, the pinned timing cells, the manifest, `validate_run` and
+    `report_run`, all in a scratch directory that no run directory or page ever reads. A failure
+    exits naming the step. Returns the seconds it took.
+    """
+    base = descriptor.current().root / "target"
+    base.mkdir(parents=True, exist_ok=True)
+    scratch = pathlib.Path(tempfile.mkdtemp(prefix="rehearsal-", dir=base))
+    context = {"pin": pin, "run_dir": scratch / "run", "cross": cross_verification, "step": "setup"}
+    print(f"rehearsal: the smallest shape of every thread row, one short repetition, in {scratch}",
+          file=sys.stderr)
+    started = time.monotonic()
+    try:
+        with contextlib.ExitStack() as stack:
+            _main(argv=argv, root=root, stack=stack, ram_active=[False], rehearsal=context,
+                  preflight=preflight)
+    except (SystemExit, Exception) as exc:
+        sys.exit(f"ERROR: rehearsal failed at step '{context['step']}' after "
+                 f"{time.monotonic() - started:.1f} s; no cell was timed (scratch kept in {scratch}):\n{exc}")
+    duration = time.monotonic() - started
+    shutil.rmtree(scratch)
+    print(f"rehearsal passed in {duration:.1f} s", file=sys.stderr)
+    return round(duration, 1)
+
+
 def main(argv=None, root=None):
     ram_active = [False]
     with contextlib.ExitStack() as stack:
@@ -1321,7 +1428,13 @@ def main(argv=None, root=None):
             raise
 
 
-def _main(argv=None, root=None, stack=None, ram_active=None):
+def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, preflight=None):
+    """One recording; with `rehearsal` (see `rehearse`), the same path narrowed and in a scratch dir.
+
+    `preflight` names another arm of the same job (see `preflight_arms`): this command line for that
+    arm, stopping before the first timed cell.
+    """
+    rehearsing = rehearsal is not None
     if root is not None:
         descriptor.set_root(root)
     d = descriptor.current()
@@ -1395,6 +1508,15 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     ap.add_argument('--quiet-services', choices=('auto', 'always', 'never'), default=None,
                     help='stop configured user units during measurement and restore/verify '
                          'on exit (auto: when 16T is measured and quiet-cell or --bench-ram is enabled)')
+    ap.add_argument('--rehearse-only', action='store_true',
+                    help='check this arm only and exit without timing or recording anything: build and '
+                         'rehearsal, plus the full-grid verify and cross-implementation comparison when the '
+                         'suite declares verify.arms. Not needed before a recording, which preflights the '
+                         "job's other selected arms itself (see --job-arms)")
+    ap.add_argument('--job-arms', default=None,
+                    help='comma separated: the vendor and collector arms this job records. Every one of them '
+                         'is preflighted before the first timed cell (default: all the suite declares; '
+                         'for a collector arm, all its collectors)')
     args = ap.parse_args(argv)
     if args.pre_release and not args.no_publish:
         ap.error('--pre-release requires --no-publish; pre-release runs cannot be published')
@@ -1410,6 +1532,9 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     spec = suite["runs"][0]
     arms = vendor_engines(spec["engines"])
     collectors = collector_engines(spec["engines"])
+    if preflight is not None:
+        args.vendor, args.collector = (None, preflight) if preflight in collectors else (preflight, None)
+        args.engines, args.rehearse_only = None, True  # `--engines` names one arm's rows
     if args.vendor and args.collector:
         sys.exit("ERROR: --vendor and --collector are mutually exclusive; an external collector is "
                  "recorded as its own arm")
@@ -1453,6 +1578,20 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             sys.exit(f"ERROR: --vendor {arm!r} is not one of the arms this suite declares ({arms})")
         if arm is not None and arm not in d.vendor_providers:
             sys.exit(f"ERROR: unknown vendor arm {arm!r}; this campaign knows {list(d.vendor_providers)}")
+    declared_arms = list(dict.fromkeys([*arms, *collectors]))
+    # A collector arm never builds the measured binary, so by default it preflights only collectors.
+    default_arms = list(collectors) if collector_name is not None else declared_arms
+    job_arms = args.job_arms.split(",") if args.job_arms else default_arms
+    unknown_arms = [name for name in job_arms if name not in declared_arms]
+    if unknown_arms:
+        sys.exit(f"ERROR: --job-arms names {unknown_arms}, which this suite does not declare "
+                 f"({declared_arms})")
+    # The measuring revision is taken now: a run that cannot name it could never be accepted later.
+    measuring_commit = measuring_toolkit_commit()
+    if not measuring_commit:
+        sys.exit("ERROR: recording requires campaign-toolkit from a Git checkout or a pinned Git "
+                 "installation (direct_url.json vcs_info.commit_id), so the run can name the toolkit "
+                 "that measured it; nothing was built or timed")
     # What this arm is declared to measure: a suite may narrow one arm to some families.
     declared = populations(suite, collector_name or arm)
     # The profile's own budgets when the suite scopes some to it (`profile_threads`).
@@ -1460,6 +1599,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     selected_cells = None
     declared_full_cells = None
     selector_full = None
+    rehearsal_order = next(iter(spec.get("order", [])), None) if d.measured.get("order_env") else None
     if args.cells:
         if any((args.regimes, args.families, args.shapes, args.threads, args.dtypes)):
             sys.exit("ERROR: --cells cannot be combined with --regimes/--families/--shapes/"
@@ -1469,6 +1609,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             declared_full_cells = cell_selector.declared_cells(suite, collector_name or arm, args.profile)
             selected_cells = cell_selector.select_cells(requested, declared_full_cells)
             cell_selector.check_complete_orders(selected_cells, declared_full_cells)
+            if rehearsing:
+                selected_cells = rehearsal_cells(selected_cells, rehearsal_order)
         except cell_selector.CellSelectionError as exc:
             sys.exit(f"ERROR: {exc}")
         covered = []
@@ -1529,6 +1671,27 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         # A declared case axis -- the memory order, in the campaigns that declare one. It is part
         # of a cell's identity, so it is recorded and it is part of the coverage comparison.
         order = spec.get("order", [])
+    if rehearsing and not args.cells:
+        covered = [dict(p, n=[smallest_shape(p["n"])], batch=[min(p["batch"], key=int)]) for p in covered]
+        if len(dtypes) > 1:
+            selected_cells = []
+            seen_cells = set()
+            for p in covered:
+                pop_cells = rehearsal_cells([
+                    {"regime": p["regime"], "family": family, "shape": p["n"][0], "dtype": dtype,
+                     "order": layout, "threads": t, "batch": int(p["batch"][0])}
+                    for family in p["families"] for dtype in dtypes
+                    for layout in (order or [""]) for t in threads
+                ], rehearsal_order)
+                for cell in pop_cells:
+                    key = cell_selector.cell_key(cell) + (int(cell.get("batch", 1)),)
+                    if key not in seen_cells:
+                        seen_cells.add(key)
+                        selected_cells.append(cell)
+            declared_full_cells = cell_selector.declared_cells(suite, collector_name or arm, args.profile)
+            selected_keys = {cell_selector.cell_key(c) + (int(c.get("batch", 1)),) for c in selected_cells}
+            full_keys = {cell_selector.cell_key(c) + (int(c.get("batch", 1)),) for c in declared_full_cells}
+            selector_full = selected_keys == full_keys
     if not covered or not threads:
         sys.exit("ERROR: the selected regimes/families/shapes leave no population or thread row; "
                  "nothing would be measured")
@@ -1559,7 +1722,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     # library this arm links has to link and load on this host, with the build's own search paths.
     # A missing `-liomp5` otherwise surfaces at the build step of whichever unit reaches it first.
     # External-collector arms do not build or link the measured binary, so link_preflight does not apply.
-    link_report = (None if collector_name is not None else
+    link_report = (None if collector_name is not None or rehearsing else
                    link_preflight.for_run(d.root, vendor=arm, features=build_features(suite, arm, d),
                                           loader_paths=d.loader_paths))
     if link_report is not None:
@@ -1578,11 +1741,13 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
           + ", ".join(f"{t}T {c}" for t, c in cpu_sets.items()), file=sys.stderr)
     observer_record = None
     if is_pinned:
-        warn_if_measured_cpus_span_l3_domains(cpu_sets)
-        require_observer_off_measured_cpus(cpu_sets, unobserved_rows(profile, cpu_sets))
-        ancestor_sampling = (None if not observer_cpus(cpu_sets) and unobserved_rows(profile, cpu_sets)
-                             else require_quiet_ancestors(cpu_sets))
-        require_quiet_observing_side(cpu_sets)
+        ancestor_sampling = None
+        if not rehearsing:
+            warn_if_measured_cpus_span_l3_domains(cpu_sets)
+            require_observer_off_measured_cpus(cpu_sets, unobserved_rows(profile, cpu_sets))
+            if observer_cpus(cpu_sets) or not unobserved_rows(profile, cpu_sets):
+                ancestor_sampling = require_quiet_ancestors(cpu_sets)
+            require_quiet_observing_side(cpu_sets)
         observer_record = observer_affinity(cpu_sets)
         if ancestor_sampling is not None:
             observer_record["ancestor_sampling"] = ancestor_sampling
@@ -1605,6 +1770,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             print('warning: --mode unrecorded-cpufreq records a diagnostic_only row: '
                   + '; '.join(diagnostic), file=sys.stderr)
     require_numa_recorded(profile)
+    if rehearsing:
+        # One short repetition; v2 keeps the least its validator accepts (two calls, one full
+        # engine-order rotation of at least two process sets).
+        args.reps, args.aa, args.prime_ms = (2, max(2, len(engines)), 1) if v2 else (1, 1, 1)
     if args.reps < 1 or args.aa < 1 or args.prime_ms < 1:
         sys.exit('ERROR: repetitions, process sets and priming must be positive')
     # Quiet-cell harness configuration: opt-in via CLI flags or env vars.
@@ -1620,6 +1789,9 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     manage_services = False if outer_services else (
         svc_mode == "always" or (svc_mode == "auto" and quiet_cell.includes_16t(threads))
     )
+    if rehearsing or args.rehearse_only:
+        # A rehearsal stages nothing in RAM and leaves the services to the real run.
+        use_bench_ram = manage_services = outer_services = False
     use_quiet_session = use_bench_ram or manage_services or outer_services
     quiet_ram_root = (
         quiet_cell.resolve_ram_root(args.ram_root, profile=profile) if use_bench_ram else None
@@ -1647,7 +1819,9 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     # Before the lock, the build and any timing: every source commit the manifest will record has
     # to be one CI can fetch. The harness's own outputs are committed afterwards, which is fine;
     # what is checked is the source commit.
-    if not args.allow_local_commits:
+    if rehearsing or preflight:
+        pass  # the invocation being rehearsed has already asked the remotes
+    elif not args.allow_local_commits:
         remote_sources = [('library', pathlib.Path(args.checkout), 'library'),
                           ('harness', d.root, 'harness')]
         if d.has_upstream:
@@ -1661,20 +1835,28 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
 
     # One measurement at a time, and no build while a measurement runs. Taken
     # before the build and held for the whole run.
-    lock_path = d.root / "target/campaign.lock"
+    # A rehearsal runs inside the invocation that already holds the lock.
+    nested = rehearsing or preflight is not None
+    lock_path = pathlib.Path(os.devnull) if nested else d.root / "target/campaign.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock = open(lock_path, "w")
     if stack is not None:
         stack.callback(lock.close)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not nested:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         sys.exit("ERROR: another campaign run holds target/campaign.lock; "
                  "the campaign is one measurement at a time")
 
+    if not rehearsing and not args.rehearse_only:
+        preflight_arms(argv, root, [name for name in job_arms if name != (collector_name or arm)])
+
     checkout = pathlib.Path(args.checkout)
     upstream = pathlib.Path(args.upstream) if d.has_upstream else None
-    if collector_name is not None:
+    if rehearsing:
+        pin = rehearsal["pin"]
+    elif collector_name is not None:
         pin = collector_pin(checkout, d, upstream)
     else:
         pin = build(checkout, arm, upstream, build_features(suite, arm, d))
@@ -1695,9 +1877,22 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             "measured_path": pin[up_env["dir"]],
         }
 
+    # A preflight (another arm of the job, or `--rehearse-only` on a cross-checked suite) also runs
+    # the full-grid verify and the cross-arm comparison: a narrowed rehearsal cannot see those.
+    check_only = args.rehearse_only and not rehearsing
+    if check_only and preflight is None and verify_arm_plan is None:
+        rehearse(argv, root, pin)
+        return 0
+
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     name = f"{stamp}-{args.label}" if args.label else stamp
-    dest_run_dir = d.data_dir / args.profile / args.suite_id / name
+    if rehearsing:
+        dest_run_dir = rehearsal["run_dir"]
+    elif check_only:
+        (d.root / "target").mkdir(parents=True, exist_ok=True)
+        dest_run_dir = pathlib.Path(tempfile.mkdtemp(prefix="preflight-", dir=d.root / "target"))
+    else:
+        dest_run_dir = d.data_dir / args.profile / args.suite_id / name
     quiet_session = None
     if use_quiet_session:
         own_stage_root = not bool(os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE"))
@@ -1793,6 +1988,11 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         env["PINNED_PLACEMENT"] = profile["placement"]  # the label, the launcher and the check share one source (#176)
     for variable in d.vendor_env:
         env.pop(variable, None)
+    # The harness takes no layout argument. A campaign that names the variable its harness reads for
+    # one (`measured.order_env`) has the rehearsal run one layout; otherwise it runs all declared.
+    if rehearsing and rehearsal_order is not None:
+        order = [rehearsal_order]
+        env[d.measured["order_env"]] = str(rehearsal_order)
     env.setdefault("CARGO_BUILD_JOBS", str(max(1, (os.cpu_count() or 4) // 4)))
     # A library the harness loads but was not built into the measured checkout needs its
     # directory on the loader path. The directories are the campaign's declaration, expanded
@@ -1830,6 +2030,9 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     # decide whether a publication happens at all: the timing grid stays what the declaration
     # says, and the check is stated rather than implied. Without the block the verify covers the
     # whole declared grid, which is what every campaign did before.
+    if rehearsing:
+        rehearsal["step"] = "verify"
+        verify_arm_plan = None  # the invocation being rehearsed compared the arms on the full grid
     verify_cfg = suite.get("verify") or {}
     verify_grid = {k: verify_cfg[k] for k in ("n", "threads") if k in verify_cfg}
     cross_arm = verify_arm_plan is not None
@@ -1868,23 +2071,43 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     harness_env = {name: env.get(name) for name in d.recorded_env} if d.recorded_env else {}
     verify_ref_env = {**harness_env, **(dict(collector_cfg.get("env") or {}) if collector_cfg else {})}
     collector_skips = dict(collector_cfg.get("skipped_families") or {}) if collector_cfg else {}
+    # Use the covered-list position to distinguish populations sharing a regime,
+    # even when filters have narrowed them to identical axes.
+    regimes = [p["regime"] for p in covered]
+    population_suffixes = [f"-p{i}" if regimes.count(regime) > 1 else ""
+                           for i, regime in enumerate(regimes)]
     verified_n = []
-    for population in covered:
+    for population, suffix in zip(covered, population_suffixes):
         if selected_cells is not None:
-            regime_cells = [c for c in selected_cells if c["regime"] == population["regime"]]
-            selected_shapes = list(dict.fromkeys(c["shape"] for c in regime_cells))
+            pop_cells = _cells_for_population(selected_cells, population)
+            selected_shapes = list(dict.fromkeys(c["shape"] for c in pop_cells))
             population_n = timing_evidence.narrow_verify_shapes(selected_shapes, narrow_n)
         else:
+            pop_cells = None
             population_n = verify_population_shapes(population, narrow_n)
         verified_n.append({"regime": population["regime"], "shapes": [str(n) for n in population_n]})
         for t in verify_threads:
-            stem = f"verify-{population['regime']}-{t}t"
+            # A check-only pass times nothing and publishes nothing, and its rehearsal verifies the
+            # narrowed grid. A cross-arm comparison needs the whole grid, so it is never narrowed.
+            if check_only and not cross_arm:
+                if selected_cells is not None:
+                    census = len(timing_evidence.expected_cells({
+                        "run_spec": {"cells": [c for c in pop_cells
+                                               if str(c["threads"]) == str(t) and c["shape"] in population_n],
+                                     "engines": list(engines)},
+                        "threads": {"counts": [t]}}))
+                else:
+                    census = len(declared_verify_cells(population, population_n, dtypes, engines, t, order=order))
+                if census > PREFLIGHT_FULL_VERIFY_CELLS:
+                    print(f"preflight: full-grid verify of {population['regime']} {t}T skipped ({census} cells); "
+                          f"the rehearsal verifies its narrowed grid", file=sys.stderr)
+                    continue
+            stem = f"verify-{population['regime']}-{t}t{suffix}"
             out = run_dir / f"{stem}.txt"
             guard = run_dir / f"{stem}.guard"
             if selected_cells is not None:
-                cells_group = [c for c in selected_cells
-                               if c["regime"] == population["regime"]
-                               and str(c["threads"]) == str(t)
+                cells_group = [c for c in pop_cells
+                               if str(c["threads"]) == str(t)
                                and c["shape"] in population_n]
                 if not cells_group:
                     continue
@@ -1907,8 +2130,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                          "--threads", str(t),
                          "--n", ",".join(invocation["shapes"]),
                          "--batch", str(invocation["batch"]),
-                         "--dtype", invocation["dtype"],
-                         "--family", invocation["family"],
+                         "--dtype", ",".join(invocation["dtypes"]),
+                         "--family", ",".join(invocation["families"]),
                          "--rows", ",".join(engines),
                          *(['--regime', population['regime'], '--csv', str(part_csv)]
                            if write_verify_csv else [])],
@@ -1988,7 +2211,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     # Cross-implementation diagnostic check (#29): runs before timing when the suite declares more
     # than one arm in `verify.arms`. A disagreement, malformed diagnostic, missing key column or
     # duplicate cell aborts the run before any timing pass and publishes nothing.
-    cross_verification = None
+    cross_verification = rehearsal["cross"] if rehearsing else None
     if cross_arm:
         arm_plan, full_tensor_below, verify_key, checked = verify_arm_plan
         arm_sources = {
@@ -2013,6 +2236,20 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             lock.close()
             sys.exit(f"ERROR: cross-implementation verification failed: "
                      f"{diagnostics.format_failures(cross_verification)}; nothing published")
+
+    rehearsal_record = None
+    if rehearsing:
+        rehearsal["step"] = "timing"
+    else:
+        duration = rehearse(argv, root, pin, cross_verification, preflight=preflight)
+        if check_only:
+            shutil.rmtree(dest_run_dir)
+            lock.close()
+            return 0
+        if duration is not None:
+            rehearsal_record = {"toolkit_commit": measuring_commit, "suite_id": args.suite_id,
+                                "arm": collector_name or arm, "profile": args.profile, "rows": list(threads),
+                                "duration_seconds": duration}
 
     def sources_moved():
         """(source, why) for a measured source that changed since the recording started.
@@ -2045,11 +2282,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
 
         A skipped annotation keeps the cell (an unannotated CSV is still a measurement). The
         cell's CSV exists by the time the skip is collected (existence is asserted above), so a
-        skip is an empty or ragged file, never a missing one. A name repeats only within one
-        process set: the stem contains `rep`, and two covered populations can share a `regime` in
-        one set, so the same name is appended twice there and never across process sets. Dedupe
-        before counting: the count is `len(names)` for `names = sorted(set(unannotated_csvs))`,
-        the number of distinct names the message then lists, not the number of appends.
+        skip is an empty or ragged file, never a missing one. Count distinct names,
+        not the number of appends.
         """
         names = sorted(set(unannotated_csvs))
         if names:
@@ -2064,14 +2298,13 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     used_aperf_mperf = False
     row_sample_columns = d.row_sample_columns
     for rep in range(args.aa):
-        for population in covered:
+        for population, suffix in zip(covered, population_suffixes):
             for t in threads:
-                stem = f"run{rep}-{population['regime']}-{t}t"
+                stem = f"run{rep}-{population['regime']}-{t}t{suffix}"
                 cells_group = None
                 if selected_cells is not None:
-                    cells_group = [c for c in selected_cells
-                                   if c["regime"] == population["regime"]
-                                   and str(c["threads"]) == str(t)]
+                    cells_group = [c for c in _cells_for_population(selected_cells, population)
+                                   if str(c["threads"]) == str(t)]
                     if not cells_group:
                         continue
                 measured_spec = cpu_sets[str(t)]
@@ -2133,8 +2366,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
                                  "--threads", str(t),
                                  "--n", ",".join(invocation["shapes"]),
                                  "--batch", str(invocation["batch"]),
-                                 "--dtype", invocation["dtype"],
-                                 "--family", invocation["family"],
+                                 "--dtype", ",".join(invocation["dtypes"]),
+                                 "--family", ",".join(invocation["families"]),
                                  "--regime", population["regime"],
                                  "--rows", ",".join(engines),
                                  "--reps", str(args.reps), "--prime-ms", str(args.prime_ms),
@@ -2282,13 +2515,23 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
     # timing cell of the run failed there is nothing to publish and the cause is the build or the
     # environment, not a cell, so the run stops here with the archives kept.
     if selected_cells is not None:
-        cells_total = args.aa * len({(c["regime"], str(c["threads"])) for c in selected_cells})
+        cells_total = args.aa * sum(
+            1
+            for population in covered
+            for t in threads
+            if any(str(c["threads"]) == str(t) for c in _cells_for_population(selected_cells, population))
+        )
     else:
         cells_total = args.aa * len(covered) * len(threads)
     if failed_cells and len(failed_cells) == cells_total:
         sys.exit(f"ERROR: all {cells_total} timing cell(s) failed; that is a build or environment "
                  f"problem, not one bad cell, so nothing is recorded. Archives: "
                  + ", ".join(c["archive"] for c in failed_cells))
+    if rehearsing:
+        if failed_cells:
+            sys.exit("ERROR: timing cell(s) failed: " + "; ".join(
+                f"{c['cell']} (status {c['status']}), archived in {c['archive']}" for c in failed_cells))
+        rehearsal["step"] = "manifest"
     # The CPU set each row was actually given, read back from the measured processes and judged
     # against the declaration (#172). Only a campaign that asks for it (`measured.require_allocation`)
     # and only a pinned profile: an unpinned one declares no set to compare with.
@@ -2346,7 +2589,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
             "sample_count": overall_stats["sample_count"],
             "below_floor_cells": below_floor_cells,
         }
-        if has_unmeasured:
+        # A rehearsal cell is shorter than the sampling interval, so "unmeasured" says nothing there.
+        if has_unmeasured and not rehearsing:
             details = [
                 problem
                 for row in rows.values()
@@ -2442,6 +2686,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         "suite_sha256": hashlib.sha256(d.suite_path(args.suite_id).read_bytes()).hexdigest(),
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
         "command": " ".join(sys.argv),
+        "measured_toolkit_commit": measuring_commit,
+        **({"rehearsal": rehearsal_record} if rehearsal_record else {}),
         "library": {
             "url": d.measured["url"],
             "commit": rev,
@@ -2565,28 +2811,41 @@ def _main(argv=None, root=None, stack=None, ram_active=None):
         with open(os.environ["CAMPAIGN_QUIET_RUN_DIRS_FILE"], "a") as handle:
             publish_flag = "1" if (defer_outer_publish and want_publish) else "0"
             handle.write(f"{d.root}\t{dest_run_dir}\t{publish_flag}\n")
-    validate_args = [str(manifest_path)] + (['--allow-pre-release'] if args.pre_release else [])
-    v = descriptor.run_module("validate_run", validate_args, root=d.root, capture=True)
-    print(v.stdout + v.stderr, file=sys.stderr)
-    if v.returncode != 0:
-        sys.exit("ERROR: run.yaml does not validate; nothing published")
 
-    subprocess.run([sys.executable, "-m", "campaign_toolkit.report_run",
-                    "--run-dir", str(run_dir)],
-                   env=dict(os.environ, CAMPAIGN_ROOT=str(d.root)),
-                   cwd=str(pathlib.Path(__file__).resolve().parent.parent), check=True)
-    code = 0
-    if ((allocation_record and not allocation_record["ok"])
-            or (frequency_record and not frequency_record["ok"])
-            or (quiet_record and not outer_services and not quiet_record.get("restored_ok", True))):
-        # The page above carries the warning; a run that measured something other than its label
-        # or failed to verify quiet-cell service restoration is not published and does not exit 0.
+    def finish(code):
+        # This arm's own status, for the outer wrapper: the job's status may be another arm's.
+        registry = os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE")
+        if quiet_session is not None and registry:
+            with open(f"{registry}.rc", "a") as handle:
+                handle.write(f"{dest_run_dir}\t{code}\n")
         lock.close()
-        return 1
-    if want_publish and not defer_outer_publish:
-        code = descriptor.run_module("publish_report", [str(run_dir)], root=d.root).returncode
-    lock.close()
-    return code
+        return code
+
+    if rehearsing:
+        problems = ([p for p in run_state.publication_problems(manifest) if "allocation" in p])
+        try:
+            run_state.accept_artifacts(run_dir, d.root, publish=False, pre_release=args.pre_release,
+                                       problems=problems, rehearsal=True)
+        except run_state.NotAccepted as exc:
+            rehearsal["step"] = "allocation" if exc.step == "publication" else exc.step
+            sys.exit(f"ERROR: {exc.error}")
+        lock.close()
+        return 0
+    # The timing is complete: from here on a refusal is "measured, not accepted", never a failed run.
+    publish = want_publish and not defer_outer_publish
+    try:
+        run_state.accept_artifacts(run_dir, d.root, publish=publish, pre_release=args.pre_release,
+                                   problems=run_state.publication_problems(manifest, outer_services=outer_services))
+    except run_state.NotAccepted as exc:
+        if not run_state.timing_complete(manifest):
+            # A hole in the grid: not a complete measurement, so no state that would block a retry.
+            print(run_state.incomplete_message(run_dir, manifest, exc.step, exc.error), file=sys.stderr)
+            return finish(1)
+        run_state.write_state(run_dir, run_state.state_record(manifest, publish=want_publish, step=exc.step,
+                                                             error=exc.error))
+        print(run_state.not_accepted_message(run_dir, d.root, exc.step, exc.error), file=sys.stderr)
+        return finish(run_state.EXIT_MEASURED_NOT_ACCEPTED)
+    return finish(0)
 
 
 if __name__ == "__main__":

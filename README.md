@@ -18,6 +18,82 @@ pip install -e /path/to/campaign-toolkit          # local development
 The runtime dependencies are `pyyaml` and `markdown` (the site's page conversion).
 JSON Schemas are checked by the small built-in validator (`campaign_toolkit.jsonschema_lite`), not by `jsonschema`.
 
+## Rehearsal, and runs that were measured but not accepted
+
+**Rehearsal.** After the build and the verification, and before the first timed cell, the recorder
+runs the whole path once in a scratch directory under `target/`: every thread row and population of
+the invocation at its smallest shape, with enough cells to cover every family and dtype without
+crossing both axes. When the campaign names `measured.order_env`, the harness uses the first
+declared order. Each cell gets one short repetition (a v2 campaign: two calls and the fewest
+process sets that give a complete engine-order rotation and satisfy the validator), then the
+recorder writes the manifest and runs `validate_run` and
+`report_run`. A failure stops the job and names the step. Nothing of it reaches a run directory or a
+page; `run.yaml` records that it passed (`rehearsal:` toolkit commit, suite, arm, profile, rows,
+duration).
+
+**Several arms in one job.** One invocation records one arm, so before it times anything it
+preflights every other arm of the job: build, verify, cross-implementation comparison and
+rehearsal, in a scratch directory. Its full-grid verify covers only the populations of at most 200
+cells per thread row, except on a suite with `verify.arms`, whose comparison needs the whole grid; a
+mismatch outside the preflighted cells is found by that arm's own verify, before it times but after
+the earlier arms have been timed. A failure there means no cell of this invocation is timed. The job's arms are all
+the vendor and collector arms the suite declares (for a collector invocation: all its collectors,
+so that it never builds the measured binary); a job that records fewer, or records a collector before
+the vendor arms, names them with `--job-arms mkl,aocl`. The preflight repeats in every arm's invocation.
+The reduced preflight has not been shown to meet #186's wall-time target on a representative pinned
+multi-arm job. For a budget check, retain the logs from every invocation of the same job on the
+pinned host, with the normal idle and observer guards enabled. Sum each invocation's
+`preflight: … other arm(s) took … in total` and its own `rehearsal passed in …` duration (the latter
+also appears in the arm's `run.yaml`). The other-arm subtotal already includes the nested
+rehearsals; do not add those a second time. Compare the job total against the larger of two minutes
+and 2% of the planned measurement time (14.4 minutes for a 12-hour job). Fixture timings and
+shared-host measurements with relaxed guards do not establish compliance.
+
+A job therefore records its arms directly, one invocation per arm, with the same job arm list:
+
+```bash
+for arm in mkl aocl; do python3 scripts/record_run.py "$profile" "$suite" --vendor "$arm" --job-arms mkl,aocl || exit; done
+```
+
+`--rehearse-only` is optional: it checks the one arm it names, without timing or recording anything,
+for example `python3 scripts/record_run.py <profile> <suite> --vendor mkl --rehearse-only`.
+
+**Measured, not accepted.** When the timing is complete and `validate_run`, `report_run` or the
+publication refuses the run, the recorder writes `<run_dir>/STATE`
+(`STATE: measured-not-accepted` and the error) and exits **79**. The measurement is on disk. After
+the cause is fixed, accept the saved artifacts; no measured value changes, and `acceptance.json`
+names the toolkit commit that measured and the one that accepted (identified from the toolkit's
+Git checkout or from a pinned Git installation's `direct_url.json`; an installation without Git
+revision metadata is refused, both for recording, before anything is built, and for accepting; so
+is a saved run that names no measuring commit):
+
+```bash
+python -m campaign_toolkit.accept_run <run_dir>
+```
+
+A run with failed timing cells is not a complete measurement: if it is refused, the recorder exits 1,
+writes no `STATE` and does not block a new submission.
+
+`campaign-submit` lists such runs under the effective campaign's configured results directory
+(`data_dir`, falling back to the effective working directory when no descriptor is present) that
+match `--suite`, `--arm` / `--vendor`, `--profile` and `--threads` (an axis not given matches every
+run), and refuses to submit unless `--remeasure "<reason>"` is given.
+
+**Rows that are already measured.** Accepted or not, a saved row blocks a new submission of the same
+suite, cell, host (the `--profile` hardware profile), library revision and vendor arm, under the same
+`--remeasure` override. The refused rows are listed on stdout as `[skipped]`. Name the cells with
+`--cell` (the syntax of `record_run.py --cells`) and `--threads`; the revision is `--rev`, else the
+HEAD of the library checkout on the target, so pass `--rev` when the job checks out another one. An
+axis that is not given or cannot be read matches every row. `campaign-submit` cannot narrow what the
+job script runs: to measure only the other cells, name them both to the job and to `--cell`. Rows of
+a `diagnostic_only` run and of a directory without `run.yaml` (a killed job) are not counted.
+
+**One arm only.** A check of a single arm narrows the job as well, `--vendor mkl --job-arms mkl`;
+narrowing the run alone leaves the other declared arms in the preflight. `run.yaml` keeps the
+`--job-arms` value in `command`. A binary that links its vendor library statically is recorded under
+that one arm, for example `--vendor openblas --job-arms openblas`; `run.yaml` then says
+`vendor.linkage: static`, as read back from the harness.
+
 ## The descriptor
 
 Every campaign-specific value lives in `benchmarks/campaign.yaml` at the campaign

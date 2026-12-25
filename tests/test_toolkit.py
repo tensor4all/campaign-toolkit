@@ -452,7 +452,7 @@ exit 74
 
         with mock.patch.object(frequency, 'run_pinned', side_effect=no_samples):
             code, run = self._record_with_frequency('zero-samples', min_freq=2_900_000)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 79)  # measured-not-accepted (#186)
         manifest = campaign.load(run / 'run.yaml')
         row = manifest['threads']['frequency']['rows']['1']
         self.assertEqual(row['status'], 'unmeasured')
@@ -766,7 +766,7 @@ exit 74
         (empty / frequency.CPU / 'cpu0/cpufreq').mkdir(parents=True)
         code_unmeasured, run_unmeasured = self._record_with_frequency(
             'unmeasured', min_freq=2_500_000, sysfs=empty)
-        self.assertEqual(code_unmeasured, 1)
+        self.assertEqual(code_unmeasured, 79)  # measured-not-accepted (#186)
         unmeasured_record = campaign.load(run_unmeasured / 'run.yaml')['threads']['frequency']
         self.assertIs(unmeasured_record['ok'], False)
         self.assertEqual(unmeasured_record['rows']['1']['status'], 'unmeasured')
@@ -1366,7 +1366,7 @@ exit 74
                   mock.patch.object(descriptor, 'run_module', side_effect=child)):
                 args = ['fixture-cpu', 'fixture-kernels', '--threads', '1', '--label', str(no_publish)]
                 code = record_run.main(args + (['--no-publish'] if no_publish else []), root=self.root)
-            self.assertEqual(code, 0 if no_publish else 37)
+            self.assertEqual(code, 0 if no_publish else 79)  # measured-not-accepted (#186)
             self.assertEqual('gen_index' in modules, not no_publish)
             self.assertEqual('publish_report' in modules, not no_publish)
 

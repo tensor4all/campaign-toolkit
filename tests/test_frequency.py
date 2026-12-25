@@ -54,6 +54,8 @@ class FrequencyTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
+        from tests.frequency_fixture import patch_rehearsal
+        patch_rehearsal(self)
 
     def test_min_mean_max_are_exact_at_a_fixed_fake_clock(self):
         freqs = fake_sysfs(self.root / "sysfs", {0: 3_000_000, 1: 2_999_000}, (45.0, 47.5))

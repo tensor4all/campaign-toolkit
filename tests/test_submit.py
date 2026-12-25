@@ -91,6 +91,7 @@ class FakeCluster:
         sbatch_rc: int = 0,
         sbatch_stdout: str = "424242\n",
         sbatch_stderr: str = "",
+        saved_runs: dict | None = None,
     ):
         self.resolve_payload = resolve_payload if resolve_payload is not None else make_resolve_payload()
         self.missing_paths = set(missing_paths or ())
@@ -104,6 +105,7 @@ class FakeCluster:
         self.sbatch_rc = sbatch_rc
         self.sbatch_stdout = sbatch_stdout
         self.sbatch_stderr = sbatch_stderr
+        self.saved_runs = saved_runs or {"states": [], "runs": [], "head": None}
         self.ssh_calls: list[list[str]] = []
         self.test_e_paths: list[str] = []
         self.pinned_script_calls: list[list[str]] = []
@@ -128,6 +130,8 @@ class FakeCluster:
                 stderr=self.pinned_script_stderr,
             )
         joined = " ".join(cmd)
+        if "ctk-saved-runs" in joined:
+            return submit.CommandResult(returncode=0, stdout=json.dumps(self.saved_runs) + "\n")
         if "links=$(LC_ALL=C ldd " in joined:
             return submit.CommandResult(returncode=0)
         if "campaign_toolkit.link_preflight" in joined:

@@ -18,7 +18,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from campaign_toolkit import campaign, cells, descriptor, record_run, validate_run  # noqa: E402
+from campaign_toolkit import campaign, cells, descriptor, frequency, record_run, validate_run  # noqa: E402
 from tests.frequency_fixture import patch_frequency  # noqa: E402
 
 FIXTURE = ROOT / "tests/fixture"
@@ -156,6 +156,30 @@ class SelectorUnitTest(unittest.TestCase):
         self.assertEqual(len(expected), 2)
         self.assertTrue(all(cell[0] == "small" and cell[1] == "mul" for cell in expected))
 
+    def test_group_for_invocation_combines_exact_cartesian_slices(self):
+        # Families sharing dtype, batch and shape combine into one process; differing shapes stay split.
+        selected = [
+            {"regime": "r", "family": "f1", "dtype": "f64", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "f2", "dtype": "c64", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "f3", "dtype": "f64", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "f4", "dtype": "f64", "shape": "8", "batch": 1, "threads": 1},
+        ]
+        self.assertEqual(cells.group_for_invocation(selected), [
+            {"families": ["f1", "f3"], "dtypes": ["f64"], "batch": 1, "shapes": ["4"]},
+            {"families": ["f2"], "dtypes": ["c64"], "batch": 1, "shapes": ["4"]},
+            {"families": ["f4"], "dtypes": ["f64"], "batch": 1, "shapes": ["8"]},
+        ])
+        # A single family across multiple dtypes with the same batch and shapes also runs in one process.
+        single_family = [
+            {"regime": "r", "family": "gemm", "dtype": "f32", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "gemm", "dtype": "f64", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "gemm", "dtype": "c32", "shape": "4", "batch": 1, "threads": 1},
+            {"regime": "r", "family": "gemm", "dtype": "c64", "shape": "4", "batch": 1, "threads": 1},
+        ]
+        self.assertEqual(cells.group_for_invocation(single_family), [
+            {"families": ["gemm"], "dtypes": ["f32", "f64", "c32", "c64"], "batch": 1, "shapes": ["4"]},
+        ])
+
 
 class SelectorRecordTest(unittest.TestCase):
     def setUp(self):
@@ -194,6 +218,14 @@ class SelectorRecordTest(unittest.TestCase):
         patcher = mock.patch.object(record_run, "host_info", return_value=self.original["host"])
         patcher.start()
         self.addCleanup(patcher.stop)
+        sysfs = pathlib.Path(self.tmp.name) / "sysfs"
+        for cpu in range(8):
+            cpufreq = sysfs / f"sys/devices/system/cpu/cpu{cpu}/cpufreq"
+            cpufreq.mkdir(parents=True, exist_ok=True)
+            (cpufreq / "scaling_cur_freq").write_text(str(3_000_000 - cpu * 1000))
+        patcher = mock.patch.object(frequency, "SYSFS_ROOT", str(sysfs))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def _record(self, cells_args, suite_updates=None):
         if suite_updates:
@@ -227,8 +259,9 @@ class SelectorRecordTest(unittest.TestCase):
                         writer.writeheader()
                         writer.writerows(rows)
             calls.append((list(args), csv_name))
+            family = args[args.index("--family") + 1] if "--family" in args else ""
             return subprocess.CompletedProcess(
-                args, 0, stdout="all comparisons within tolerance", stderr="")
+                args, 0, stdout=f"{family}: all comparisons within tolerance", stderr=family)
 
         def fake_run(args, *, sampler, env, **kwargs):
             result = process(args, env=env, **kwargs)
@@ -314,6 +347,36 @@ class SelectorRecordTest(unittest.TestCase):
         self.assertEqual(validate_run.validate(str(run / "run.yaml")), [])
         suite = campaign.load(self.root / SUITE_REL)
         self.assertEqual(campaign.coverage_of(suite, manifest), "full")
+
+    def test_same_regime_populations_keep_distinct_verify_and_timing_artifacts(self):
+        # Dtypes are suite-wide on the non-selector path; populations split by family.
+        code, run, calls = self._record([], suite_updates={
+            "family_groups": {"mul": ["mul"], "solve": ["solve"]},
+            "runs0": {"dtypes": ["f64", "c64"], "populations": [
+                {"regime": "small", "groups": ["mul"], "n": ["4"], "batch": [1]},
+                {"regime": "small", "groups": ["solve"], "n": ["8"], "batch": [1]},
+            ]},
+        })
+        self.assertEqual(code, 0)
+        manifest = campaign.load(run / "run.yaml")
+        for command in ("verify", "run"):
+            invocations = [args for args, _ in calls if command in args]
+            self.assertEqual(len(invocations), 2)
+            self.assertEqual([args[args.index("--dtype") + 1] for args in invocations],
+                             ["f64,c64", "f64,c64"])
+        logs = manifest["guards"]["logs"]
+        for prefix in ("verify-", "run0-"):
+            guards = sorted(name for name in logs if name.startswith(prefix))
+            self.assertEqual(len(guards), 2)
+            self.assertEqual({(run / name).read_text() for name in guards}, {"mul", "solve"})
+            if prefix == "verify-":
+                self.assertEqual({(run / name).with_suffix(".txt").read_text().split(":")[0]
+                                  for name in guards}, {"mul", "solve"})
+        csvs = manifest["result_files"]
+        self.assertEqual(len(csvs), 2)
+        self.assertEqual(len(set(csvs)), 2)
+        for name in csvs:
+            self.assertTrue((run / name).is_file(), name)
 
     def test_verify_n_outside_exact_selection_does_not_abort_and_selection_verifies(self):
         code, run, calls = self._record(
