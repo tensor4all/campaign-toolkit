@@ -1823,6 +1823,36 @@ exit 74
                 self.assertEqual(sampler.call_count, 2)
             record_run.ancestor_processes.assert_not_called()
 
+    def test_ancestor_sampling_reaches_final_attempt_after_deadline(self):
+        busy = {'pid': 4242, 'comm': 'worker', 'affinity': {4}, 'cpu_fraction': 0.02}
+        for final_busy in (False, True):
+            with (self.subTest(final_busy=final_busy),
+                  mock.patch.object(record_run, 'l3_domain', return_value={4}),
+                  mock.patch.object(record_run, 'observer_cpus', return_value={0})):
+                now = 0.0
+                starts = []
+
+                def sleep(delay):
+                    nonlocal now
+                    now += delay + (4.75 if now + delay == 55 else 0)
+
+                def sample():
+                    nonlocal now
+                    starts.append(now)
+                    now += 0.5
+                    return [busy] if len(starts) < 13 or final_busy else []
+
+                def check():
+                    return record_run.require_quiet_ancestors(
+                        {'1': '4'}, sampler=sample, clock=lambda: now, sleep=sleep)
+
+                if final_busy:
+                    with self.assertRaisesRegex(SystemExit, 'observing side still overlaps'):
+                        check()
+                else:
+                    self.assertEqual(check(), {'sample_count': 13, 'last_busy_sample': 12})
+                self.assertEqual(starts, [*range(0, 55, 5), 59.75, 60.25])
+
     def test_observer_affinity_is_recorded_not_only_refused(self):
         # A refusal that admitted a run leaves no trace of what the observer was pinned to; the
         # record states both the process's own affinity and the CPUs free of the measurement.

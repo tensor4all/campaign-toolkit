@@ -394,7 +394,8 @@ def require_quiet_ancestors(cpu_sets, *, sampler=None, clock=time.monotonic, sle
         if not workers:
             return record
         record["last_busy_sample"] = record["sample_count"]
-        if clock() < started + OBSERVER_RETRY_LIMIT_SECONDS and offset < OBSERVER_RETRY_LIMIT_SECONDS:
+        # A late sample must not skip the final scheduled attempt.
+        if offset < OBSERVER_RETRY_LIMIT_SECONDS:
             continue
         free = format_cpu_list(free_cpus)
         lines = [f"ERROR: the observing side still overlaps the measured L3 domain(s) "
