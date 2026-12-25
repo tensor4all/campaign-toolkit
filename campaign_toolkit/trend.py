@@ -38,7 +38,7 @@ import statistics
 import sys
 
 from . import charts, descriptor, hostinfo, jsonschema_lite
-from .campaign import below_timing_baseline, load, page_source, record_pages
+from .campaign import below_timing_baseline, load, page_source, page_sources, record_pages
 
 SCHEMA = 'trend-points.schema.json'
 # What a line is drawn under, besides its engine and thread budget: points that differ in any of
@@ -165,8 +165,8 @@ def points_from_run(run_dir):
 def published_runs():
     """The run directories behind the campaign's published pages, oldest first."""
     d = descriptor.current()
-    sources = {page_source(page) for page in record_pages(d.root / d.data['result_dir'])}
-    return sorted(s for s in sources if s is not None and (s / 'run.yaml').exists())
+    sources = {s for page in record_pages(d.root / d.data['result_dir']) for s in page_sources(page)}
+    return sorted(s for s in sources if (s / 'run.yaml').exists())
 
 
 def read_points(path):

@@ -46,7 +46,7 @@ import sys
 
 from . import descriptor, hostinfo, pin_recorded
 from .campaign import (below_timing_baseline, collector_engines, coverage_of, load, page_relative,
-                       page_source, run_spec, vendor_engines)
+                       page_sources, run_spec, vendor_engines)
 
 
 def git(checkout, *args):
@@ -178,16 +178,37 @@ def collect():
                                 for arm, arm_optional in arms)
             manifests = [(name, mf) for name in names
                          for mf in sorted((d.data_dir / profile / name).glob("*/run.yaml"))]
-            # One page per revision per arm: keep the run whose numbers the page actually holds.
+            # One page per revision per arm: keep the run (or joined runs) whose numbers the page
+            # actually holds.
             for name, mf in manifests:
                 m = load(mf)
                 rel = page_relative(profile, name, m)
                 page = d.root / rel
                 if not page.exists():
                     continue
-                source = page_source(page)
-                if source is not None and source.resolve() != mf.parent.resolve():
-                    continue
+                sources = page_sources(page)
+                if len(sources) == 1:
+                    if sources[0].resolve() != mf.parent.resolve():
+                        continue
+                    row_run_dir = mf.parent
+                elif len(sources) > 1:
+                    resolved_sources = [s.resolve() for s in sources]
+                    if mf.parent.resolve() not in resolved_sources:
+                        continue
+                    if rel in pages:
+                        continue
+                    if not all((s / "run.yaml").exists() for s in resolved_sources):
+                        continue
+                    from . import publish_report
+                    try:
+                        ordered, m = publish_report.join_manifests(
+                            [(s, load(s / "run.yaml")) for s in resolved_sources],
+                            suite=suite, check_coverage=False)
+                    except SystemExit:
+                        continue
+                    row_run_dir = ordered[0][0]
+                else:
+                    row_run_dir = mf.parent
                 # No readable header means the page cannot be attributed to a run. It is still
                 # indexed -- silently dropping it would hide a page -- but the index says so.
                 status, distance = status_of(suite, m, references, checkouts, have_checkouts)
@@ -204,7 +225,7 @@ def collect():
                     coverage=coverage_of(suite, m),
                     status=status, behind=distance, stale_after=suite["stale_after"],
                     below_baseline=below_timing_baseline(m), boost_on=boost_on(m),
-                    page=rel, unattributed=source is None, run_dir=mf.parent,
+                    page=rel, unattributed=not sources, run_dir=row_run_dir,
                     sort_key=(m["timestamp"], m["library"]["commit"][:12], upstream.get("commit", "")[:12]),
                 )
                 if rel not in pages or row["sort_key"] > pages[rel]["sort_key"]:
@@ -223,9 +244,29 @@ def collect():
         page = d.root / rel
         if not page.exists():
             continue
-        source = page_source(page)
-        if source is not None and source.resolve() != mf.parent.resolve():
-            continue
+        sources = page_sources(page)
+        if len(sources) == 1:
+            if sources[0].resolve() != mf.parent.resolve():
+                continue
+            row_run_dir = mf.parent
+        elif len(sources) > 1:
+            resolved_sources = [s.resolve() for s in sources]
+            if mf.parent.resolve() not in resolved_sources:
+                continue
+            if rel in pages:
+                continue
+            if not all((s / "run.yaml").exists() for s in resolved_sources):
+                continue
+            from . import publish_report
+            try:
+                ordered, m = publish_report.join_manifests(
+                    [(s, load(s / "run.yaml")) for s in resolved_sources],
+                    suite=None, check_coverage=False)
+            except SystemExit:
+                continue
+            row_run_dir = ordered[0][0]
+        else:
+            row_run_dir = mf.parent
         upstream = m.get("upstream") or {}
         row = dict(
             suite=suite_id, profile=profile,
@@ -237,7 +278,7 @@ def collect():
             upstream_version=upstream.get("version"), date=m["timestamp"][:10], timestamp=m["timestamp"],
             coverage="suite-removed", status="retired", behind=None, stale_after=None,
             below_baseline=below_timing_baseline(m), boost_on=boost_on(m),
-            page=rel, unattributed=source is None, run_dir=mf.parent, retired=True,
+            page=rel, unattributed=not sources, run_dir=row_run_dir, retired=True,
             sort_key=(m["timestamp"], m["library"]["commit"][:12], upstream.get("commit", "")[:12]),
         )
         if rel not in pages or row["sort_key"] > pages[rel]["sort_key"]:

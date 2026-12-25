@@ -25,7 +25,7 @@ import shutil
 import yaml
 
 from . import charts, descriptor, throughput, trend
-from .campaign import load, page_source, suite_of
+from .campaign import load, page_sources, suite_of
 
 OUT_DIR = 'figures'
 SECTIONS = (('throughput', 'Throughput against size',
@@ -40,12 +40,23 @@ SECTIONS = (('throughput', 'Throughput against size',
 
 
 def current_runs(pages):
-    """[(run dir, manifest)] behind the given pages, in page order; unreadable sources are skipped."""
+    """[(run dir or tuple of joined run dirs, manifest)] behind the given pages, in page order;
+    unreadable sources are skipped."""
     out = []
     for page in pages:
-        source = page_source(page)
-        if source is not None and (source / 'run.yaml').exists():
-            out.append((source, load(source / 'run.yaml')))
+        sources = page_sources(page)
+        if not sources or not all((s / 'run.yaml').exists() for s in sources):
+            continue
+        if len(sources) == 1:
+            out.append((sources[0], load(sources[0] / 'run.yaml')))
+        else:
+            from . import publish_report
+            try:
+                ordered, joined = publish_report.join_manifests(
+                    [(s, load(s / 'run.yaml')) for s in sources], check_coverage=False)
+            except SystemExit:
+                continue
+            out.append((tuple(s for s, _ in ordered), joined))
     return out
 
 
@@ -109,7 +120,14 @@ def case_figures(suites, runs, out_dir):
     for run, manifest in runs:
         if suite_of(manifest) not in {descriptor.current().canonical_suite(s) for s in suites}:
             continue
-        _, cells = trend.run_cells(run)
+        if isinstance(run, (list, tuple)):
+            cells = {}
+            for src in run:
+                _, part = trend.run_cells(src)
+                for key, times in part.items():
+                    cells.setdefault(key, []).extend(times)
+        else:
+            _, cells = trend.run_cells(run)
         cases = list(dict.fromkeys(case for case, _, _ in cells))
         engines = list(dict.fromkeys(engine for _, engine, _ in cells))
         panels = [f'{t}T' for t in sorted({threads for _, _, threads in cells})]

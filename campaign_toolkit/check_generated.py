@@ -25,8 +25,8 @@ import pathlib
 import subprocess
 import sys
 
-from . import descriptor, gen_index, report_run
-from .campaign import load, page_source, record_pages
+from . import descriptor, gen_index, publish_report, report_run
+from .campaign import load, page_sources, record_pages
 from .publish_report import page_header
 
 
@@ -34,18 +34,35 @@ def check_pages(d):
     errors = []
     for page in record_pages(d.root / d.data['result_dir']):
         rel = page.relative_to(d.root)
-        source = page_source(page)
-        if source is None:
+        sources = page_sources(page)
+        if not sources:
             errors.append(f'{rel}: names no source run (no publication header)')
             continue
-        report = source / 'report.md'
-        if not report.exists():
-            errors.append(f'{rel}: its source {source.relative_to(d.root)}/report.md does not exist')
+        if len(sources) == 1:
+            source = sources[0]
+            report = source / 'report.md'
+            if not report.exists():
+                errors.append(f'{rel}: its source {source.relative_to(d.root)}/report.md does not exist')
+                continue
+            expected = page_header(source.relative_to(d.root)).encode() + report.read_bytes()
+            if page.read_bytes() != expected:
+                errors.append(f'{rel}: differs from {source.relative_to(d.root)}/report.md under the '
+                              f'publication header (re-publish it with publish_report, do not edit it)')
             continue
-        expected = page_header(source.relative_to(d.root)).encode() + report.read_bytes()
-        if page.read_bytes() != expected:
-            errors.append(f'{rel}: differs from {source.relative_to(d.root)}/report.md under the '
-                          f'publication header (re-publish it with publish_report, do not edit it)')
+        missing = [s.relative_to(d.root) for s in sources if not (s / 'run.yaml').exists()]
+        if missing:
+            errors.append(f'{rel}: joined source run(s) missing run.yaml: '
+                          + ', '.join(str(m) for m in missing))
+            continue
+        try:
+            _, _, _, expected_text = publish_report.render_joined_page(
+                sources, exact_declaration=False, check_coverage=False)
+        except (SystemExit, Exception) as error:
+            errors.append(f'{rel}: joined page cannot be regenerated: {error}')
+            continue
+        if page.read_bytes() != expected_text.encode():
+            errors.append(f'{rel}: differs from what publish_report writes from its joined runs '
+                          f'(re-publish it with publish_report, do not edit it)')
     return errors
 
 

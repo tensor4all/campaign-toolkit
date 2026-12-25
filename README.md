@@ -466,6 +466,34 @@ beside its `.md` (linked from the landing page and the history; the GitHub blob 
 index's own rule (`gen_index.split_pages`), so the site and the index agree. The conversion
 uses the `markdown` package.
 
+### Joining per-thread-count runs into one published page
+
+When a campaign splits one `(suite, profile, vendor)` measurement across separate jobs recorded
+with `record_run --no-publish` (for example one Slurm job per thread budget: 1T, 4T, 8T, 16T),
+pass all N archived run directories to `publish_report` to publish them as a single page without
+duplicating the raw CSV evidence:
+
+```bash
+python3 scripts/publish_report.py <run_dir_1t> <run_dir_4t> <run_dir_8t> <run_dir_16t>
+# or via the installed console script:
+campaign-publish-report <run_dir_1t> <run_dir_4t> <run_dir_8t> <run_dir_16t>
+```
+
+Single-run invocation (`publish_report <run_dir>`) is unchanged. For multi-run publication:
+
+- Every constituent run directory must pass the exact same single-run gates as `publish_report
+  <run_dir>` (`validate_run`, allocation, frequency, cross-implementation verification,
+  `quiet_cell`, non-diagnostic, clean committed revisions).
+- Cross-run checks fail closed before anything is written if runs mix suite, hardware profile,
+  vendor/collector arm, library/upstream/harness/toolkit revision, measured binary SHA-256,
+  timing policy, host/power state, or grid axes; if any thread count or CSV cell is duplicated;
+  or if any thread count declared by the suite for that profile is missing.
+- The runs are ordered canonically by the suite's declared thread order regardless of CLI
+  argument order, rendered into one combined page whose header names all archived source run
+  directories (`<!-- generated from joined runs: ... -->`), and indexed by `gen_index --write`
+  with full coverage. `check_generated`, `gen_index`, `figures`, `trend`, and `site` read the
+  archived source runs directly from that header.
+
 ### The order of a result page
 
 A page is read top to bottom as: a five-line summary (hardware, date, library revision and

@@ -1,20 +1,36 @@
 #!/usr/bin/env python3
-"""Publish one recorded run as the cell's report, then regenerate the index.
+"""Publish one recorded run (or join several per-thread-count runs) as the cell's report, then regenerate the index.
 
 This is the only place the publish rule lives, so `record_run` and a manual
 re-publish after a report-format change cannot disagree:
 
 * a run that did not cover the suite's declared spec never displaces the
   published report;
-* the published file is a copy of the run's own report, so the report and the
-  raw data it came from cannot drift apart.
+* the published file is a copy of the run's own report (or, for joined runs,
+  rendered deterministically from the archived runs named in its header), so
+  the report and the raw data it came from cannot drift apart.
+
+Single-run usage (unchanged):
+
+    python -m campaign_toolkit.publish_report <run_dir>
+
+Multi-run join usage (for split per-thread-count runs recorded with `--no-publish`):
+
+    python -m campaign_toolkit.publish_report <run_dir_1> <run_dir_2> [...]
+
+All joined run directories must belong to the same suite, hardware profile,
+vendor/collector arm, revisions, binary, timing policy, and host power state;
+their thread counts must be disjoint, free of duplicate cells, and cover every
+thread count the suite declares for that profile. Each run undergoes the exact
+same validation as the single-run path before anything is written.
 """
 import argparse
+import copy
 import pathlib
 import sys
 
-from . import descriptor, quiet_cell, validate_run
-from .campaign import coverage_of, find_suite, load, page_relative, page_source
+from . import cells, descriptor, hostinfo, quiet_cell, report_run, validate_run
+from .campaign import coverage_of, find_suite, load, page_relative, page_sources, threads_for
 
 
 def page_header(run_rel):
@@ -22,6 +38,14 @@ def page_header(run_rel):
     it back, and `check_generated` rebuilds the page from it)."""
     return (f"<!-- generated from {pathlib.PurePosixPath(run_rel)}/report.md "
             f"by scripts/publish_report.py; the report below is the source of truth -->\n\n")
+
+
+def joined_page_header(run_rels):
+    """The first lines of a published page joined from several archived runs (`campaign.page_sources`
+    reads them back, and `check_generated` rebuilds the page from them)."""
+    sources = ", ".join(str(pathlib.PurePosixPath(rel)) for rel in run_rels)
+    return (f"<!-- generated from joined runs: {sources} "
+            f"by scripts/publish_report.py; the archived runs above are the source of truth -->\n\n")
 
 
 def page_path(manifest):
@@ -34,20 +58,34 @@ def page_path(manifest):
 def published_full(report, suite):
     """Whether the page already published for this revision covers the whole declaration.
 
-    Read from the run the page itself names, and judged by the same coverage rule the index
-    uses. A page whose provenance cannot be read is not full: unknown is not a licence to
+    Read from the run (or joined runs) the page itself names, and judged by the same coverage rule
+    the index uses. A page whose provenance cannot be read is not full: unknown is not a licence to
     overwrite it, and it is not a licence to protect it either -- it is a reason to look.
     """
-    source = page_source(report)
-    manifest = source / "run.yaml" if source else None
-    if manifest is None or not manifest.exists():
+    sources = page_sources(report)
+    if not sources:
         return None
-    return coverage_of(suite, load(manifest)) == "full"
+    if len(sources) == 1:
+        manifest = sources[0] / "run.yaml"
+        if not manifest.exists():
+            return None
+        return coverage_of(suite, load(manifest)) == "full"
+    if not all((src / "run.yaml").exists() for src in sources):
+        return None
+    try:
+        _, joined = join_manifests([(src, load(src / "run.yaml")) for src in sources],
+                                   suite=suite, check_coverage=False)
+    except SystemExit:
+        return None
+    return coverage_of(suite, joined) == "full"
 
 
-def publish(run_dir):
-    d = descriptor.current()
-    manifest = load(run_dir / "run.yaml")
+def _validate_single_run(run_dir, d):
+    """Run all single-run publication gates and `validate_run` on one archived run directory."""
+    manifest_path = run_dir / "run.yaml"
+    if not manifest_path.exists():
+        sys.exit(f"ERROR: {manifest_path} does not exist; nothing published")
+    manifest = load(manifest_path)
     _suite_file, suite = find_suite(manifest["suite_id"])
     if suite is None:
         sys.exit(f"ERROR: {manifest['suite_id']!r} has no declaration; nothing to publish against")
@@ -190,13 +228,514 @@ def publish(run_dir):
     if check.returncode != 0:
         sys.exit(f"ERROR: {run_dir}/run.yaml does not validate; nothing published\n"
                  f"{check.stdout}{check.stderr}")
-    report = page_path(manifest)
+    return manifest, suite
+
+
+def _power_key(manifest):
+    power = (manifest.get("host") or {}).get("power") or {}
+    return (
+        hostinfo.boost_decision(power)["disabled"],
+        power.get("governor"),
+        power.get("scaling_max_freq_khz"),
+        power.get("energy_performance_preference"),
+        power.get("amd_pstate_status"),
+        power.get("platform_profile"),
+    )
+
+
+def _vendor_key(manifest):
+    v = manifest.get("vendor") or {}
+    if not v:
+        return None
+    return (v.get("name"), v.get("version"), v.get("linkage"),
+            v.get("corename"), v.get("parallel"), v.get("config"))
+
+
+def _collector_key(manifest):
+    c = manifest.get("collector") or {}
+    if not c:
+        return None
+    env = tuple(sorted((c.get("env") or {}).items()))
+    return (c.get("name"), tuple(c.get("command") or ()), env)
+
+
+def _providers_key(manifest):
+    return tuple(
+        (p.get("name"), p.get("version"), p.get("commit"), p.get("sha256"))
+        for p in (manifest.get("providers") or ())
+        if isinstance(p, dict)
+    )
+
+
+def _timing_policy_key(manifest):
+    tp = manifest.get("timing_policy") or {}
+    return (tp.get("version"), tp.get("minimum_untimed_priming_ms"),
+            tp.get("statistic"), tp.get("repetitions"), tp.get("row_rotation_step"))
+
+
+def _guards_key(manifest):
+    g = manifest.get("guards") or {}
+    if "idle_window_seconds" not in g:
+        return None
+    return (g.get("idle_window_seconds"), g.get("max_busy_percent"),
+            g.get("attempts"), g.get("sibling_aware"))
+
+
+def _population_grid_key(manifest):
+    return tuple(
+        (p["regime"], tuple(p.get("families") or ()),
+         tuple(str(n) for n in (p.get("n") or ())),
+         tuple(int(b) for b in (p.get("batch") or ())))
+        for p in (manifest.get("run_spec") or {}).get("populations") or ()
+    )
+
+
+def _host_key(manifest):
+    h = manifest.get("host") or {}
+    return (h.get("hostname"), h.get("cpu"), h.get("logical_cpus"),
+            h.get("os"), h.get("arch"), h.get("role", "development"),
+            _power_key(manifest))
+
+
+def _verify_header_key(manifest):
+    v = manifest.get("verification") or {}
+    grid = v.get("grid") or {}
+    grid_n = tuple(str(x) for x in (grid.get("n") or ()))
+    if "diagnostics" not in v:
+        return (grid_n, None)
+    return (
+        grid_n,
+        (
+            tuple(v.get("diagnostics") or ()),
+            v.get("tolerance"),
+            v.get("full_tensor_below"),
+            v.get("full_tensor_rtol"),
+            v.get("full_tensor_atol"),
+            tuple(v.get("arms") or ()),
+        ),
+    )
+
+
+def _merge_populations_from_cells(ordered_manifests):
+    """Merge per-regime populations across runs that carry `run_spec.cells`."""
+    order, by_regime = [], {}
+    for m in ordered_manifests:
+        for p in (m.get("run_spec") or {}).get("populations") or ():
+            reg = p["regime"]
+            if reg not in by_regime:
+                order.append(reg)
+                by_regime[reg] = {"regime": reg, "families": [], "n": [], "batch": [], "skipped": set()}
+            entry = by_regime[reg]
+            for f in p.get("families") or ():
+                if f not in entry["families"]:
+                    entry["families"].append(f)
+            for n in p.get("n") or ():
+                ns = str(n)
+                if ns not in entry["n"]:
+                    entry["n"].append(ns)
+            for b in p.get("batch") or ():
+                bi = int(b)
+                if bi not in entry["batch"]:
+                    entry["batch"].append(bi)
+            entry["skipped"].update(p.get("skipped") or ())
+    merged = []
+    for reg in order:
+        entry = by_regime[reg]
+        out = {"regime": entry["regime"], "families": entry["families"],
+               "n": entry["n"], "batch": entry["batch"]}
+        if entry["skipped"]:
+            out["skipped"] = sorted(entry["skipped"])
+        merged.append(out)
+    return merged
+
+
+def join_manifests(source_runs, suite=None, *, check_coverage=True):
+    """Validate cross-run consistency and merge N archived run manifests into one joined manifest.
+
+    `source_runs` is a sequence of `(run_dir, manifest)` pairs with at least 2 entries.
+    Returns `(ordered_source_runs, joined_manifest)` with runs ordered canonically by declared
+    thread budget. Raises `SystemExit` on any mixed revision, incompatible suite/profile/vendor,
+    duplicate thread count / cell, or missing declared thread count.
+    """
+    if len(source_runs) < 2:
+        sys.exit("ERROR: joining runs requires at least two run directories; nothing published")
+
+    seen_dirs = set()
+    normalized = []
+    for raw_dir, manifest in source_runs:
+        resolved = pathlib.Path(raw_dir).resolve()
+        if resolved in seen_dirs:
+            sys.exit(f"ERROR: duplicate run directory {resolved} passed to publish_report; nothing published")
+        seen_dirs.add(resolved)
+        normalized.append((resolved, manifest))
+
+    first_dir, first = normalized[0]
+    if suite is None:
+        _, suite = find_suite(first["suite_id"])
+        if suite is None and check_coverage:
+            sys.exit(f"ERROR: {first['suite_id']!r} has no declaration; nothing to publish against")
+
+    first_page = page_relative(first["target_profile"], first["suite_id"], first)
+    first_lib = (first["library"].get("commit"), first["library"].get("dirty"),
+                 first["library"].get("version"), tuple(first["library"].get("features") or ()))
+    first_up = first.get("upstream")
+    first_up_key = ((first_up.get("commit"), first_up.get("dirty"),
+                     first_up.get("ref"), first_up.get("version"))
+                    if first_up is not None else None)
+    first_harness = ((first.get("harness") or {}).get("commit"),
+                     (first.get("harness") or {}).get("dirty"))
+    first_tk = first.get("toolkit")
+    first_tk_key = (first_tk.get("commit"), first_tk.get("dirty")) if first_tk is not None else None
+    first_bin = (first.get("binary") or {}).get("sha256") if "binary" in first else None
+    first_vendor = _vendor_key(first)
+    first_collector = _collector_key(first)
+    first_providers = _providers_key(first)
+    first_tp = _timing_policy_key(first)
+    first_host = _host_key(first)
+    first_pinned = (first.get("threads") or {}).get("pinned") is not False
+    first_env = first.get("harness_env") or {}
+    first_guards = _guards_key(first)
+    first_verify = _verify_header_key(first)
+    first_rs = first.get("run_spec") or {}
+    first_has_cells = first_rs.get("cells") is not None
+    first_pop_grid = _population_grid_key(first)
+
+    for run_dir, m in normalized[1:]:
+        if m["suite_id"] != first["suite_id"]:
+            sys.exit(f"ERROR: mixed suite_id across joined runs ({first['suite_id']!r} in {first_dir}, "
+                     f"{m['suite_id']!r} in {run_dir}); nothing published")
+        if m.get("suite_file") != first.get("suite_file") or m.get("suite_sha256") != first.get("suite_sha256"):
+            sys.exit(f"ERROR: mixed suite declaration (suite_file/suite_sha256) across joined runs "
+                     f"({first_dir} vs {run_dir}); nothing published")
+        if m["target_profile"] != first["target_profile"]:
+            sys.exit(f"ERROR: mixed target_profile across joined runs ({first['target_profile']!r} in {first_dir}, "
+                     f"{m['target_profile']!r} in {run_dir}); nothing published")
+        if _vendor_key(m) != first_vendor:
+            sys.exit(f"ERROR: mixed vendor arm across joined runs ({first_vendor!r} in {first_dir}, "
+                     f"{_vendor_key(m)!r} in {run_dir}); nothing published")
+        if _collector_key(m) != first_collector:
+            sys.exit(f"ERROR: mixed external collector across joined runs ({first_collector!r} in {first_dir}, "
+                     f"{_collector_key(m)!r} in {run_dir}); nothing published")
+
+        lib_key = (m["library"].get("commit"), m["library"].get("dirty"),
+                   m["library"].get("version"), tuple(m["library"].get("features") or ()))
+        if lib_key != first_lib:
+            sys.exit(f"ERROR: mixed library revision across joined runs "
+                     f"({first['library'].get('commit')!r} in {first_dir}, "
+                     f"{m['library'].get('commit')!r} in {run_dir}); nothing published")
+        up = m.get("upstream")
+        up_key = ((up.get("commit"), up.get("dirty"), up.get("ref"), up.get("version"))
+                  if up is not None else None)
+        if up_key != first_up_key:
+            sys.exit(f"ERROR: mixed upstream revision across joined runs "
+                     f"({(first_up or {}).get('commit')!r} in {first_dir}, "
+                     f"{(up or {}).get('commit')!r} in {run_dir}); nothing published")
+        if page_relative(m["target_profile"], m["suite_id"], m) != first_page:
+            sys.exit(f"ERROR: joined runs target different published pages ({first_page} vs "
+                     f"{page_relative(m['target_profile'], m['suite_id'], m)}); nothing published")
+        harness_key = ((m.get("harness") or {}).get("commit"), (m.get("harness") or {}).get("dirty"))
+        if harness_key != first_harness:
+            sys.exit(f"ERROR: mixed harness revision across joined runs "
+                     f"({first_harness[0]!r} in {first_dir}, {harness_key[0]!r} in {run_dir}); nothing published")
+        tk = m.get("toolkit")
+        tk_key = (tk.get("commit"), tk.get("dirty")) if tk is not None else None
+        if tk_key != first_tk_key:
+            sys.exit(f"ERROR: mixed toolkit revision across joined runs "
+                     f"({(first_tk or {}).get('commit')!r} in {first_dir}, "
+                     f"{(tk or {}).get('commit')!r} in {run_dir}); nothing published")
+        bin_sha = (m.get("binary") or {}).get("sha256") if "binary" in m else None
+        if bin_sha != first_bin:
+            sys.exit(f"ERROR: mixed binary SHA-256 across joined runs "
+                     f"({first_bin!r} in {first_dir}, {bin_sha!r} in {run_dir}); nothing published")
+        if _providers_key(m) != first_providers:
+            sys.exit(f"ERROR: mixed provider metadata across joined runs ({first_dir} vs {run_dir}); "
+                     f"nothing published")
+        if _timing_policy_key(m) != first_tp:
+            sys.exit(f"ERROR: mixed timing_policy across joined runs ({first_dir} vs {run_dir}); "
+                     f"nothing published")
+        if _host_key(m) != first_host:
+            sys.exit(f"ERROR: mixed host or power state across joined runs ({first_dir} vs {run_dir}); "
+                     f"nothing published")
+        if ((m.get("threads") or {}).get("pinned") is not False) != first_pinned:
+            sys.exit(f"ERROR: mixed threads.pinned across joined runs ({first_dir} vs {run_dir}); "
+                     f"nothing published")
+        if (m.get("harness_env") or {}) != first_env:
+            sys.exit(f"ERROR: mixed harness_env across joined runs ({first_dir} vs {run_dir}); "
+                     f"nothing published")
+        if _guards_key(m) != first_guards:
+            sys.exit(f"ERROR: mixed guards configuration across joined runs ({first_dir} vs {run_dir}); "
+                     f"nothing published")
+        if _verify_header_key(m) != first_verify:
+            sys.exit(f"ERROR: mixed verification settings across joined runs ({first_dir} vs {run_dir}); "
+                     f"nothing published")
+
+        rs = m.get("run_spec") or {}
+        for field in ("engines", "dtypes", "aa"):
+            if rs.get(field) != first_rs.get(field):
+                sys.exit(f"ERROR: mixed run_spec.{field} across joined runs "
+                         f"({first_rs.get(field)!r} in {first_dir}, {rs.get(field)!r} in {run_dir}); "
+                         f"nothing published")
+        if (rs.get("order") or []) != (first_rs.get("order") or []):
+            sys.exit(f"ERROR: mixed run_spec.order across joined runs "
+                     f"({first_rs.get('order')!r} in {first_dir}, {rs.get('order')!r} in {run_dir}); "
+                     f"nothing published")
+        if (rs.get("cells") is not None) != first_has_cells:
+            sys.exit(f"ERROR: cannot join exact-cell run with population-grid run "
+                     f"({first_dir} vs {run_dir}); nothing published")
+        if not first_has_cells and _population_grid_key(m) != first_pop_grid:
+            sys.exit(f"ERROR: mixed run_spec.populations across joined runs ({first_dir} vs {run_dir}); "
+                     f"nothing published")
+
+    # Thread-count disjointness and suite coverage check.
+    seen_threads = {}
+    for run_dir, m in normalized:
+        counts = list((m.get("threads") or {}).get("counts") or ())
+        if not counts:
+            sys.exit(f"ERROR: {run_dir}/run.yaml declares no thread counts; nothing published")
+        for t in counts:
+            if t in seen_threads:
+                sys.exit(f"ERROR: duplicate thread count {t}T (duplicate cell) across "
+                         f"{seen_threads[t]} and {run_dir}; nothing published")
+            seen_threads[t] = run_dir
+
+    declared_threads = threads_for(suite, first["target_profile"]) if suite is not None else sorted(seen_threads)
+    if suite is not None:
+        unexpected = [t for t in sorted(seen_threads) if t not in declared_threads]
+        if unexpected:
+            sys.exit(f"ERROR: joined runs include undeclared thread count(s) {unexpected} for "
+                     f"{first['suite_id']} on {first['target_profile']} (declared {declared_threads}); "
+                     f"nothing published")
+        missing = [t for t in declared_threads if t not in seen_threads]
+        if check_coverage and missing:
+            sys.exit(f"ERROR: missing declared thread count(s) {missing} for {first['suite_id']} "
+                     f"on {first['target_profile']} (declared {declared_threads}, got {sorted(seen_threads)}); "
+                     f"nothing published")
+
+    # Exact-cell duplicate check (when `run_spec.cells` is present).
+    if first_has_cells:
+        seen_cells = {}
+        for run_dir, m in normalized:
+            for c in (m.get("run_spec") or {}).get("cells") or ():
+                key = cells.cell_key(c) + (int(c.get("batch", 1)),)
+                if key in seen_cells:
+                    sys.exit(f"ERROR: duplicate cell {key} across {seen_cells[key]} and {run_dir}; "
+                             f"nothing published")
+                seen_cells[key] = run_dir
+
+    # Canonical deterministic order: by position of minimum thread count in declared_threads, then path.
+    order_index = {t: idx for idx, t in enumerate(declared_threads)}
+    ordered = sorted(
+        normalized,
+        key=lambda item: (min(order_index.get(t, t) for t in item[1]["threads"]["counts"]), str(item[0])),
+    )
+    ordered_manifests = [m for _, m in ordered]
+
+    # Build the joined manifest in memory.
+    joined = copy.deepcopy(ordered_manifests[0])
+    joined["timestamp"] = max(m["timestamp"] for m in ordered_manifests)
+    joined["threads"]["counts"] = [t for t in declared_threads if t in seen_threads]
+    joined["threads"]["cpu_sets"] = {}
+    for m in ordered_manifests:
+        joined["threads"]["cpu_sets"].update(m["threads"].get("cpu_sets") or {})
+
+    # Merge threads.allocation (including sidecar fallback for pre-#102 manifests).
+    allocs = [
+        m["threads"].get("allocation") or report_run.allocation_from_sidecars(m, src_dir)
+        for src_dir, m in ordered
+    ]
+    if any(a is not None for a in allocs) and not all(a is not None for a in allocs):
+        sys.exit("ERROR: some joined runs record threads.allocation and others do not; nothing published")
+    if allocs[0] is not None:
+        req_placements = {a.get("required_placement") for a in allocs}
+        if len(req_placements) > 1:
+            sys.exit(f"ERROR: mixed threads.allocation.required_placement {sorted(req_placements)} "
+                     f"across joined runs; nothing published")
+        merged_alloc = copy.deepcopy(allocs[0])
+        merged_alloc["rows"] = {}
+        for a in allocs:
+            merged_alloc["rows"].update(copy.deepcopy(a["rows"]))
+        merged_alloc["ok"] = all(a["ok"] for a in allocs)
+        joined["threads"]["allocation"] = merged_alloc
+
+    # Merge threads.frequency.
+    freqs = [m["threads"].get("frequency") for m in ordered_manifests]
+    if any(f is not None for f in freqs) and not all(f is not None for f in freqs):
+        sys.exit("ERROR: some joined runs record threads.frequency and others do not; nothing published")
+    if freqs[0] is not None:
+        merged_freq = copy.deepcopy(freqs[0])
+        merged_freq["rows"] = {}
+        for f in freqs:
+            merged_freq["rows"].update(copy.deepcopy(f["rows"]))
+        merged_freq["ok"] = all(f["ok"] for f in freqs)
+        if any("frequency_below_floor" in f for f in freqs):
+            merged_freq["frequency_below_floor"] = any(bool(f.get("frequency_below_floor")) for f in freqs)
+            merged_freq["below_floor_cells"] = [
+                copy.deepcopy(entry) for f in freqs for entry in (f.get("below_floor_cells") or ())
+            ]
+            merged_freq["below_floor_count"] = sum(int(f.get("below_floor_count") or 0) for f in freqs)
+        joined["threads"]["frequency"] = merged_freq
+
+    # Preserve any threads.observer caveat across runs (e.g., 16T unobserved on a 16-core host).
+    caveats = []
+    for m in ordered_manifests:
+        obs = (m.get("threads") or {}).get("observer") or {}
+        if obs.get("caveat"):
+            label = ",".join(f"{t}T" for t in m["threads"]["counts"])
+            caveats.append((label, obs["caveat"], obs.get("affinity")))
+    if caveats:
+        merged_obs = dict((joined["threads"].get("observer") or {}))
+        merged_obs["caveat"] = "; ".join(f"{label}: {text}" for label, text, _ in caveats)
+        if caveats[0][2] is not None:
+            merged_obs["affinity"] = caveats[0][2]
+        joined["threads"]["observer"] = merged_obs
+
+    # Merge guards.logs.
+    if isinstance(joined.get("guards"), dict) and any("logs" in (m.get("guards") or {}) for m in ordered_manifests):
+        joined["guards"]["logs"] = [
+            log for m in ordered_manifests for log in ((m.get("guards") or {}).get("logs") or ())
+        ]
+
+    # Merge verification (cross-implementation cells and grid.threads).
+    if "verification" in joined and isinstance(joined["verification"], dict):
+        if "diagnostics" in joined["verification"]:
+            merged_vcells = [
+                copy.deepcopy(entry)
+                for m in ordered_manifests
+                for entry in ((m.get("verification") or {}).get("cells") or ())
+            ]
+            joined["verification"]["cells"] = merged_vcells
+            joined["verification"]["ok"] = bool(merged_vcells) and all(c.get("agreed") for c in merged_vcells)
+            joined["verification"]["status"] = "clean" if joined["verification"]["ok"] else "failed"
+        grid = joined["verification"].get("grid")
+        if isinstance(grid, dict) and "threads" in grid:
+            all_grid_threads = [((m.get("verification") or {}).get("grid") or {}).get("threads")
+                                for m in ordered_manifests]
+            if len(set(all_grid_threads)) > 1:
+                grid.pop("threads", None)
+                if not grid:
+                    joined["verification"].pop("grid", None)
+
+    # Merge run_spec populations / cells.
+    if first_has_cells:
+        joined["run_spec"]["cells"] = [
+            copy.deepcopy(c) for m in ordered_manifests for c in (m["run_spec"].get("cells") or ())
+        ]
+        joined["run_spec"]["populations"] = _merge_populations_from_cells(ordered_manifests)
+    else:
+        merged_pops = []
+        for idx, pop in enumerate(ordered_manifests[0]["run_spec"]["populations"]):
+            entry = copy.deepcopy(pop)
+            skipped = sorted({
+                item
+                for m in ordered_manifests
+                for item in (m["run_spec"]["populations"][idx].get("skipped") or ())
+            })
+            if skipped:
+                entry["skipped"] = skipped
+            else:
+                entry.pop("skipped", None)
+            merged_pops.append(entry)
+        joined["run_spec"]["populations"] = merged_pops
+
+    # Merge failed_cells (if any).
+    merged_failed = [
+        copy.deepcopy(c) for m in ordered_manifests for c in (m.get("failed_cells") or ())
+    ]
+    if merged_failed:
+        joined["failed_cells"] = merged_failed
+    else:
+        joined.pop("failed_cells", None)
+
+    joined["result_files"] = [
+        name for m in ordered_manifests for name in (m.get("result_files") or ())
+    ]
+    if any("verification_files" in m for m in ordered_manifests):
+        joined["verification_files"] = [
+            name for m in ordered_manifests for name in (m.get("verification_files") or ())
+        ]
+    if suite is not None:
+        joined["run_spec"]["covers_declared_suite"] = (coverage_of(suite, joined) == "full")
+    return ordered, joined
+
+
+def join_runs(run_dirs, suite=None, *, check_coverage=True):
+    """Load, cross-validate and join N archived run directories and their CSV rows.
+
+    Returns `(ordered_source_runs, joined_manifest, rows)`. Fails on duplicate cells across CSVs.
+    """
+    source_runs = []
+    for raw in run_dirs:
+        run_dir = pathlib.Path(raw).resolve()
+        manifest_path = run_dir / "run.yaml"
+        if not manifest_path.exists():
+            sys.exit(f"ERROR: {manifest_path} does not exist; nothing published")
+        source_runs.append((run_dir, load(manifest_path)))
+
+    ordered, joined = join_manifests(source_runs, suite=suite, check_coverage=check_coverage)
+
+    all_rows = []
+    seen_cells = {}
+    policy = joined.get("timing_policy") or {}
+    for src_dir, src_manifest in ordered:
+        listed = src_manifest.get("result_files") or []
+        if not listed:
+            sys.exit(f"ERROR: {src_dir}/run.yaml names no result files; nothing published")
+        missing = [f for f in listed if not (src_dir / f).exists()]
+        if missing:
+            sys.exit(f"ERROR: {src_dir} is missing result files named by run.yaml: {missing}; nothing published")
+        src_rows = report_run.read_rows([src_dir / f for f in listed])
+        axes = report_run.report_axes(src_rows, policy)
+        for row in src_rows:
+            key = (
+                row.get("repeat", ""),
+                row.get("regime", ""),
+                row.get("family", ""),
+                row.get("dtype", ""),
+                *(row.get(a, "") for a in axes),
+                row.get("m", ""),
+                row.get("n", ""),
+                row.get("k", ""),
+                row.get("batch", ""),
+                row.get("row", ""),
+                row.get("threads", ""),
+                row.get("note", ""),
+            )
+            if key in seen_cells:
+                sys.exit(f"ERROR: duplicate cell {key} across joined runs "
+                         f"({seen_cells[key]} and {src_dir}); nothing published")
+            seen_cells[key] = src_dir
+        all_rows.extend(src_rows)
+
+    return ordered, joined, all_rows
+
+
+def render_joined_page(run_dirs, *, exact_declaration=True, check_coverage=True):
+    """Render the full published page text (header + report body) from N archived run directories.
+
+    Used by both `publish_joined` and `check_generated` so publication and verification always
+    produce the exact same bytes.
+    """
+    d = descriptor.current()
+    ordered, joined, rows = join_runs(run_dirs, check_coverage=check_coverage)
+    rel_dirs = []
+    for src_dir, _ in ordered:
+        try:
+            rel_dirs.append(src_dir.relative_to(d.root))
+        except ValueError:
+            sys.exit(f"ERROR: {src_dir} is outside the campaign root {d.root}; nothing published")
+    suite = report_run.declaration_for(joined, exact=exact_declaration)
+    body = report_run.render(joined, suite, rows, ordered[0][0], source_runs=ordered)
+    header = joined_page_header(rel_dirs)
+    return ordered, joined, suite, header + body
+
+
+def _write_published_page(d, report, suite, manifest, content, source_label):
+    """Write `report` obeying the full-coverage protection rule, then regenerate the index."""
     report.parent.mkdir(parents=True, exist_ok=True)
     covers = coverage_of(suite, manifest) == "full"
-    header = page_header(run_dir.relative_to(d.root))
     if covers or not report.exists():
-        report.write_text(header + (run_dir / "report.md").read_text())
-        print(f"published {report.relative_to(d.root)} from {run_dir.relative_to(d.root)} "
+        report.write_text(content)
+        print(f"published {report.relative_to(d.root)} from {source_label} "
               f"(coverage={'full' if covers else 'partial'})")
     elif published_full(report, suite):
         print(f"kept the existing {report.relative_to(d.root)}: this run is partial and the page "
@@ -206,19 +745,52 @@ def publish(run_dir):
               f"this partial run will not overwrite it. Re-publish it from its own run, or say "
               f"in the commit message why it is being replaced.")
     else:
-        report.write_text(header + (run_dir / "report.md").read_text())
+        report.write_text(content)
         print(f"replaced the partial {report.relative_to(d.root)} with this run "
               f"(coverage=partial): the page it held did not cover the whole declaration")
     return descriptor.run_module("gen_index", ["--write"], root=d.root).returncode
 
 
+def publish(run_dir):
+    """Publish one archived run directory as the cell's report, then regenerate the index."""
+    d = descriptor.current()
+    run_dir = pathlib.Path(run_dir).resolve()
+    manifest, suite = _validate_single_run(run_dir, d)
+    report = page_path(manifest)
+    header = page_header(run_dir.relative_to(d.root))
+    content = header + (run_dir / "report.md").read_text()
+    return _write_published_page(d, report, suite, manifest, content, str(run_dir.relative_to(d.root)))
+
+
+def publish_joined(run_dirs):
+    """Join N archived per-thread-count run directories into one published page, then regenerate the index."""
+    d = descriptor.current()
+    resolved = [pathlib.Path(r).resolve() for r in run_dirs]
+    if len(resolved) < 2:
+        sys.exit("ERROR: publish_joined requires at least two run directories; nothing published")
+    if len(set(resolved)) != len(resolved):
+        sys.exit("ERROR: duplicate run directory passed to publish_report; nothing published")
+    for run_dir in resolved:
+        _validate_single_run(run_dir, d)
+    ordered, joined, suite, content = render_joined_page(resolved, exact_declaration=True, check_coverage=True)
+    report = page_path(joined)
+    source_label = ", ".join(str(src_dir.relative_to(d.root)) for src_dir, _ in ordered)
+    return _write_published_page(d, report, suite, joined, content, f"joined runs ({source_label})")
+
+
 def main(argv=None, root=None):
     if root is not None:
         descriptor.set_root(root)
-    ap = argparse.ArgumentParser()
-    ap.add_argument("run_dir")
+    ap = argparse.ArgumentParser(
+        description="Publish one archived run directory, or join several per-thread-count run "
+                    "directories of the same suite/profile/vendor into one published page."
+    )
+    ap.add_argument("run_dir", nargs="+", help="one or more archived run directories")
     args = ap.parse_args(argv)
-    return publish(pathlib.Path(args.run_dir).resolve())
+    run_dirs = [pathlib.Path(p).resolve() for p in args.run_dir]
+    if len(run_dirs) == 1:
+        return publish(run_dirs[0])
+    return publish_joined(run_dirs)
 
 
 if __name__ == "__main__":

@@ -106,13 +106,14 @@ def tier_of(suite_id, tiers=None, suite=None):
 
 
 def run_meta(run_dir, manifest=None, tiers=None):
-    """{suite, tier, vendor, engines} of one recorded run: what a series selects on.
+    """{suite, tier, vendor, engines} of one recorded run (or a tuple of joined runs): what a series selects on.
 
     `engines` is empty when the manifest does not record its engine rows (an older or synthetic
     manifest), and an empty list never selects *against* a series: unknown is not a mismatch.
     """
     if manifest is None:
-        manifest = yaml.safe_load((Path(run_dir) / 'run.yaml').read_text()) or {}
+        first = run_dir[0] if isinstance(run_dir, (list, tuple)) else run_dir
+        manifest = yaml.safe_load((Path(first) / 'run.yaml').read_text()) or {}
     suite = descriptor.canonical_suite(str(manifest.get('suite_id') or ''))
     return dict(suite=suite, tier=tier_of(suite, tiers=tiers),
                 vendor=(manifest.get('vendor') or {}).get('name'),
@@ -195,10 +196,17 @@ def measured_threads(family, cells_by_engine, series):
 def load_run(run_dir, dtype='f64', order='c'):
     """{(threads, family, size, note, engine, batch): {repeat: median ms}} for square, ok rows.
 
+    Accepts either one run directory or a tuple/list of joined run directories.
     A CSV with no `order` column has no order axis, so it matches any requested order; a missing
     `batch` is one item. A batched row's time covers the whole batch, so the batch extent is part
     of the key (two batches at one size are different workloads, not one point).
     """
+    if isinstance(run_dir, (list, tuple)):
+        merged = defaultdict(dict)
+        for src in run_dir:
+            for key, per_repeat in load_run(src, dtype=dtype, order=order).items():
+                merged[key].update(per_repeat)
+        return merged
     run_dir = Path(run_dir)
     manifest = yaml.safe_load((run_dir / 'run.yaml').read_text())
     cells = defaultdict(dict)
@@ -364,7 +372,8 @@ def revisions_line(run_dirs, labels=None):
         if run_dir is None:
             missing.append((labels[index] if labels and index < len(labels) else f'run {index}'))
             continue
-        manifest = yaml.safe_load((Path(run_dir) / 'run.yaml').read_text())
+        first = run_dir[0] if isinstance(run_dir, (list, tuple)) else run_dir
+        manifest = yaml.safe_load((Path(first) / 'run.yaml').read_text())
         role = 'large tier' if 'large' in descriptor.canonical_suite(str(manifest.get('suite_id', ''))) else 'daily'
         short = lambda block: str((manifest.get(block) or {}).get('commit') or 'none')[:7]  # noqa: E731
         parts.append(f'{role} {manifest.get("vendor", {}).get("name", "?")}: fork `{short("library")}`, '
