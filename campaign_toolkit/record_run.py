@@ -388,7 +388,14 @@ def require_quiet_ancestors(cpu_sets, *, sampler=None, clock=time.monotonic, sle
         delay = started + offset - clock()
         if delay > 0:
             sleep(delay)
-        workers = [entry for entry in sampler()
+        ancestors = sampler()
+        # In the nearest-first chain, the first slurmstepd and everything below it
+        # belong to this job step, not to the observing side that launched it.
+        for index, entry in enumerate(ancestors):
+            if entry["comm"] == "slurmstepd":
+                ancestors = ancestors[index + 1:]
+                break
+        workers = [entry for entry in ancestors
                    if entry["affinity"] and entry["affinity"] & domains
                    and (entry["cpu_fraction"] or 0.0) >= OBSERVER_BUSY_FRACTION]
         record["sample_count"] += 1

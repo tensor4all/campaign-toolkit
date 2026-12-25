@@ -143,7 +143,7 @@ class FixtureCampaignTest(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, stdout='all comparisons within tolerance', stderr='')
 
         waits = []
-        sampler = mock.Mock(side_effect=[[{'pid': 42, 'comm': 'slurmstepd', 'affinity': {0},
+        sampler = mock.Mock(side_effect=[[{'pid': 42, 'comm': 'worker', 'affinity': {0},
                                            'cpu_fraction': 0.02}], []])
         check_ancestors = record_run.require_quiet_ancestors
         with (mock.patch.object(record_run, 'require_quiet_ancestors', side_effect=lambda cpu_sets:
@@ -1826,13 +1826,13 @@ exit 74
                 mock.patch.object(record_run.os, 'sched_getaffinity', create=True,
                                   return_value={0, 1, 2, 3, 12, 13, 14, 15}))
         with topo[0], topo[1], topo[2]:
-            busy = {'pid': 4242, 'comm': 'slurmstepd', 'affinity': set(range(24)), 'cpu_fraction': 0.02}
+            busy = {'pid': 4242, 'comm': 'worker', 'affinity': set(range(24)), 'cpu_fraction': 0.02}
             waits = []
             sampler = mock.Mock(return_value=[busy])
             with self.assertRaisesRegex(SystemExit, 'observing side still overlaps') as refusal:
                 record_run.require_quiet_ancestors({'1': '4'}, sampler=sampler,
                                                    clock=lambda: sum(waits), sleep=waits.append)
-            self.assertIn('slurmstepd', str(refusal.exception))
+            self.assertIn('(worker)', str(refusal.exception))
             self.assertEqual(waits, [5] * 12)
             self.assertEqual(sampler.call_count, 13)
 
@@ -1845,6 +1845,26 @@ exit 74
                 self.assertEqual(waits, [5])
                 self.assertEqual(sampler.call_count, 2)
             record_run.ancestor_processes.assert_not_called()
+
+    def test_own_slurm_step_is_not_a_competing_observer(self):
+        step = {'pid': 42, 'comm': 'slurmstepd', 'affinity': {4}, 'cpu_fraction': 0.02}
+        child = dict(step, pid=43, comm='job-shell')
+        competitor = dict(step, pid=41, comm='worker')
+        waits = []
+
+        def check(entries):
+            return record_run.require_quiet_ancestors(
+                {'1': '4'}, sampler=lambda: entries, clock=lambda: sum(waits), sleep=waits.append)
+
+        with (mock.patch.object(record_run, 'l3_domain', return_value={4}),
+              mock.patch.object(record_run, 'observer_cpus', return_value={0})):
+            for entries in ([step], [child, step]):
+                self.assertEqual(check(entries), {'sample_count': 1, 'last_busy_sample': None})
+            self.assertEqual(waits, [])
+            with self.assertRaisesRegex(SystemExit, r'pid 41 \(worker\)') as refusal:
+                check([child, step, competitor])
+            self.assertNotIn('slurmstepd', str(refusal.exception))
+            self.assertNotIn('job-shell', str(refusal.exception))
 
     def test_ancestor_sampling_reaches_final_attempt_after_deadline(self):
         busy = {'pid': 4242, 'comm': 'worker', 'affinity': {4}, 'cpu_fraction': 0.02}
