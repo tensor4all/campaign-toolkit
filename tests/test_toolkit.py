@@ -1546,6 +1546,23 @@ exit 74
             "small,mul,f64,4,4,1,ext-baseline,1,0.5000,1.0000,ok,\n")
         return source
 
+    def test_single_engine_suite_rejects_build_template_requiring_vendor(self):
+        suite_path = self.root / 'benchmarks/suites/fixture-kernels.yaml'
+        suite = campaign.load(suite_path)
+        suite['runs'][0]['engines'] = ['algo-lane']
+        suite_path.write_text(yaml.safe_dump(suite))
+        config_path = self.root / 'benchmarks/campaign.yaml'
+        config = campaign.load(config_path)
+        config['measured']['build_argv'] = ['{build_script}', '--vendor', '{vendor}']
+        config_path.write_text(yaml.safe_dump(config))
+        label = 'missing-vendor'
+        with mock.patch.object(record_run, 'build') as build:
+            with self.assertRaisesRegex(SystemExit, r"fixture-kernels.*runs\[0\]\.engines.*no vendor entry"):
+                record_run.main(['fixture-cpu', 'fixture-kernels', '--label', label, '--no-publish'],
+                                root=self.root)
+        build.assert_not_called()
+        self.assertEqual(list((self.root / 'data/results/fixture-cpu/fixture-kernels').glob(f'*-{label}')), [])
+
     def test_vendorless_run_records_the_external_identity_and_omits_vendor(self):
         run_dir = self._record(
             'fixture-external', 'ext', self._external_source_csv(),
