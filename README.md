@@ -778,9 +778,9 @@ still retains the dependency record. The submitter waits for each job before
 submitting the next (`afterok` from pilot to first cell, then `afterany`). Keep
 it running for the duration. After three consecutive jobs with no measurement
 row and the same last stderr line, it reports the line and leaves the remaining
-jobs unsubmitted. A measured row refused by an acceptance check breaks the
-streak. A missing outcome receipt stops the chain without guessing whether the
-job measured anything. Receipts and stderr are kept in `target/campaign-submit/`.
+jobs unsubmitted. A measured row refused by an acceptance check, or a
+measurement discarded by the post-run idle check, breaks the streak. A missing
+receipt counts as no row. Receipts and stderr are kept in `target/campaign-submit/`.
 Without `--submit`, a managed chain previews its first submission only.
 
 ### Single jobs

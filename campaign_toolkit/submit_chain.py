@@ -85,7 +85,9 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
     state = Path.cwd() / "target" / "campaign-submit"
     # Slurm exports ALL by default, including recorder policy and build settings.
     # Hash rather than persist inherited environment values (which may be secrets).
-    inherited = {k: v for k, v in os.environ.items() if k not in {"_", "SHLVL"}}
+    inherited = {k: v for k, v in os.environ.items()
+                 if k not in {"_", "SHLVL", "PWD", "OLDPWD", "XDG_SESSION_ID"}
+                 and not k.startswith(("SSH_", "TMUX"))}
     identity = hashlib.sha256(json.dumps([asdict(spec), base, fixed, python, inherited],
                                          sort_keys=True).encode()).hexdigest()
     previous = args.pilot_job_id
@@ -138,10 +140,9 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
             return 0
         previous = result["job_id"]
         observed = _read(receipt)
-        if (not isinstance(observed, dict) or observed.get("job") != previous or
-                type(observed.get("row")) is not bool):
-            raise SubmitError(f"job {previous} has no outcome receipt; remaining cells held (not submitted)")
-        row = observed["row"]
+        if not isinstance(observed, dict) or observed.get("job") != previous:
+            observed = {}
+        row = observed.get("row") is True
         if args.run_pilot:
             if not row or result["returncode"]:
                 raise SubmitError(f"pilot {previous} did not end with a valid row; see {errors}")
@@ -149,7 +150,7 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
             print(f"[pilot] use --pilot-job-id {previous}", file=out)
             return 0
         line = None
-        if not row and errors.is_file():
+        if not row and observed.get("measured") is not True and errors.is_file():
             line = next((s.strip() for s in reversed(errors.read_text(errors="replace").splitlines())
                          if s.strip()), None)
         streak = (streak + 1 if line == last else 1) if line else 0
@@ -163,16 +164,19 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
 def _worker(receipt, argv):
     from . import record_run
 
-    row = False
+    path = Path(receipt)
+    outcome = {"job": os.environ["SLURM_JOB_ID"], "row": False}
+    _write(path, outcome)
 
     def on_row():
-        nonlocal row
-        row = True
+        outcome["row"] = True
+        _write(path, outcome)
 
-    try:
-        return record_run.main(argv, on_row=on_row)
-    finally:
-        _write(Path(receipt), {"job": os.environ["SLURM_JOB_ID"], "row": row})
+    def on_post_measure_discard():
+        outcome["measured"] = True
+        _write(path, outcome)
+
+    return record_run.main(argv, on_row=on_row, on_post_measure_discard=on_post_measure_discard)
 
 
 if __name__ == "__main__":

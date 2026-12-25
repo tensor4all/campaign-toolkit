@@ -163,7 +163,7 @@ def base_cli_args(*extra: str) -> list[str]:
         "--arm", "mkl",
         "--time", "00:30:00",
         "--job-name", "gemm-152",
-        "--dependency", "afterok:141",
+        "--dependency", "after:141",
         "--env", "CARGO_BUILD_JOBS=4",
         "--script", "measure-152.sbatch",
         *extra,
@@ -171,6 +171,19 @@ def base_cli_args(*extra: str) -> list[str]:
 
 
 class SubmitDryRunTest(unittest.TestCase):
+    def test_unmanaged_chain_dependencies_are_refused(self):
+        config = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "submit.yaml"
+        config.write_text("dependency: afterok:141\n")
+        env_config = config.with_name("env.yaml")
+        env_config.write_text("env: {SBATCH_DEPENDENCY: 'afterany:141'}\n")
+        for option in ("--dependency=afterok:141", "--dependency=afterany:141", f"--config={config}",
+                       "--sbatch-arg=--dependency=afterok:141", "--sbatch-arg=-dafterany:141",
+                       "--env=SBATCH_DEPENDENCY=afterok:141", f"--config={env_config}"):
+            err = io.StringIO()
+            self.assertEqual(submit.main(["--local", "--submit", "--wrap", "true", option],
+                                         sbatch_runner=mock.Mock(side_effect=AssertionError), stderr=err), 2)
+            self.assertIn("use --chain", err.getvalue())
+
     def test_missing_ssh_route_fails_without_local_fallback(self):
         fake = FakeCluster()
         err = io.StringIO()
@@ -257,7 +270,7 @@ class SubmitDryRunTest(unittest.TestCase):
                 f"MKLROOT={SYNTHETIC_PATHS['mkl']} "
                 f"LD_LIBRARY_PATH={SYNTHETIC_PATHS['ld_dir']} "
                 "CARGO_BUILD_JOBS=4 "
-                "sbatch --time=00:30:00 --job-name=gemm-152 --dependency=afterok:141 "
+                "sbatch --time=00:30:00 --job-name=gemm-152 --dependency=after:141 "
                 f"--chdir={SYNTHETIC_PATHS['workdir']} "
                 f"--export=ALL,PYTHONPATH={SYNTHETIC_PATHS['toolkit_root']},"
                 f"MKLROOT={SYNTHETIC_PATHS['mkl']},"

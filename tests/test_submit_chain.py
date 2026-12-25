@@ -44,13 +44,18 @@ class SubmitChainTests(unittest.TestCase):
         self.assertIn('--vendor', record_args)
         self.assertTrue(record_args[-1].startswith('--cell='))
 
-        def record(argv, *, on_row):
-            if measured:
+        def record(argv, *, on_row, on_post_measure_discard):
+            self.assertFalse(json.loads(Path(receipt).read_text())['row'])
+            if measured == 'discarded':
+                on_post_measure_discard()
+            elif measured:
                 on_row()
+                self.assertTrue(json.loads(Path(receipt).read_text())['row'])
             return rc
 
-        with patch.dict(os.environ, SLURM_JOB_ID=job), patch.object(record_run, 'main', record):
-            self.assertEqual(submit_chain._worker(receipt, record_args), rc)
+        if measured is not None:
+            with patch.dict(os.environ, SLURM_JOB_ID=job), patch.object(record_run, 'main', record):
+                self.assertEqual(submit_chain._worker(receipt, record_args), rc)
         Path(next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--error='))).write_text(error)
         return submit.CommandResult(rc, job + '\n', '')
 
@@ -90,9 +95,17 @@ class SubmitChainTests(unittest.TestCase):
         self.assertIn('--dependency=afterany:103', self.calls[3])
 
     def test_valid_row_interrupts_startup_failures(self):
-        self.assertEqual(self.pilot()[0], 0)
+        with patch.dict(os.environ, SSH_CONNECTION='client 123 host 22'):
+            self.assertEqual(self.pilot()[0], 0)
         failed = (1, False, 'startup error\n')
-        self.outcomes = [failed, (0, True, ''), failed, failed]
+        self.outcomes = [(137, None, 'startup error\n'), (0, True, ''), failed, failed]
+        with patch.dict(os.environ, SSH_CONNECTION='client 456 host 22'):
+            self.assertEqual(self.cli('--pilot-job-id', '101')[0], 0)
+        self.assertEqual(len(self.calls), 5)
+
+    def test_post_measure_discards_do_not_hold_chain(self):
+        self.assertEqual(self.pilot()[0], 0)
+        self.outcomes = [(75, 'discarded', 'no valid run\n')] * 3 + [(0, True, '')]
         self.assertEqual(self.cli('--pilot-job-id', '101')[0], 0)
         self.assertEqual(len(self.calls), 5)
 

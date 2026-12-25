@@ -1797,7 +1797,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("-p", "--partition", default=None,
                     help=f"Slurm partition for jobs > 30m (default: {DEFAULT_LONG_PARTITION}); omitted for <= 30m")
     ap.add_argument("-J", "--job-name", default=None, help="Slurm --job-name")
-    ap.add_argument("--dependency", default=None, help="Slurm --dependency (e.g. afterok:141)")
+    ap.add_argument("--dependency", default=None, help="Slurm --dependency (use --chain for afterok/afterany)")
     ap.add_argument("-N", "--nodes", type=int, default=None, help="Slurm --nodes")
     ap.add_argument("-n", "--ntasks", type=int, default=None, help="Slurm --ntasks")
     ap.add_argument("-c", "--cpus-per-task", type=int, default=None, help="Slurm --cpus-per-task")
@@ -1983,6 +1983,8 @@ def main(
     args = ap.parse_args(raw)
     try:
         spec = spec_from_args(args)
+        if "SBATCH_DEPENDENCY" in os.environ or "SBATCH_DEPENDENCY" in dict(spec.env):
+            raise SubmitError("unset SBATCH_DEPENDENCY; use --chain for afterok/afterany", exit_code=2)
         if args.chain:
             from .submit_chain import run_chain
 
@@ -1992,6 +1994,12 @@ def main(
                 raise SubmitError(f"chain state: {exc}") from exc
         if args.run_pilot or args.pilot_job_id:
             raise SubmitError("pilot options require --chain", exit_code=2)
+        if (re.search(r"(?:^|[,?])\s*(?:afterok|afterany)(?=[:\s,?]|$)", spec.dependency or "")
+                or any(arg.startswith("-d") and not arg.startswith("--")
+                       or (arg.startswith("--dep") and "--dependency".startswith(arg.split("=", 1)[0]))
+                       for arg in spec.sbatch_args)):
+            raise SubmitError("use --chain for afterok/afterany; pass other dependencies via --dependency",
+                              exit_code=2)
         result = run_submit(
             spec,
             submit=bool(args.submit),

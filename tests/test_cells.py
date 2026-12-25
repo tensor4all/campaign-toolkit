@@ -227,7 +227,7 @@ class SelectorRecordTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _record(self, cells_args, suite_updates=None):
+    def _record(self, cells_args, suite_updates=None, *, refusal=None, **callbacks):
         if suite_updates:
             suite_path = self.root / SUITE_REL
             suite = campaign.load(suite_path)
@@ -265,6 +265,8 @@ class SelectorRecordTest(unittest.TestCase):
 
         def fake_run(args, *, sampler, env, **kwargs):
             result = process(args, env=env, **kwargs)
+            if refusal and 'run' in args:
+                return subprocess.CompletedProcess(args, 75, '', refusal)
             if sampler is not None and result.returncode == 0:
                 sampler._pin_thread()
                 sampler.take()
@@ -291,9 +293,19 @@ class SelectorRecordTest(unittest.TestCase):
             code = record_run.main([
                 "fixture-cpu", "fixture-kernels", "--label", "selected",
                 "--allow-local-commits", "--no-publish", *cells_args,
-            ], root=self.root)
+            ], root=self.root, **callbacks)
         run = sorted((self.root / RUN_A_REL).parent.glob("*-selected"))[-1]
         return code, run, calls
+
+    def test_exit_75_distinguishes_before_and_after_measurement(self):
+        for when in ('before', 'after'):
+            row, discarded = mock.Mock(), mock.Mock()
+            with self.subTest(when=when), self.assertRaisesRegex(SystemExit, 'exit 75'):
+                self._record(['--cells', 'small/mul/4/f64/-/1'], on_row=row,
+                             on_post_measure_discard=discarded,
+                             refusal=f'pinned.sh: cpus 0 busy {when} run (attempt 1)\n')
+            row.assert_not_called()
+            self.assertEqual(discarded.call_count, int(when == 'after'))
 
     def test_exact_non_cartesian_subset_drives_verify_and_timing_and_is_recorded(self):
         code, run, calls = self._record([
