@@ -478,19 +478,37 @@ def record_pages(site_root):
                   and not set(CHART_DIRS) & set(p.parts))
 
 
+def page_sources(page) -> list[pathlib.Path]:
+    """The run directory (or directories, for a joined page) a page was generated from.
+
+    Single-run pages return `[run_dir]`; joined pages return `[run_dir_1, ..., run_dir_N]` in
+    the canonical order recorded in the header; an unattributed page returns `[]`.
+    """
+    import re
+    with open(page) as handle:
+        first = handle.readline()
+    found = re.match(r"<!-- generated from (\S+)/report\.md by ", first)
+    if found:
+        return [descriptor.root() / found.group(1)]
+    joined = re.match(r"<!-- generated from joined runs: (.+?) by ", first)
+    if joined:
+        root = descriptor.root()
+        parts = [part.strip() for part in joined.group(1).split(",") if part.strip()]
+        return [root / part for part in parts]
+    return []
+
+
 def page_source(page):
     """The run directory a page was generated from, read out of the page itself, or None.
 
     Publication refuses a partial run over a full-coverage page, so the newest
     manifest that would have written a path is not the same thing as the run whose
     numbers the page holds. The page names the report it was copied from; nothing
-    has to guess.
+    has to guess. Returns None for an unattributed page or a multi-run joined page
+    (call `page_sources` when handling both single-run and joined pages).
     """
-    import re
-    with open(page) as handle:
-        first = handle.readline()
-    found = re.match(r"<!-- generated from (\S+)/report\.md by ", first)
-    return descriptor.root() / found.group(1) if found else None
+    sources = page_sources(page)
+    return sources[0] if len(sources) == 1 else None
 
 
 def main(argv=None, root=None):

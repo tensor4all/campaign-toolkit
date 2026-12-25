@@ -829,7 +829,26 @@ def run_identity_lines(row_names, d, deps, external, vendor):
     return out
 
 
-def render(manifest, suite, rows, run_dir):
+def joined_quiet_cell_lines(source_runs):
+    """Per-run quiet-cell summary lines for a page joined from several archived runs."""
+    entries = []
+    for src_dir, src_manifest in source_runs:
+        record = src_manifest.get("quiet_cell")
+        if not record:
+            record = quiet_cell.read_sidecar(src_dir)
+        if not record:
+            continue
+        label = ",".join(f"{t}T" for t in src_manifest["threads"]["counts"])
+        formatted = quiet_cell.format_report_line(record)
+        if formatted.startswith("- "):
+            formatted = formatted[2:]
+        entries.append(f"  - {label}: {formatted}")
+    if not entries:
+        return []
+    return ["- quiet cell (per joined run):", *entries]
+
+
+def render(manifest, suite, rows, run_dir, *, source_runs=None):
     d = descriptor.current()
     baseline = d.timing_baseline
     below = below_timing_baseline(manifest)
@@ -861,7 +880,11 @@ def render(manifest, suite, rows, run_dir):
     v2 = manifest['timing_policy']['version'] == 2
     if v2:
         from .timing_evidence import validate
-        validate(manifest, run_dir)
+        if source_runs is not None:
+            for src_dir, src_manifest in source_runs:
+                validate(src_manifest, src_dir)
+        else:
+            validate(manifest, run_dir)
         # A group that lost process sets down to one has no between-process spread: its numbers
         # would print an SD of nothing, and the statistics below need two. They stay in the CSV, but
         # the page publishes none and says so (the group is told apart from a measured one).
@@ -874,7 +897,7 @@ def render(manifest, suite, rows, run_dir):
     # A manifest from before the allocation judge (#102) can still be scored from the sidecars the
     # harness committed beside its CSVs, on the header line and on every section's CPU set.
     allocation_record = (manifest["threads"].get("allocation")
-                         or allocation_from_sidecars(manifest, run_dir))
+                         or (None if source_runs is not None else allocation_from_sidecars(manifest, run_dir)))
     # A run with no CPU outside the measured L3 domains (a node measured whole, or a host with a
     # single L3 domain) was recorded from the measured cores themselves. Its idle gate still ran,
     # but it sampled cores the recorder shares, and the observer audit had no side to audit, so
@@ -1027,10 +1050,20 @@ def render(manifest, suite, rows, run_dir):
             "recorder's own load from foreign load" if caveat else "")
          if 'idle_window_seconds' in manifest['guards']
          else "- guards: none, no idle gate applied"),
-        *quiet_cell_lines(manifest, run_dir),
-        f"- command: `{manifest['command']}`",
+        *(joined_quiet_cell_lines(source_runs) if source_runs is not None
+          else quiet_cell_lines(manifest, run_dir)),
+        *(["- timestamps (per joined run): " + ", ".join(
+            f"{','.join(f'{t}T' for t in src_manifest['threads']['counts'])}: `{src_manifest['timestamp']}`"
+            for _, src_manifest in source_runs)]
+          if source_runs is not None else []),
+        *(["- commands (per joined run):"] + [
+            f"  - {','.join(f'{t}T' for t in src_manifest['threads']['counts'])}: `{src_manifest['command']}`"
+            for _, src_manifest in source_runs
+        ] if source_runs is not None else [f"- command: `{manifest['command']}`"]),
         *harness_env_line(manifest),
-        f"- raw data: `{run_dir.relative_to(d.root)}/`",
+        *(["- raw data (joined runs): " + ", ".join(
+            f"`{src_dir.relative_to(d.root)}/`" for src_dir, _ in source_runs)]
+          if source_runs is not None else [f"- raw data: `{run_dir.relative_to(d.root)}/`"]),
         "",
         "**What was measured**",
         "",
@@ -1048,6 +1081,13 @@ def render(manifest, suite, rows, run_dir):
         f"- L3 domains: `{manifest['host'].get('l3_domains') or manifest['host']['l3']}`",
         f"- OS / arch: `{manifest['host']['os']}` / `{manifest['host']['arch']}`",
         f"- hostname: `{manifest['host']['hostname']}`",
+        *(["- hostnames (per joined run): " + ", ".join(
+            f"{','.join(f'{t}T' for t in src_manifest['threads']['counts'])}: "
+            f"`{(src_manifest.get('host') or {}).get('hostname') or '-'}`"
+            for _, src_manifest in source_runs)]
+          if source_runs is not None
+          and len({(src_manifest.get("host") or {}).get("hostname") for _, src_manifest in source_runs}) > 1
+          else []),
         "- CPU sets: " + ", ".join(f"{t}T -> `{c}`"
                                    for t, c in sorted(manifest["threads"]["cpu_sets"].items(),
                                                       key=lambda kv: int(kv[0]))),
