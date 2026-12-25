@@ -1579,7 +1579,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         if arm is not None and arm not in d.vendor_providers:
             sys.exit(f"ERROR: unknown vendor arm {arm!r}; this campaign knows {list(d.vendor_providers)}")
     if (collector_name is None and arm is None
-            and "{vendor}" in (d.measured.get("build_argv") or [])):
+            and any("{vendor}" in token for token in d.measured.get("build_argv") or [])):
         sys.exit(f"ERROR: suite {args.suite_id!r}: measured.build_argv requires a vendor, but "
                  "runs[0].engines has no vendor entry")
     declared_arms = list(dict.fromkeys([*arms, *collectors]))

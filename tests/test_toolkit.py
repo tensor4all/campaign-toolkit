@@ -1547,13 +1547,19 @@ exit 74
         return source
 
     def test_single_engine_suite_rejects_build_template_requiring_vendor(self):
+        self._assert_single_engine_suite_rejects_build_template(['--vendor', '{vendor}'])
+
+    def test_single_engine_suite_rejects_inline_vendor_build_argument(self):
+        self._assert_single_engine_suite_rejects_build_template(['--vendor={vendor}'])
+
+    def _assert_single_engine_suite_rejects_build_template(self, vendor_args):
         suite_path = self.root / 'benchmarks/suites/fixture-kernels.yaml'
         suite = campaign.load(suite_path)
         suite['runs'][0]['engines'] = ['algo-lane']
         suite_path.write_text(yaml.safe_dump(suite))
         config_path = self.root / 'benchmarks/campaign.yaml'
         config = campaign.load(config_path)
-        config['measured']['build_argv'] = ['{build_script}', '--vendor', '{vendor}']
+        config['measured']['build_argv'] = ['{build_script}', *vendor_args]
         config_path.write_text(yaml.safe_dump(config))
         label = 'missing-vendor'
         with mock.patch.object(record_run, 'build') as build:
