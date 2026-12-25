@@ -81,6 +81,9 @@ class FakeCluster:
         pinned_script_content: str = "#!/usr/bin/env bash\n# boundary-protocol: b1\n",
         pinned_script_rc: int = 0,
         pinned_script_stderr: str = "",
+        script_content: str = "#!/usr/bin/env bash\n#SBATCH --time=00:30:00\n",
+        script_rc: int = 0,
+        script_stderr: str = "",
         link_preflight_rc: int = 0,
         link_preflight_stdout: str = (
             "link preflight on target-host (evo2-zen5-16c): /target/work/campaign-152/benchmarks/link-preflight.yaml\n"
@@ -99,6 +102,9 @@ class FakeCluster:
         self.pinned_script_content = pinned_script_content
         self.pinned_script_rc = pinned_script_rc
         self.pinned_script_stderr = pinned_script_stderr
+        self.script_content = script_content
+        self.script_rc = script_rc
+        self.script_stderr = script_stderr
         self.link_preflight_rc = link_preflight_rc
         self.link_preflight_stdout = link_preflight_stdout
         self.link_preflight_stderr = link_preflight_stderr
@@ -109,6 +115,7 @@ class FakeCluster:
         self.ssh_calls: list[list[str]] = []
         self.test_e_paths: list[str] = []
         self.pinned_script_calls: list[list[str]] = []
+        self.script_calls: list[list[str]] = []
         self.link_preflight_calls: list[list[str]] = []
         self.sbatch_calls: list[list[str]] = []
 
@@ -123,11 +130,19 @@ class FakeCluster:
                 return submit.CommandResult(returncode=1)
             return submit.CommandResult(returncode=0)
         if len(cmd) >= 3 and cmd[-3] == "cat" and cmd[-2] == "--":
-            self.pinned_script_calls.append(list(cmd))
+            path = cmd[-1].strip("'")
+            if path.endswith("pinned.sh"):
+                self.pinned_script_calls.append(list(cmd))
+                return submit.CommandResult(
+                    returncode=self.pinned_script_rc,
+                    stdout=self.pinned_script_content if self.pinned_script_rc == 0 else "",
+                    stderr=self.pinned_script_stderr,
+                )
+            self.script_calls.append(list(cmd))
             return submit.CommandResult(
-                returncode=self.pinned_script_rc,
-                stdout=self.pinned_script_content if self.pinned_script_rc == 0 else "",
-                stderr=self.pinned_script_stderr,
+                returncode=self.script_rc,
+                stdout=self.script_content if self.script_rc == 0 else "",
+                stderr=self.script_stderr,
             )
         joined = " ".join(cmd)
         if "ctk-saved-runs" in joined:
@@ -163,7 +178,7 @@ def base_cli_args(*extra: str) -> list[str]:
         "--arm", "mkl",
         "--time", "00:30:00",
         "--job-name", "gemm-152",
-        "--dependency", "afterok:141",
+        "--dependency", "after:141",
         "--env", "CARGO_BUILD_JOBS=4",
         "--script", "measure-152.sbatch",
         *extra,
@@ -171,6 +186,82 @@ def base_cli_args(*extra: str) -> list[str]:
 
 
 class SubmitDryRunTest(unittest.TestCase):
+    def test_unmanaged_chain_dependencies_are_refused(self):
+        config = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "submit.yaml"
+        config.write_text("dependency: afterok:141\n")
+        env_config = config.with_name("env.yaml")
+        env_config.write_text("env: {SBATCH_DEPENDENCY: 'afterany:141'}\n")
+        for option in ("--dependency=afterok:141", "--dependency=afterany:141", f"--config={config}",
+                       "--sbatch-arg=--dependency=afterok:141", "--sbatch-arg=-dafterany:141",
+                       "--env=SBATCH_DEPENDENCY=afterok:141", f"--config={env_config}"):
+            err = io.StringIO()
+            self.assertEqual(submit.main(["--local", "--submit", "--wrap", "true", option],
+                                         sbatch_runner=mock.Mock(side_effect=AssertionError), stderr=err), 2)
+            self.assertIn("use --chain", err.getvalue())
+
+    def test_batch_script_sbatch_dependency_directives_are_refused(self):
+        tmpdir = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pinned = tmpdir / "benchmarks" / "scripts" / "pinned.sh"
+        pinned.parent.mkdir(parents=True, exist_ok=True)
+        pinned.write_text("#!/usr/bin/env bash\n# boundary-protocol: b1\n", encoding="utf-8")
+        directives = (
+            "#SBATCH --dependency=afterany:141",
+            "#SBATCH --dependency afterok:141",
+            "#SBATCH --dep=afterany:141",
+            "#SBATCH -d afterany:141",
+            "#SBATCH -dafterok:141",
+            "#SBATCH -Qd afterany:141",
+            "#SBATCH -t 00:30:00 --dependency=afterany:141 # inline comment",
+        )
+        for idx, directive in enumerate(directives):
+            script = tmpdir / f"bad-{idx}.sbatch"
+            script.write_text(f"#!/usr/bin/env bash\n# comment\n\n{directive}\necho hi\n", encoding="utf-8")
+            config = tmpdir / f"submit-{idx}.yaml"
+            config.write_text(f"script: {script}\nworkdir: {tmpdir}\ncheck_mkl: false\n", encoding="utf-8")
+            for label, argv in (
+                ("cli", ["--local", "--submit", "--no-mkl", "--workdir", str(tmpdir), "--script", str(script)]),
+                ("yaml", ["--local", "--submit", f"--config={config}"]),
+                ("positional", ["--local", "--submit", "--no-mkl", "--workdir", str(tmpdir), str(script)]),
+            ):
+                with self.subTest(directive=directive, via=label):
+                    err = io.StringIO()
+                    code = submit.main(
+                        argv,
+                        sbatch_runner=mock.Mock(side_effect=AssertionError),
+                        stderr=err,
+                    )
+                    self.assertEqual(code, 2, err.getvalue())
+                    self.assertIn("line 4", err.getvalue())
+                    self.assertIn(directive, err.getvalue())
+                    self.assertIn("use --chain", err.getvalue())
+
+        # Remote SSH script with #SBATCH --dependency and fail-closed on unreadable or unparseable script.
+        fake_dep = FakeCluster(script_content="#!/usr/bin/env bash\n#SBATCH --dependency=afterany:141\n")
+        err = io.StringIO()
+        code = submit.main(["--dry-run", *base_cli_args()], ssh_runner=fake_dep.ssh_runner,
+                           sbatch_runner=fake_dep.sbatch_runner, stdout=io.StringIO(), stderr=err)
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("line 2", err.getvalue())
+        self.assertIn("#SBATCH --dependency=afterany:141", err.getvalue())
+        self.assertEqual(fake_dep.sbatch_calls, [])
+
+        fake_unreadable = FakeCluster(script_rc=1, script_stderr="cat: permission denied\n")
+        err = io.StringIO()
+        code = submit.main(["--submit", *base_cli_args()], ssh_runner=fake_unreadable.ssh_runner,
+                           sbatch_runner=fake_unreadable.sbatch_runner, stdout=io.StringIO(), stderr=err)
+        self.assertEqual(code, 1, err.getvalue())
+        self.assertIn("failed to read batch script", err.getvalue())
+        self.assertEqual(fake_unreadable.sbatch_calls, [])
+
+        fake_unparseable = FakeCluster(script_content="#!/usr/bin/env bash\n#SBATCH --job-name='unterminated\n")
+        err = io.StringIO()
+        code = submit.main(["--dry-run", *base_cli_args()], ssh_runner=fake_unparseable.ssh_runner,
+                           sbatch_runner=fake_unparseable.sbatch_runner, stdout=io.StringIO(), stderr=err)
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("line 2", err.getvalue())
+        self.assertIn("unparseable #SBATCH directive", err.getvalue())
+        self.assertEqual(fake_unparseable.sbatch_calls, [])
+
     def test_missing_ssh_route_fails_without_local_fallback(self):
         fake = FakeCluster()
         err = io.StringIO()
@@ -257,7 +348,7 @@ class SubmitDryRunTest(unittest.TestCase):
                 f"MKLROOT={SYNTHETIC_PATHS['mkl']} "
                 f"LD_LIBRARY_PATH={SYNTHETIC_PATHS['ld_dir']} "
                 "CARGO_BUILD_JOBS=4 "
-                "sbatch --time=00:30:00 --job-name=gemm-152 --dependency=afterok:141 "
+                "sbatch --time=00:30:00 --job-name=gemm-152 --dependency=after:141 "
                 f"--chdir={SYNTHETIC_PATHS['workdir']} "
                 f"--export=ALL,PYTHONPATH={SYNTHETIC_PATHS['toolkit_root']},"
                 f"MKLROOT={SYNTHETIC_PATHS['mkl']},"

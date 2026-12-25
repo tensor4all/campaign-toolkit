@@ -1414,11 +1414,12 @@ def rehearse(argv, root, pin, cross_verification=None, preflight=None):
     return round(duration, 1)
 
 
-def main(argv=None, root=None):
+def main(argv=None, root=None, *, on_row=None, on_post_measure_discard=None):
     ram_active = [False]
     with contextlib.ExitStack() as stack:
         try:
-            return _main(argv=argv, root=root, stack=stack, ram_active=ram_active)
+            return _main(argv=argv, root=root, stack=stack, ram_active=ram_active, on_row=on_row,
+                         on_post_measure_discard=on_post_measure_discard)
         except quiet_cell.QuietCellError as exc:
             sys.exit(f"ERROR: {exc}")
         except OSError as exc:
@@ -1428,7 +1429,8 @@ def main(argv=None, root=None):
             raise
 
 
-def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, preflight=None):
+def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, preflight=None,
+          on_row=None, on_post_measure_discard=None):
     """One recording; with `rehearsal` (see `rehearse`), the same path narrowed and in a scratch dir.
 
     `preflight` names another arm of the same job (see `preflight_arms`): this command line for that
@@ -2394,6 +2396,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                             sampler = invocation_sampler
                         stdout_parts.append(part.stdout or "")
                         stderr_parts.append(part.stderr or "")
+                        if (on_post_measure_discard is not None and part.returncode == 75 and
+                                any(line.startswith("pinned.sh: cpus ") and " busy after run (" in line
+                                    for line in (part.stderr or "").splitlines())):
+                            on_post_measure_discard()
                         if part.returncode != 0 and first_bad is None:
                             first_bad = part
                     if sampler is not None:
@@ -2440,6 +2446,12 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                         row["_pin_error"] = True
                 (run_dir / f"{stem}.guard").write_text(r.stderr)
                 guards.append(f"{stem}.guard")
+                if on_row is not None:
+                    cell_csv = run_dir / f"{stem}.csv"
+                    if cell_csv.is_file():
+                        with cell_csv.open(newline="") as handle:
+                            if any(row.get("status", "ok") == "ok" for row in csv.DictReader(handle)):
+                                on_row()
                 if r.returncode in (74, 75):
                     # 74: guard/host/allocation refusal; 75: no valid idle run obtained.
                     # Both are guard verdicts, not a single failed cell — fail closed.

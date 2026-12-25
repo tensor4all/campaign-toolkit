@@ -18,7 +18,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from campaign_toolkit import campaign, cells, descriptor, frequency, record_run, validate_run  # noqa: E402
+from campaign_toolkit import campaign, cells, descriptor, frequency, record_run, submit_chain, validate_run  # noqa: E402
 from tests.frequency_fixture import patch_frequency  # noqa: E402
 
 FIXTURE = ROOT / "tests/fixture"
@@ -227,7 +227,7 @@ class SelectorRecordTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _record(self, cells_args, suite_updates=None):
+    def _record(self, cells_args, suite_updates=None, *, refusal=None, worker_receipt=None, **callbacks):
         if suite_updates:
             suite_path = self.root / SUITE_REL
             suite = campaign.load(suite_path)
@@ -265,6 +265,8 @@ class SelectorRecordTest(unittest.TestCase):
 
         def fake_run(args, *, sampler, env, **kwargs):
             result = process(args, env=env, **kwargs)
+            if refusal and 'run' in args:
+                return subprocess.CompletedProcess(args, 75, '', refusal)
             if sampler is not None and result.returncode == 0:
                 sampler._pin_thread()
                 sampler.take()
@@ -288,12 +290,45 @@ class SelectorRecordTest(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for patch in patches:
                 stack.enter_context(patch)
-            code = record_run.main([
+            argv = [
                 "fixture-cpu", "fixture-kernels", "--label", "selected",
                 "--allow-local-commits", "--no-publish", *cells_args,
-            ], root=self.root)
+            ]
+            if worker_receipt is not None:
+                code = submit_chain._worker(str(worker_receipt), argv)
+            else:
+                code = record_run.main(argv, root=self.root, **callbacks)
         run = sorted((self.root / RUN_A_REL).parent.glob("*-selected"))[-1]
         return code, run, calls
+
+    def test_exit_75_distinguishes_before_and_after_measurement(self):
+        for when in ('before', 'after'):
+            row, discarded = mock.Mock(), mock.Mock()
+            with self.subTest(when=when), self.assertRaisesRegex(SystemExit, 'exit 75'):
+                self._record(['--cells', 'small/mul/4/f64/-/1'], on_row=row,
+                             on_post_measure_discard=discarded,
+                             refusal=f'pinned.sh: cpus 0 busy {when} run (attempt 1)\n')
+            row.assert_not_called()
+            self.assertEqual(discarded.call_count, int(when == 'after'))
+
+    def test_submit_chain_worker_writes_measured_receipt_on_exit_75_after_run(self):
+        receipt_dir = pathlib.Path(self.tmp.name) / "receipts"
+        receipt_dir.mkdir(exist_ok=True)
+        for job_id, when, expect_measured in (("501", "after", True), ("502", "before", False)):
+            receipt = receipt_dir / f"cell-{job_id}.json"
+            refusal = (
+                f"pinned.sh: cpus 0 busy {when} run (attempt 1); discarding it\n"
+                "pinned.sh: no valid run on cpus 0\n"
+            )
+            with self.subTest(when=when):
+                with mock.patch.dict(os.environ, {"SLURM_JOB_ID": job_id, "CAMPAIGN_ROOT": str(self.root)}):
+                    with self.assertRaisesRegex(SystemExit, "exit 75"):
+                        self._record(["--cells", "small/mul/4/f64/-/1"], refusal=refusal,
+                                     worker_receipt=receipt)
+                observed = json.loads(receipt.read_text())
+                self.assertEqual(observed["job"], job_id)
+                self.assertIs(observed["row"], False)
+                self.assertEqual(observed.get("measured") is True, expect_measured)
 
     def test_exact_non_cartesian_subset_drives_verify_and_timing_and_is_recorded(self):
         code, run, calls = self._record([

@@ -752,6 +752,40 @@ ssh evo2 "cd \$HOME/work/tenferro-evo2 && sbatch --parsable -p bench -N 1 -n 1 -
 
 ## Slurm submission dry run (`campaign-submit` / `scripts/submit.py`)
 
+### Managed chains
+
+On a Slurm submit host, run from the campaign checkout on a filesystem shared with
+compute nodes. `--chain chain.yaml` runs the recorder directly (no custom batch script).
+The chain file fixes the recorder call and varies only shape, dtype and threads:
+
+```yaml
+record_args: [my-profile, my-suite, --vendor, mkl]
+fixed: {regime: warm, family: square, order: ''}
+pilot: {shape: 64, dtype: f64, threads: 1}
+cells:
+  - {shape: 128, dtype: f64, threads: 1}
+  - {shape: 256, dtype: f64, threads: 4}
+```
+
+```sh
+campaign-submit --local --chain chain.yaml --run-pilot --submit
+campaign-submit --local --chain chain.yaml --pilot-job-id 1234 --submit
+```
+
+Use the same submission options for both commands. Keep the pilot separate from
+cells you intend to measure in the chain, and use its printed job ID while Slurm
+still retains the dependency record. The submitter waits for each job before
+submitting the next (`afterok` from pilot to first cell, then `afterany`). Keep
+it running for the duration. After three consecutive jobs with no measurement
+row and the same last stderr line, it reports the line and leaves the remaining
+jobs unsubmitted. A measured row refused by an acceptance check, or a
+measurement discarded by the post-run idle check, breaks the streak. A missing
+receipt counts as no receipt / no row and does not accumulate toward the
+three-stop. Receipts and stderr are kept in `target/campaign-submit/`.
+Without `--submit`, a managed chain previews its first submission only.
+
+### Single jobs
+
 `campaign-submit` (`python3 scripts/submit.py` / `python3 -m campaign_toolkit.submit`) runs a
 fail-closed target-host preflight by default and submits nothing unless `--submit` is explicitly
 passed (`--dry-run` is accepted and equivalent to a plain call; `--submit` runs the exact same

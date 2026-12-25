@@ -295,6 +295,12 @@ def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Run
         raise SubmitError(f"cannot read the saved runs under {scan_dir} on {spec.host or 'local host'}: {exc}") from exc
     rev = (spec.rev or head or "").lower() or None
     matches = [record for record in states if saved_run_matches(spec, record)]
+    if spec.cells:
+        # A refusal for a different measured cell must not stop an exact cell submission.
+        # Keep refusing when there is no row inventory to prove they are disjoint.
+        by_dir = {run["run_dir"]: run for run in runs if run["rows"]}
+        matches = [record for record in matches if record["run_dir"] not in by_dir
+                   or measured_cells(spec, by_dir[record["run_dir"]], None)]
     repeated = [(run, label) for run in runs for label in measured_cells(spec, run, rev)]
     if not matches and not repeated:
         return []
@@ -1004,11 +1010,108 @@ def build_test_e_cmd(spec: JobSpec, path: str) -> list[str]:
     return ["test", "-e", path]
 
 
-def build_read_pinned_cmd(spec: JobSpec, path: str) -> list[str]:
-    """Build the command to read ``benchmarks/scripts/pinned.sh`` on the target host."""
+def build_read_file_cmd(spec: JobSpec, path: str) -> list[str]:
+    """Build the command to read a file on the target host (or locally)."""
     if spec.host:
         return [*_ssh_prefix(spec), "cat", "--", shlex.quote(path)]
     return ["cat", "--", path]
+
+
+def build_read_pinned_cmd(spec: JobSpec, path: str) -> list[str]:
+    """Build the command to read ``benchmarks/scripts/pinned.sh`` on the target host."""
+    return build_read_file_cmd(spec, path)
+
+
+_SBATCH_DIRECTIVE_RE = re.compile(r"^#SBATCH(?:[ \t]+(.*))?$")
+_SBATCH_BOOL_SHORT_FLAGS = frozenset("HOQsvVhW")
+
+
+def _is_dependency_sbatch_arg(arg: str) -> bool:
+    """Return True if ``arg`` is a Slurm ``-d`` / ``--dependency`` option token."""
+    if arg.startswith("--"):
+        opt = arg.split("=", 1)[0]
+        return opt.startswith("--dep") and "--dependency".startswith(opt)
+    if arg.startswith("-") and len(arg) >= 2:
+        for ch in arg[1:]:
+            if ch == "d":
+                return True
+            if ch not in _SBATCH_BOOL_SHORT_FLAGS:
+                return False
+    return False
+
+
+def find_script_dependency_directive(text: str, *, script_path: str = "<script>") -> tuple[int, str] | None:
+    """Inspect a batch script's leading ``#SBATCH`` lines for dependency directives.
+
+    Follows Slurm's ``sbatch`` scanning rule (stops at the first non-blank,
+    non-comment line). Fails closed on unparseable ``#SBATCH`` quoting.
+    Returns ``(lineno, stripped_line)`` if a dependency directive is found, else ``None``.
+    """
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith("#"):
+            break
+        m = _SBATCH_DIRECTIVE_RE.match(raw_line)
+        if not m:
+            continue
+        rest = (m.group(1) or "").strip()
+        if not rest:
+            continue
+        try:
+            tokens = shlex.split(rest, comments=True)
+        except ValueError as exc:
+            raise SubmitError(
+                f"batch script {script_path} line {lineno} has an unparseable #SBATCH directive "
+                f"({stripped}): {exc}",
+                exit_code=2,
+            ) from exc
+        for token in tokens:
+            if token == "--":
+                break
+            if _is_dependency_sbatch_arg(token):
+                return lineno, stripped
+    return None
+
+
+def verify_script_directives(
+    spec: JobSpec,
+    resolved: dict[str, Any],
+    *,
+    ssh_runner: Runner = default_runner,
+) -> None:
+    """Read the batch script on the target host and refuse any ``#SBATCH`` dependency directive."""
+    if not spec.script:
+        return
+    entries: list[ResolvedPath] = resolved.get("entries") or []
+    script_entry = next((e for e in entries if e.role == "script"), None)
+    script_path = script_entry.path if script_entry else spec.script
+    target_label = spec.host or "local host"
+    cmd = build_read_file_cmd(spec, script_path)
+    res = ssh_runner(cmd)
+    if spec.host and res.returncode == 255:
+        detail = (res.stderr or res.stdout or "ssh connection failed").strip()
+        raise SubmitError(
+            f"ssh verification failed on {target_label} while reading batch script "
+            f"{script_path!r}: {detail}",
+            exit_code=1,
+        )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+        raise SubmitError(
+            f"failed to read batch script {script_path!r} on {target_label} "
+            f"to inspect #SBATCH directives: {detail}",
+            exit_code=1,
+        )
+    found = find_script_dependency_directive(res.stdout, script_path=script_path)
+    if found is not None:
+        lineno, line = found
+        raise SubmitError(
+            f"batch script {script_path} line {lineno} sets a Slurm dependency ({line}); "
+            "use --chain for afterok/afterany; pass other dependencies via --dependency",
+            exit_code=2,
+        )
 
 
 def parse_boundary_protocol(text: str) -> tuple[str, int] | None:
@@ -1599,6 +1702,7 @@ def run_submit(
     dry_run: bool | None = None,
     ssh_runner: Runner = default_runner,
     sbatch_runner: Runner = default_runner,
+    wait: bool = False,
 ) -> dict[str, Any]:
     """Run the mandatory target-host dry-run preflight, and submit only when ``submit=True``.
 
@@ -1623,6 +1727,7 @@ def run_submit(
     resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
     entries: list[ResolvedPath] = resolved["entries"]
     verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
+    verify_script_directives(spec, resolved, ssh_runner=ssh_runner)
     protocol_result = verify_boundary_protocol(
         spec, resolved, ssh_runner=ssh_runner, defer_state=not is_submit,
     )
@@ -1631,6 +1736,8 @@ def run_submit(
     link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
     export_kv = _job_export_env(spec, resolved)
     sbatch_argv = build_sbatch_argv(spec, resolved=resolved)
+    if wait:
+        sbatch_argv[1:1] = ["--wait", "--kill-on-invalid-dep=yes"]
     sbatch_exec_argv = _sbatch_exec_argv(sbatch_argv, export_kv)
     sbatch_line = format_sbatch_line(sbatch_exec_argv)
     report = format_dry_run_report(
@@ -1669,10 +1776,10 @@ def run_submit(
     else:
         cmd = sbatch_exec_argv
     res = sbatch_runner(cmd)
-    if res.returncode != 0:
+    job_id = res.stdout.strip()
+    if (wait and not re.fullmatch(r"[1-9][0-9]*", job_id)) or (not wait and res.returncode != 0):
         detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
         raise SubmitError(f"sbatch submission failed: {detail}", exit_code=res.returncode or 1)
-    job_id = res.stdout.strip()
     submit_line = f"[submitted] {job_id}" if job_id else f"[submitted] {sbatch_line}"
     return {
         "dry_run": False,
@@ -1686,6 +1793,7 @@ def run_submit(
         "sbatch_exec_argv": sbatch_exec_argv,
         "sbatch_line": sbatch_line,
         "job_id": job_id,
+        "returncode": res.returncode,
         "stdout": res.stdout,
         "stderr": res.stderr,
         "text": f"{report}\n{submit_line}",
@@ -1787,7 +1895,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("-p", "--partition", default=None,
                     help=f"Slurm partition for jobs > 30m (default: {DEFAULT_LONG_PARTITION}); omitted for <= 30m")
     ap.add_argument("-J", "--job-name", default=None, help="Slurm --job-name")
-    ap.add_argument("--dependency", default=None, help="Slurm --dependency (e.g. afterok:141)")
+    ap.add_argument("--dependency", default=None, help="Slurm --dependency (use --chain for afterok/afterany)")
     ap.add_argument("-N", "--nodes", type=int, default=None, help="Slurm --nodes")
     ap.add_argument("-n", "--ntasks", type=int, default=None, help="Slurm --ntasks")
     ap.add_argument("-c", "--cpus-per-task", type=int, default=None, help="Slurm --cpus-per-task")
@@ -1965,9 +2073,29 @@ def main(
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
     ap = build_parser()
-    args = ap.parse_args(list(argv) if argv is not None else None)
+    ap.add_argument("--chain", metavar="FILE", help="managed recorder chain (local Slurm submit host)")
+    pilot = ap.add_mutually_exclusive_group()
+    pilot.add_argument("--run-pilot", action="store_true", help="run only the chain file's pilot")
+    pilot.add_argument("--pilot-job-id", help="completed pilot required for a chain")
+    raw = list(sys.argv[1:] if argv is None else argv)
+    args = ap.parse_args(raw)
     try:
         spec = spec_from_args(args)
+        if "SBATCH_DEPENDENCY" in os.environ or "SBATCH_DEPENDENCY" in dict(spec.env):
+            raise SubmitError("unset SBATCH_DEPENDENCY; use --chain for afterok/afterany", exit_code=2)
+        if args.chain:
+            from .submit_chain import run_chain
+
+            try:
+                return run_chain(args, spec, raw, ssh_runner, sbatch_runner, out_stream)
+            except OSError as exc:
+                raise SubmitError(f"chain state: {exc}") from exc
+        if args.run_pilot or args.pilot_job_id:
+            raise SubmitError("pilot options require --chain", exit_code=2)
+        if (re.search(r"(?:^|[,?])\s*(?:afterok|afterany)(?=[:\s,?]|$)", spec.dependency or "")
+                or any(_is_dependency_sbatch_arg(arg) for arg in spec.sbatch_args)):
+            raise SubmitError("use --chain for afterok/afterany; pass other dependencies via --dependency",
+                              exit_code=2)
         result = run_submit(
             spec,
             submit=bool(args.submit),
@@ -1987,4 +2115,6 @@ def main(
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from .submit import main as cli_main
+
+    sys.exit(cli_main())
