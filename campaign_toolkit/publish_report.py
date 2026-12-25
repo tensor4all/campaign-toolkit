@@ -292,7 +292,7 @@ def _population_grid_key(manifest):
 
 def _host_key(manifest):
     h = manifest.get("host") or {}
-    return (h.get("hostname"), h.get("cpu"), h.get("logical_cpus"),
+    return (h.get("cpu"), h.get("logical_cpus"),
             h.get("os"), h.get("arch"), h.get("role", "development"),
             _power_key(manifest))
 
@@ -532,6 +532,11 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
 
     # Build the joined manifest in memory.
     joined = copy.deepcopy(ordered_manifests[0])
+    hostnames = list(dict.fromkeys(
+        (m.get("host") or {}).get("hostname") for m in ordered_manifests if (m.get("host") or {}).get("hostname")
+    ))
+    if len(hostnames) > 1:
+        joined["host"]["hostname"] = ", ".join(hostnames)
     joined["timestamp"] = max(m["timestamp"] for m in ordered_manifests)
     joined["threads"]["counts"] = [t for t in declared_threads if t in seen_threads]
     joined["threads"]["cpu_sets"] = {}

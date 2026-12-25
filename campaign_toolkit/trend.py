@@ -38,7 +38,8 @@ import statistics
 import sys
 
 from . import charts, descriptor, hostinfo, jsonschema_lite
-from .campaign import below_timing_baseline, load, page_source, page_sources, record_pages
+from .campaign import below_timing_baseline, load, page_sources, record_pages
+from .campaign import page_source  # noqa: F401 (re-exported for callers/tests)
 
 SCHEMA = 'trend-points.schema.json'
 # What a line is drawn under, besides its engine and thread budget: points that differ in any of

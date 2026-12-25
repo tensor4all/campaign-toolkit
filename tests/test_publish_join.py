@@ -688,6 +688,50 @@ class PublishJoinTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "non-accepted quiet_cell"):
             publish_report.main([str(r1), str(r4), str(r8_bad_qc)], root=self.root)
 
+    def test_refuses_bad_allocation_and_unmeasured_frequency_in_constituent_run(self):
+        self._enable_v2_descriptor()
+        r1 = self._create_run(1, v2=True)
+        r4 = self._create_run(4, v2=True)
+
+        def break_alloc(m, _):
+            m["threads"]["allocation"]["ok"] = False
+            m["threads"]["allocation"]["rows"]["8"]["matches_declaration"] = False
+            m["threads"]["allocation"]["rows"]["8"]["problems"] = ["CPU set mismatch"]
+
+        r8_bad_alloc = self._create_run(8, name="20261224T120008Z-badalloc", v2=True, mutator=break_alloc)
+        with self.assertRaisesRegex(SystemExit, "threads.allocation.ok is false"):
+            publish_report.main([str(r1), str(r4), str(r8_bad_alloc)], root=self.root)
+
+        def break_freq(m, _):
+            row = m["threads"]["frequency"]["rows"]["8"]
+            row["status"] = "unmeasured"
+            row["problems"] = ["no frequency samples"]
+            m["threads"]["frequency"]["ok"] = False
+
+        r8_unmeas = self._create_run(8, name="20261224T120008Z-unmeas", v2=True, mutator=break_freq)
+        with self.assertRaisesRegex(SystemExit, "missing frequency evidence"):
+            publish_report.main([str(r1), str(r4), str(r8_unmeas)], root=self.root)
+
+    def test_join_allows_homogeneous_nodes_of_same_partition(self):
+        r1 = self._create_run(1, mutator=lambda m, _: m["host"].update({"hostname": "node01"}))
+        r4 = self._create_run(4, mutator=lambda m, _: m["host"].update({"hostname": "node02"}))
+        r8 = self._create_run(8, mutator=lambda m, _: m["host"].update({"hostname": "node01"}))
+
+        self.assertEqual(publish_report.main([str(r1), str(r4), str(r8)], root=self.root), 0)
+        page = publish_report.page_path(campaign.load(r1 / "run.yaml"))
+        self.assertIn("`node01, node02`", page.read_text())
+        self.assertEqual(check_generated.main(["--root", str(self.root)], root=self.root), 0)
+
+    def test_refuses_mixed_timing_policy(self):
+        r1 = self._create_run(1)
+        r4 = self._create_run(4)
+        r8_tp = self._create_run(
+            8, name="20261224T120008Z-tp",
+            mutator=lambda m, _: m["timing_policy"].update({"minimum_untimed_priming_ms": 100}),
+        )
+        with self.assertRaisesRegex(SystemExit, "mixed timing_policy"):
+            publish_report.main([str(r1), str(r4), str(r8_tp)], root=self.root)
+
 
 if __name__ == "__main__":
     unittest.main()
