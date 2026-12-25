@@ -18,7 +18,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from campaign_toolkit import campaign, cells, descriptor, record_run, validate_run  # noqa: E402
+from campaign_toolkit import campaign, cells, descriptor, frequency, record_run, validate_run  # noqa: E402
 from tests.frequency_fixture import patch_frequency  # noqa: E402
 
 FIXTURE = ROOT / "tests/fixture"
@@ -216,6 +216,14 @@ class SelectorRecordTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         patcher = mock.patch.object(record_run, "host_info", return_value=self.original["host"])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        sysfs = pathlib.Path(self.tmp.name) / "sysfs"
+        for cpu in range(8):
+            cpufreq = sysfs / f"sys/devices/system/cpu/cpu{cpu}/cpufreq"
+            cpufreq.mkdir(parents=True, exist_ok=True)
+            (cpufreq / "scaling_cur_freq").write_text(str(3_000_000 - cpu * 1000))
+        patcher = mock.patch.object(frequency, "SYSFS_ROOT", str(sysfs))
         patcher.start()
         self.addCleanup(patcher.stop)
 
