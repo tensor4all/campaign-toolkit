@@ -1317,21 +1317,28 @@ def smallest_shape(shapes, family=""):
 PREFLIGHT_FULL_VERIFY_CELLS = 200
 
 
-def rehearsal_cells(selected):
-    """An exact selection narrowed to the smallest selected shape of each (regime, thread row), and
-    to one dtype of each family there.
-
-    Filtering by shape and dtype keeps every order of what is left, so the selection is still exact.
-    """
+def rehearsal_cells(selected, order=None):
+    """Cover the families and dtypes of each population/thread row without crossing both axes."""
     groups = {}
     for cell in selected:
-        groups.setdefault((cell["regime"], str(cell["threads"])), []).append(cell["shape"])
-    smallest = {key: smallest_shape(shapes) for key, shapes in groups.items()}
-    narrowed = [c for c in selected if c["shape"] == smallest[(c["regime"], str(c["threads"]))]]
-    dtype = {}
-    for cell in narrowed:
-        dtype.setdefault((cell["regime"], cell["family"], str(cell["threads"])), cell["dtype"])
-    return [c for c in narrowed if c["dtype"] == dtype[(c["regime"], c["family"], str(c["threads"]))]]
+        groups.setdefault((cell["regime"], str(cell["threads"])), []).append(cell)
+    kept = []
+    for cells in groups.values():
+        pairs = {}
+        for cell in cells:
+            pairs.setdefault((cell["family"], cell["dtype"]), []).append(cell)
+        families = {family for family, _ in pairs}
+        dtypes = {dtype for _, dtype in pairs}
+        while families or dtypes:
+            family, dtype = max(pairs, key=lambda pair: (pair[0] in families) + (pair[1] in dtypes))
+            candidates = pairs.pop((family, dtype))
+            shape = smallest_shape([c["shape"] for c in candidates])
+            batch = min(c.get("batch", 1) for c in candidates if c["shape"] == shape)
+            kept.extend(c for c in candidates if c["shape"] == shape and c.get("batch", 1) == batch
+                        and (order is None or c["order"] == order))
+            families.discard(family)
+            dtypes.discard(dtype)
+    return kept
 
 
 def measuring_toolkit_commit():
@@ -1577,6 +1584,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
     selected_cells = None
     declared_full_cells = None
     selector_full = None
+    rehearsal_order = next(iter(spec.get("order", [])), None) if d.measured.get("order_env") else None
     if args.cells:
         if any((args.regimes, args.families, args.shapes, args.threads, args.dtypes)):
             sys.exit("ERROR: --cells cannot be combined with --regimes/--families/--shapes/"
@@ -1587,7 +1595,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             selected_cells = cell_selector.select_cells(requested, declared_full_cells)
             cell_selector.check_complete_orders(selected_cells, declared_full_cells)
             if rehearsing:
-                selected_cells = rehearsal_cells(selected_cells)
+                selected_cells = rehearsal_cells(selected_cells, rehearsal_order)
         except cell_selector.CellSelectionError as exc:
             sys.exit(f"ERROR: {exc}")
         covered = []
@@ -1650,7 +1658,14 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         order = spec.get("order", [])
     if rehearsing and not args.cells:
         covered = [dict(p, n=[smallest_shape(p["n"])], batch=[min(p["batch"], key=int)]) for p in covered]
-        dtypes = dtypes[:1]
+        if len(dtypes) > 1:
+            selected_cells = rehearsal_cells([
+                {"regime": p["regime"], "family": family, "shape": p["n"][0], "dtype": dtype,
+                 "order": layout, "threads": t, "batch": int(p["batch"][0])}
+                for p in covered for family in p["families"] for dtype in dtypes
+                for layout in (order or [""]) for t in threads
+            ], rehearsal_order)
+            covered = list({p["regime"]: p for p in covered}.values())
     if not covered or not threads:
         sys.exit("ERROR: the selected regimes/families/shapes leave no population or thread row; "
                  "nothing would be measured")
@@ -1949,9 +1964,9 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         env.pop(variable, None)
     # The harness takes no layout argument. A campaign that names the variable its harness reads for
     # one (`measured.order_env`) has the rehearsal run one layout; otherwise it runs all declared.
-    if rehearsing and not args.cells and d.measured.get("order_env") and len(order) > 1:
-        order = order[:1]
-        env[d.measured["order_env"]] = str(order[0])
+    if rehearsing and rehearsal_order is not None:
+        order = [rehearsal_order]
+        env[d.measured["order_env"]] = str(rehearsal_order)
     env.setdefault("CARGO_BUILD_JOBS", str(max(1, (os.cpu_count() or 4) // 4)))
     # A library the harness loads but was not built into the measured checkout needs its
     # directory on the loader path. The directories are the campaign's declaration, expanded
@@ -2779,7 +2794,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         problems = ([p for p in run_state.publication_problems(manifest) if "allocation" in p])
         try:
             run_state.accept_artifacts(run_dir, d.root, publish=False, pre_release=args.pre_release,
-                                       problems=problems)
+                                       problems=problems, rehearsal=True)
         except run_state.NotAccepted as exc:
             rehearsal["step"] = "allocation" if exc.step == "publication" else exc.step
             sys.exit(f"ERROR: {exc.error}")

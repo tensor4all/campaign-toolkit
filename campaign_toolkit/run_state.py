@@ -147,7 +147,7 @@ def publication_problems(manifest, *, outer_services=False):
     return problems
 
 
-def accept_artifacts(run_dir, root, *, publish, pre_release=False, problems=()):
+def accept_artifacts(run_dir, root, *, publish, pre_release=False, problems=(), rehearsal=False):
     """`validate_run` -> `report_run` -> publication on a saved run directory.
 
     The recorder, its rehearsal and `accept_run` all go through here, so what a rehearsal passes is
@@ -158,6 +158,8 @@ def accept_artifacts(run_dir, root, *, publish, pre_release=False, problems=()):
     step = "validate_run"
     try:
         args = [str(run_dir / "run.yaml")] + (["--allow-pre-release"] if pre_release else [])
+        if rehearsal:
+            args.append("--rehearsal")
         result = descriptor.run_module("validate_run", args, root=root, capture=True)
         output = result.stdout + result.stderr
         print(output, file=sys.stderr)

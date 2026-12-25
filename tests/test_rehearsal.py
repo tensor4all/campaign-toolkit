@@ -287,7 +287,8 @@ class RehearsalTest(unittest.TestCase):
         self.assertIn(["4", "8"], [c[2] for c in self.calls[first_own:] if c[0] == "verify"],
                       "this arm's own verify stays full")
 
-    def test_the_rehearsal_runs_one_dtype_and_the_order_the_campaign_can_select(self):
+    def test_the_rehearsal_covers_both_axes_once_per_thread_row(self):
+        self.declare([1, 2], ["0", "0-1"])
         campaign = self.root / "benchmarks/campaign.yaml"
         data = yaml.safe_load(campaign.read_text())
         data["measured"]["order_env"] = "FIXTURE_ORDER"
@@ -303,7 +304,9 @@ class RehearsalTest(unittest.TestCase):
             done = self.process(args, **kwargs)
             if "--dtype" in args:
                 order = kwargs["env"].get("FIXTURE_ORDER")
-                seen.append((args[args.index("--dtype") + 1], order))
+                if "run" in args:
+                    seen.append(tuple(args[args.index(flag) + 1]
+                                      for flag in ("--threads", "--family", "--dtype")) + (order,))
                 if "--csv" in args:
                     csv_path = pathlib.Path(args[args.index("--csv") + 1])
                     header, *rows = csv_path.read_text().splitlines()
@@ -313,9 +316,10 @@ class RehearsalTest(unittest.TestCase):
         with mock.patch.object(subprocess, "run", process):
             code, err = self.record("--rehearse-only")
         self.assertEqual(code, 0, err)
-        self.assertEqual(set(seen), {("f64", "c")})
+        self.assertCountEqual(seen, [(t, f, d, "c") for t in ("1", "2")
+                                     for f, d in (("mul", "f64"), ("solve", "c64"))])
 
-    def test_an_exact_selection_keeps_one_dtype_of_each_family_in_the_rehearsal(self):
+    def test_an_exact_selection_covers_every_family_and_dtype(self):
         cells = [{"regime": "r", "family": family, "dtype": dtype, "order": order, "shape": "4", "threads": 1}
                  for family, dtypes in (("a", ("f64", "c64")), ("b", ("c64",)))
                  for dtype in dtypes for order in ("c", "f")]
