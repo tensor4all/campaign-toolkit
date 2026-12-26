@@ -15,11 +15,20 @@ Linux with the standard library only.
 
     idle_cpus.py pick N [--seconds S] [--max-busy F]   # prints e.g. 8,9,10,11
     idle_cpus.py check CPUS [--seconds S] [--max-busy F] [--profile P] [--dry-run]
+    idle_cpus.py check CPUS --phase post [--slurm-job-id ID] [--pid-tree-root PID] [--record-json FILE]
     idle_cpus.py resolve (CPUS | --profile P --threads N) [--json]
+    idle_cpus.py validate-record FILE
 
 `pick` exits 2 when no L3 domain has N idle CPUs; `check` exits 1 when a CPU
 or one of its siblings is busy. Both exit 3 off Linux (CPU affinity is
 Linux-only): record that pinning was unavailable instead.
+
+A `check --phase post` window that is busy after our measured command exits is
+judged against Slurm accounting/queue state first (a neighbour job overlapping
+the window is `post=excluded`, carrying its job id and our own PID-tree CPU over
+the window); overlap with our own job/load or an unidentifiable neighbour stays
+`post=failed` (exit 1). A bare `excluded` record without a neighbour job id is
+refused.
 
 SMT siblings and the observer's CPUs are never hard-coded. They come from the
 hardware profile when one is given (`--profile NAME`, resolved from the toolkit's
@@ -38,8 +47,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 DEFAULT_SECONDS = 3.0
@@ -84,6 +95,288 @@ def busy_fractions(root: Path, seconds: float, sleep=time.sleep) -> dict[int, fl
         dt = tot1 - tot0
         frac[cpu] = (busy1 - busy0) / dt if dt > 0 else 0.0
     return frac
+
+
+TERMINAL_STATES = {
+    "COMPLETED", "FAILED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL",
+    "PREEMPTED", "BOOT_FAIL", "DEADLINE",
+}
+
+
+def parse_pid_stat(text: str) -> tuple[int, int]:
+    """`/proc/<pid>/stat` -> (ppid, cpu ticks of the process plus waited-for children)."""
+    after = text.rsplit(")", 1)[1].split()
+    ppid = int(after[1])
+    utime = int(after[11])
+    stime = int(after[12])
+    cutime = int(after[13]) if len(after) > 13 else 0
+    cstime = int(after[14]) if len(after) > 14 else 0
+    return ppid, utime + stime + cutime + cstime
+
+
+def read_pid_tree_cpu(root: Path, root_pid: int) -> int:
+    """CPU ticks consumed so far by `root_pid` and every descendant under `root/proc`."""
+    proc_dir = root / "proc"
+    if not proc_dir.is_dir():
+        return 0
+    procs: dict[int, tuple[int, int]] = {}
+    for entry in proc_dir.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            procs[int(entry.name)] = parse_pid_stat((entry / "stat").read_text())
+        except (OSError, ValueError, IndexError):
+            continue
+    if root_pid not in procs:
+        return 0
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, _ticks) in procs.items():
+        children.setdefault(ppid, []).append(pid)
+    total = 0
+    seen: set[int] = set()
+    stack = [root_pid]
+    while stack:
+        pid = stack.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        total += procs[pid][1]
+        stack.extend(children.get(pid, []))
+    return total
+
+
+def parse_timestamp(value) -> float | None:
+    if value is None:
+        return None
+    value = str(value).strip()
+    if not value or value.lower() in ("unknown", "n/a", "none", "not_set"):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        pass
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(value, fmt).timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _run_command(cmd: str, args: list[str]) -> str:
+    try:
+        out = subprocess.run([cmd, *args], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout if out.returncode == 0 else ""
+
+
+def parse_jobs(text: str, source: str) -> dict[str, dict]:
+    """Parse `JobID|User|State|Start|End` lines from sacct/squeue into one job map."""
+    jobs: dict[str, dict] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 5:
+            continue
+        jid, user, state, start, end = parts[:5]
+        base = jid.split(".")[0]
+        if not base or base.lower() in ("jobid", "jobidraw"):
+            continue
+        # A line without an owner or state is not an identifiable job.
+        if not user or not state:
+            continue
+        jobs[base] = {
+            "job_id": base,
+            "user": user,
+            "state": state,
+            "start": parse_timestamp(start),
+            "end": parse_timestamp(end),
+            "source": source,
+        }
+    return jobs
+
+
+def read_slurm_jobs(squeue_cmd: str, sacct_cmd: str) -> dict[str, dict]:
+    jobs: dict[str, dict] = {}
+    sacct_text = _run_command(sacct_cmd, ["-P", "-n", "-X", "-o", "JobID,User,State,Start,End"])
+    jobs.update(parse_jobs(sacct_text, "sacct"))
+    squeue_text = _run_command(squeue_cmd, ["-h", "-o", "%i|%u|%T|%S|%E"])
+    jobs.update(parse_jobs(squeue_text, "squeue"))
+    return jobs
+
+
+def job_overlaps(job: dict, window_start: float, window_end: float) -> bool:
+    state = job["state"].upper()
+    start = job["start"]
+    end = job["end"]
+    if start is None:
+        if state in TERMINAL_STATES or state.startswith("CANCELLED"):
+            return False
+        start = float("-inf")
+    if end is None:
+        if state in TERMINAL_STATES or state.startswith("CANCELLED"):
+            return False
+        end = float("inf")
+    return start <= window_end and end >= window_start
+
+
+def find_overlap(jobs: dict[str, dict], own_job_id: str | None,
+                 window_start: float, window_end: float) -> tuple[list[dict], list[dict]]:
+    """Return (own overlapping jobs, neighbour overlapping jobs)."""
+    overlapping = [j for j in jobs.values() if job_overlaps(j, window_start, window_end)]
+    own_id = str(own_job_id or "").strip()
+    if not own_id:
+        # Without our own job id, an overlapping job cannot be proven to be a neighbour.
+        return overlapping, []
+    own = [j for j in overlapping if j["job_id"] == own_id]
+    neighbours = [j for j in overlapping if j["job_id"] != own_id]
+    neighbours.sort(key=lambda j: (j["start"] if j["start"] is not None else float("inf"), j["job_id"]))
+    return own, neighbours
+
+
+def validate_record(record: dict) -> tuple[bool, str | None]:
+    """Return (ok, reason); a bare excluded record without a neighbour id is refused."""
+    rec = record
+    if isinstance(record.get("post_window"), dict):
+        rec = record["post_window"]
+    post = rec.get("post", rec.get("verdict"))
+    if post == "excluded":
+        jid = rec.get("neighbour_job_id")
+        if jid is None or str(jid).strip().lower() in ("", "none", "null"):
+            return False, "bare excluded without neighbour_job_id"
+        if "own_pid_tree_cpu_pct" not in rec:
+            return False, "excluded record missing own_pid_tree_cpu_pct"
+    return True, None
+
+
+def write_post_record(path: str, record: dict) -> None:
+    if not path:
+        return
+    p = Path(path)
+    if p.exists():
+        try:
+            data = json.loads(p.read_text())
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+    else:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        data = {}
+    data["post"] = record["post"]
+    data["post_window"] = record
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    tmp.replace(p)
+
+
+def _post_line(worst_cpu, worst_busy: float, max_busy: float, record: dict) -> str:
+    line = (f"idle_check(post): worst_cpu={worst_cpu} worst_busy_pct={worst_busy:.2f}% "
+            f"limit={max_busy:.2f}% post={record['post']}")
+    if record["post"] == "excluded":
+        line += (f" neighbour_job_id={record['neighbour_job_id']}"
+                 f" neighbour_user={record['neighbour_user']}"
+                 f" neighbour_state={record['neighbour_state']}"
+                 f" own_pid_tree_cpu_pct={record['own_pid_tree_cpu_pct']:.2f}%")
+    elif record.get("reason"):
+        line += f" reason={record['reason']} own_pid_tree_cpu_pct={record['own_pid_tree_cpu_pct']:.2f}%"
+    else:
+        line += f" own_pid_tree_cpu_pct={record['own_pid_tree_cpu_pct']:.2f}%"
+    return line
+
+
+def _post_check(a, root: Path, sleep, clock, out) -> int:
+    requested = parse_cpu_list(a.arg)
+    profile = load_profile(a.profile) if a.profile else None
+    if profile is not None:
+        disagree = profile_disagrees(root, profile, requested)
+        if disagree:
+            print("idle_cpus: the profile's SMT siblings differ from this host's:\n  " + "\n  ".join(disagree),
+                  file=sys.stderr)
+            return 4
+    cpus = with_siblings(root, requested, profile)
+    root_pid = a.pid_tree_root if a.pid_tree_root > 0 else os.getppid()
+
+    t0 = clock()
+    stat0 = read_times(root)
+    own0 = read_pid_tree_cpu(root, root_pid)
+    sleep(a.seconds)
+    t1 = clock()
+    stat1 = read_times(root)
+    own1 = read_pid_tree_cpu(root, root_pid)
+
+    frac: dict[int, float] = {}
+    for c in cpus:
+        if c not in stat1:
+            frac[c] = 1.0
+        else:
+            busy1, tot1 = stat1[c]
+            busy0, tot0 = stat0.get(c, (busy1, tot1))
+            dt = tot1 - tot0
+            frac[c] = (busy1 - busy0) / dt if dt > 0 else 0.0
+    worst_cpu, worst_busy = None, -1.0
+    for c in cpus:
+        mark = "" if c in requested else " (sibling)"
+        print(f"cpu{c} busy={frac.get(c, 1.0):.3f}{mark}", file=out)
+        if frac.get(c, 1.0) > worst_busy:
+            worst_busy, worst_cpu = frac[c], c
+    if worst_cpu is None:
+        worst_busy = 0.0
+
+    window_secs = a.seconds if a.seconds > 0 else max(t1 - t0, 1e-9)
+    try:
+        clk_tck = os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError):
+        clk_tck = 100
+    own_ticks = max(0, own1 - own0)
+    own_pct = own_ticks / clk_tck / window_secs * 100.0
+    record = {
+        "post": "ok",
+        "worst_cpu": worst_cpu,
+        "worst_busy_pct": round(worst_busy * 100.0, 4),
+        "limit_pct": round(a.max_busy * 100.0, 4),
+        "window_seconds": a.seconds,
+        "own_pid_tree_cpu_pct": round(own_pct, 4),
+        "neighbour_job_id": None,
+        "neighbour_user": None,
+        "neighbour_state": None,
+        "reason": None,
+    }
+    if worst_busy > a.max_busy:
+        # Neighbour lookup first (cheap, definitive), then our own PID-tree CPU over
+        # the same window.
+        jobs = read_slurm_jobs(a.squeue_cmd, a.sacct_cmd)
+        own_jobs, neighbours = find_overlap(jobs, a.slurm_job_id, t0, t1)
+        own_pct = own_ticks / clk_tck / window_secs * 100.0
+        record["own_pid_tree_cpu_pct"] = round(own_pct, 4)
+        if own_jobs:
+            record["post"] = "failed"
+            record["reason"] = "own_cell_overlap"
+        elif own_pct / 100.0 > a.max_busy:
+            record["post"] = "failed"
+            record["reason"] = "own_cell_overlap"
+        elif not neighbours:
+            record["post"] = "failed"
+            record["reason"] = "neighbour_unidentified"
+        else:
+            neighbour = neighbours[0]
+            record["post"] = "excluded"
+            record["neighbour_job_id"] = neighbour["job_id"]
+            record["neighbour_user"] = neighbour["user"]
+            record["neighbour_state"] = neighbour["state"]
+    ok, reason = validate_record(record)
+    if not ok:
+        record["post"] = "failed"
+        record["reason"] = reason
+    print(_post_line(worst_cpu, worst_busy * 100.0, a.max_busy * 100.0, record), file=out)
+    write_post_record(a.record_json, record)
+    if record["post"] == "failed":
+        print(f"idle_cpus: busy CPUs {sorted(c for c in cpus if frac.get(c, 1.0) > a.max_busy)}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def l3_domains(root: Path, cpus: list[int]) -> list[list[int]]:
@@ -236,7 +529,7 @@ def pick(root: Path, n: int, frac: dict[int, float], max_busy: float) -> list[in
     return None if best is None else best[:n]
 
 
-def main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep) -> int:
+def main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep, clock=time.time) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("pick", "check"):
@@ -247,12 +540,32 @@ def main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep
         if name == "check":
             p.add_argument("--profile", help="take SMT siblings from this hardware profile, not the live topology")
             p.add_argument("--dry-run", action="store_true", help="only print what would be checked")
+            p.add_argument("--phase", choices=("pre", "post"), default="pre")
+            p.add_argument("--slurm-job-id", default=os.environ.get("SLURM_JOB_ID", ""))
+            p.add_argument("--pid-tree-root", type=int, default=0)
+            p.add_argument("--record-json", default="")
+            p.add_argument("--squeue-cmd", default=os.environ.get("IDLE_SQUEUE_CMD", "squeue"))
+            p.add_argument("--sacct-cmd", default=os.environ.get("IDLE_SACCT_CMD", "sacct"))
+    v = sub.add_parser("validate-record", help="validate a post-window JSON record")
+    v.add_argument("record_json")
     p = sub.add_parser("resolve", help="print the measured, checked and observer CPU sets without measuring")
     p.add_argument("arg", nargs="?", help="a CPU list (live topology, or the profile's siblings with --profile)")
     p.add_argument("--profile")
     p.add_argument("--threads", type=int, help="with --profile: the thread row to resolve")
     p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+    if a.cmd == "validate-record":
+        try:
+            record = json.loads(Path(a.record_json).read_text())
+        except (OSError, ValueError) as exc:
+            print(f"POST_RECORD_REFUSED: {exc}", file=sys.stderr)
+            return 1
+        ok, reason = validate_record(record)
+        if not ok:
+            print(f"POST_RECORD_REFUSED: {reason}", file=sys.stderr)
+            return 1
+        print("POST_RECORD_OK")
+        return 0
     if a.cmd == "resolve":
         if a.arg is None and not (a.profile and a.threads):
             ap.error("resolve needs a CPU list, or --profile with --threads")
@@ -270,6 +583,8 @@ def main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep
     if not (root / "proc/stat").exists() or (root == Path("/") and not sys.platform.startswith("linux")):
         print("idle_cpus: not Linux; CPU pinning is unavailable on this host", file=sys.stderr)
         return 3
+    if a.cmd == "check" and a.phase == "post":
+        return _post_check(a, root, sleep, clock, sys.stderr)
     frac = busy_fractions(root, a.seconds, sleep)
     if a.cmd == "pick":
         got = pick(root, int(a.arg), frac, a.max_busy)

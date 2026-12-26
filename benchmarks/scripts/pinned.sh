@@ -61,11 +61,19 @@ max_busy=${PINNED_MAX_BUSY:-0.05}
 retries=${PINNED_RETRIES:-3}
 wait=${PINNED_WAIT:-30}
 check() (
+    local phase=${1:-pre}
     if [[ -n ${PINNED_BOUNDARY_FD:-} ]]; then
         exec {PINNED_BOUNDARY_FD}>&-
         unset PINNED_BOUNDARY_FD
     fi
-    python3 "$here/idle_cpus.py" check "$cpus" ${profile:+--profile "$profile"} --seconds "$seconds" --max-busy "$max_busy" 2>/dev/null
+    if [[ $phase == post ]]; then
+        # The post window is judged against Slurm neighbours and our own PID-tree CPU;
+        # its record line stays in the guard log.
+        python3 "$here/idle_cpus.py" check "$cpus" ${profile:+--profile "$profile"} --seconds "$seconds" --max-busy "$max_busy" \
+            --phase post --slurm-job-id "${SLURM_JOB_ID:-}" --pid-tree-root "$$"
+    else
+        python3 "$here/idle_cpus.py" check "$cpus" ${profile:+--profile "$profile"} --seconds "$seconds" --max-busy "$max_busy" 2>/dev/null
+    fi
 )
 # The recorder owns sampling; this script owns the measurement/retry boundaries.
 boundary() {
@@ -88,7 +96,7 @@ fi
 echo "pinned.sh: cpus=$cpus idle_window=${seconds}s max_busy=$max_busy retries=$retries" >&2
 tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
 for attempt in $(seq 1 "$retries"); do
-    if ! check; then
+    if ! check pre; then
         echo "pinned.sh: cpus $cpus busy before run (attempt $attempt); waiting" >&2
         sleep "$wait"; continue
     fi
@@ -107,7 +115,7 @@ for attempt in $(seq 1 "$retries"); do
         boundary discard
         exit "$status"
     fi
-    if check; then
+    if check post; then
         boundary accept
         cat "$tmp"
         echo "pinned.sh: cpus $cpus idle before and after (attempt $attempt)" >&2
