@@ -856,7 +856,7 @@ preflight first and submits only after every check passes):
    If configured, `campaign_toolkit.link_preflight` also runs the build probes and prints
    `[link] preflight PASS (0 missing)`.
 5. **Exact `sbatch` preview**: prints `[would submit] env K=V ... sbatch --time=...` when exported environment overrides are present (otherwise `[would submit] sbatch --time=...`) and exits `0` without
-   submitting. Time limits of 30 minutes or less (`<= 30m`, default `--time=00:30:00`) omit
+   submitting. Time limits of 60 minutes or less (`<= 60m`, default `--time=00:30:00`) omit
    `--partition` (using the default `perf` partition); longer limits include
    `--partition=<partition>` (default `bench`).
 

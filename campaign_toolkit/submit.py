@@ -40,9 +40,9 @@ the target execution host and submits nothing:
 5. Runs ``campaign_toolkit.link_preflight`` on the target host under the
    resolved environment and prints its output and verdict.
 6. Prints the exact ``sbatch`` line(s) that would be submitted (always carrying
-   ``--time=``; time limits ``<= 30`` minutes carry no ``--partition`` for the
-   default ``perf`` partition, longer limits include ``--partition=<name>``)
-   and exits 0 without submitting.
+   ``--time=``; time limits up to the routing cutoff (``SHORT_JOB_MAX_SECONDS``,
+   60 minutes) carry no ``--partition`` for the default ``perf`` partition,
+   longer limits include ``--partition=<name>``) and exits 0 without submitting.
 
 Submission requires explicit ``--submit`` and runs the exact same dry-run
 preflight first; ``sbatch`` is only invoked after every check passes.
@@ -66,7 +66,7 @@ import yaml
 
 from . import cells as cell_selector
 
-SHORT_JOB_MAX_SECONDS = 30 * 60  # <= 30m omits --partition (default perf)
+SHORT_JOB_MAX_SECONDS = 60 * 60  # <= routing cutoff omits --partition (default perf)
 DEFAULT_TIME = "00:30:00"
 DEFAULT_LONG_PARTITION = "bench"
 DEFAULT_MKL_GLOB = "/opt/intel/oneapi/mkl/*"
@@ -940,11 +940,12 @@ def parse_slurm_time(spec: str) -> int:
 
 
 def partition_for_time(time_spec: str, configured_partition: str | None = None) -> str | None:
-    """Return the ``--partition`` value for ``time_spec``, or ``None`` when ``<= 30`` minutes.
+    """Return the ``--partition`` value for ``time_spec``, or ``None`` at or below the cutoff.
 
-    Owner/cluster policy: a time limit of 30 minutes or less carries no
-    ``--partition`` flag (using the default ``perf`` partition). Longer limits
-    carry ``configured_partition`` (defaulting to ``bench``).
+    Owner/cluster policy: a time limit of ``SHORT_JOB_MAX_SECONDS`` (60 minutes)
+    or less carries no ``--partition`` flag (using the default ``perf``
+    partition). Longer limits carry ``configured_partition`` (defaulting to
+    ``bench``).
     """
     seconds = parse_slurm_time(time_spec)
     if seconds <= SHORT_JOB_MAX_SECONDS:
@@ -1891,9 +1892,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--require-link-preflight", action="store_true",
                     help="fail dry-run if no link-preflight.yaml is found on the target host")
     ap.add_argument("-t", "--time", default=None,
-                    help=f"Slurm walltime limit (default: {DEFAULT_TIME}); <= 30m omits --partition")
+                    help=f"Slurm walltime limit (default: {DEFAULT_TIME}); <= {SHORT_JOB_MAX_SECONDS // 60}m omits --partition")
     ap.add_argument("-p", "--partition", default=None,
-                    help=f"Slurm partition for jobs > 30m (default: {DEFAULT_LONG_PARTITION}); omitted for <= 30m")
+                    help=f"Slurm partition for jobs > {SHORT_JOB_MAX_SECONDS // 60}m (default: {DEFAULT_LONG_PARTITION}); omitted for <= {SHORT_JOB_MAX_SECONDS // 60}m")
     ap.add_argument("-J", "--job-name", default=None, help="Slurm --job-name")
     ap.add_argument("--dependency", default=None, help="Slurm --dependency (use --chain for afterok/afterany)")
     ap.add_argument("-N", "--nodes", type=int, default=None, help="Slurm --nodes")

@@ -500,7 +500,7 @@ class SubmitDryRunTest(unittest.TestCase):
         fake = FakeCluster()
         out, err = io.StringIO(), io.StringIO()
         code = submit.main(
-            ["--dry-run", *base_cli_args("--time", "01:00:00")],
+            ["--dry-run", *base_cli_args("--time", "01:00:01")],
             ssh_runner=fake.ssh_runner,
             sbatch_runner=fake.sbatch_runner,
             stdout=out,
@@ -509,6 +509,22 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertEqual(code, 0, err.getvalue())
         would_line = next(line for line in out.getvalue().splitlines() if line.startswith("[would submit] "))
         self.assertIn("--partition=bench", would_line)
+        self.assertIn("--time=01:00:01", would_line)
+        self.assertEqual(fake.sbatch_calls, [])
+
+    def test_boundary_job_omits_partition_in_dry_run(self):
+        fake = FakeCluster()
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--dry-run", *base_cli_args("--time", "01:00:00")],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=fake.sbatch_runner,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 0, err.getvalue())
+        would_line = next(line for line in out.getvalue().splitlines() if line.startswith("[would submit] "))
+        self.assertNotIn("--partition", would_line)
         self.assertIn("--time=01:00:00", would_line)
         self.assertEqual(fake.sbatch_calls, [])
 
@@ -590,10 +606,13 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertEqual(fake.sbatch_calls, [])
 
     def test_time_parsing_and_partition_policy(self):
-        for short_t in ("1", "15", "30", "30:00", "29:59", "00:30:00", "0:30:00"):
+        for short_t in (
+            "1", "15", "30", "30:00", "29:59", "00:30:00", "0:30:00",
+            "31", "30:01", "00:30:01", "59:59", "60", "60:00", "01:00:00", "1:00:00",
+        ):
             self.assertIsNone(submit.partition_for_time(short_t), short_t)
             self.assertIsNone(submit.partition_for_time(short_t, "bench"), short_t)
-        for long_t in ("31", "30:01", "00:30:01", "01:00:00", "12:00:00", "1-00:00:00", "1-0"):
+        for long_t in ("60:01", "01:00:01", "01:30:00", "02:00:00", "12:00:00", "1-00:00:00", "1-0"):
             self.assertEqual(submit.partition_for_time(long_t), "bench", long_t)
             self.assertEqual(submit.partition_for_time(long_t, "custom"), "custom", long_t)
         for bad_t in ("", "0", "00:00:00", "abc", "00:60:00", "-5"):
