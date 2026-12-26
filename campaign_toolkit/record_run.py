@@ -279,7 +279,20 @@ def proc_cpu_seconds(pid):
         return None
 
 
-_SLURM_CGROUP_JOB = re.compile(r"(?:^|[/_.-])job[_-]?(\d+)(?=$|[/_.-])")
+_SLURM_CGROUP_JOB = re.compile(r"(?:^|[/_.-])job[_-]?(\d+)(?=$|[/_.-])", re.MULTILINE)
+_AMBIGUOUS = object()
+
+
+def _valid_job_id(value):
+    """A Slurm job id is a non-empty string of digits; anything else is no id."""
+    value = (value or "").strip()
+    return value if value.isdigit() else None
+
+
+def _same_job(left, right):
+    """Whether two job ids are both valid and equal (an absent id never matches)."""
+    left = _valid_job_id(left)
+    return left is not None and left == _valid_job_id(right)
 
 
 def _proc_environ_value(pid, name):
@@ -297,32 +310,46 @@ def _proc_environ_value(pid, name):
 
 
 def _proc_cgroup_job_id(pid):
-    """The Slurm job id named by `/proc/<pid>/cgroup`, or None when absent or ambiguous."""
+    """The Slurm job id named by `/proc/<pid>/cgroup`.
+
+    Returns None when no job id is present and `_AMBIGUOUS` when the cgroup names
+    more than one distinct job, so callers cannot mistake ambiguity for absence.
+    """
     try:
         text = pathlib.Path(f"/proc/{pid}/cgroup").read_text()
     except OSError:
         return None
     jobs = set(_SLURM_CGROUP_JOB.findall(text))
-    return jobs.pop() if len(jobs) == 1 else None
+    if len(jobs) > 1:
+        return _AMBIGUOUS
+    return jobs.pop() if jobs else None
 
 
 def proc_slurm_job_id(pid):
     """The Slurm job id `pid` belongs to, from its environment or cgroup, or None.
 
-    Both readable sources must agree; a process with no job id, or conflicting
-    environment and cgroup ids, cannot be shown to belong to a job.
+    Both readable sources must agree; a process with no job id, an invalid id,
+    an ambiguous cgroup, or conflicting environment and cgroup ids cannot be
+    shown to belong to a job.
     """
-    ids = {value for value in (_proc_environ_value(pid, "SLURM_JOB_ID"),
-                               _proc_cgroup_job_id(pid)) if value}
+    env_raw = _proc_environ_value(pid, "SLURM_JOB_ID")
+    env_job = _valid_job_id(env_raw) if env_raw is not None else None
+    if env_raw is not None and env_job is None:
+        return None
+    cgroup_job = _proc_cgroup_job_id(pid)
+    if cgroup_job is _AMBIGUOUS:
+        return None
+    cgroup_job = _valid_job_id(cgroup_job) if cgroup_job is not None else None
+    ids = {value for value in (env_job, cgroup_job) if value}
     return ids.pop() if len(ids) == 1 else None
 
 
 def own_slurm_job_id():
     """The recorder's own Slurm job id, from `SLURM_JOB_ID` or its cgroup."""
-    env_job = os.environ.get("SLURM_JOB_ID", "").strip()
+    env_job = _valid_job_id(os.environ.get("SLURM_JOB_ID"))
     if env_job:
         return env_job
-    return proc_slurm_job_id(os.getpid())
+    return _valid_job_id(proc_slurm_job_id(os.getpid()))
 
 
 def ancestor_pids(pid=None):
@@ -438,25 +465,19 @@ def require_quiet_ancestors(cpu_sets, *, sampler=None, clock=time.monotonic, sle
         if delay > 0:
             sleep(delay)
         ancestors = sampler()
-        # In the nearest-first chain, a slurmstepd and the entries nearer than it
-        # belong to the recorder's own step only when its job id is provably ours;
-        # a foreign or unidentifiable slurmstepd stays eligible to block.
-        cut = None
+        # Only the nearest slurmstepd ancestor can be the recorder's own step
+        # daemon. Exclude it and the entries nearer than it (its descendants on
+        # the launch chain) only when its job id is provably ours; a foreign or
+        # unidentifiable slurmstepd, and everything above it, stays eligible.
         for index, entry in enumerate(ancestors):
             if entry["comm"] != "slurmstepd":
                 continue
             if not own_job_read:
                 own_job = own_slurm_job_id()
                 own_job_read = True
-            entry_job = entry.get("slurm_job_id")
-            if own_job and entry_job and str(entry_job) == str(own_job):
-                cut = index
-                break
-        if cut is not None:
-            foreign_nearer = [entry for entry in ancestors[:cut]
-                              if entry["comm"] == "slurmstepd"
-                              and str(entry.get("slurm_job_id")) != str(own_job)]
-            ancestors = foreign_nearer + ancestors[cut + 1:]
+            if _same_job(entry.get("slurm_job_id"), own_job):
+                ancestors = ancestors[index + 1:]
+            break
         workers = [entry for entry in ancestors
                    if entry["affinity"] and entry["affinity"] & domains
                    and (entry["cpu_fraction"] or 0.0) >= OBSERVER_BUSY_FRACTION]
