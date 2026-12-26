@@ -1023,7 +1023,7 @@ def build_read_pinned_cmd(spec: JobSpec, path: str) -> list[str]:
     return build_read_file_cmd(spec, path)
 
 
-_SBATCH_DIRECTIVE_RE = re.compile(r"^#SBATCH(?:[ \t]+(.*))?$")
+_SBATCH_DIRECTIVE_RE = re.compile(r"^#(?:SBATCH|SLURM)[ \t]*(.*)$")
 _SBATCH_BOOL_SHORT_FLAGS = frozenset("HOQsvVhW")
 
 
@@ -1042,10 +1042,10 @@ def _is_dependency_sbatch_arg(arg: str) -> bool:
 
 
 def find_script_dependency_directive(text: str, *, script_path: str = "<script>") -> tuple[int, str] | None:
-    """Inspect a batch script's leading ``#SBATCH`` lines for dependency directives.
+    """Inspect a batch script's leading ``#SBATCH``/``#SLURM`` lines for dependency directives.
 
     Follows Slurm's ``sbatch`` scanning rule (stops at the first non-blank,
-    non-comment line). Fails closed on unparseable ``#SBATCH`` quoting.
+    non-comment line). Fails closed on unparseable directive quoting.
     Returns ``(lineno, stripped_line)`` if a dependency directive is found, else ``None``.
     """
     for lineno, raw_line in enumerate(text.splitlines(), 1):
