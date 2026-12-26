@@ -20,12 +20,12 @@
 # reads; a test fails if the two differ. Edit this one and copy it over.
 #
 # State: colmat 0.35.0 (v0.35.0, colmat-rs#392), the releases of
-# 2026-10-30, tenferro-rs 0.15.1 (v0.15.1, tenferro-rs#3255), tensor4all-rs main, whose own git
-# dependency stays on tenferro v0.8.0, and tcontract-rs main (untagged, at the canonical ZQCBench
-# seed manifest, L2 diagnostic controls, boundary protocol b1, and the ZQCBench routine-vs-heavy
-# tier/corpus update). Every declared tag and crates.io source commit is checked with
-# `python -m campaign_toolkit.stack --remote`;
-# tcontract-rs main has no remote tag.
+# 2026-10-30, tlinalg-rs main at 68d84a80 (untagged, three commits past v0.17.0), tenferro-rs 0.15.1
+# (v0.15.1, tenferro-rs#3255), tensor4all-rs main, whose own git dependency stays on tenferro v0.8.0,
+# and tcontract-rs main (untagged, at the canonical ZQCBench seed manifest, L2 diagnostic controls,
+# boundary protocol b1, and the ZQCBench routine-vs-heavy tier/corpus update). Every declared tag
+# and crates.io source commit is checked with `python -m campaign_toolkit.stack --remote`;
+# tlinalg-rs and tcontract-rs main have no remote tag.
 schema_version: 1
 
 libraries:
@@ -46,9 +46,10 @@ libraries:
   tlinalg:
     repo: https://github.com/tensor4all/tlinalg-rs
     crate: tlinalg
-    version: "0.8.0"
-    tag: v0.8.0
-    commit: 53d1f0d9f44378596c4f2bce932e45cc961b0d78
+    version: null
+    tag: null
+    commit: 68d84a80f7aad8f35bf326b7b29e79b778db2a58
+    note: "tlinalg-rs main at 68d84a80, three commits past v0.17.0 (merge of #153, stop publishing tlinalg-blas); untagged, and the crates.io tlinalg 0.17.0 release was published from 35e2fa0 (v0.17.0), so no tag or version is claimed here. Previous entry was 53d1f0d9 (v0.8.0)."
   tcontract:
     repo: https://github.com/tensor4all/tcontract-rs
     crate: tcontract
