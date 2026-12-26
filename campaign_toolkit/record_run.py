@@ -279,6 +279,79 @@ def proc_cpu_seconds(pid):
         return None
 
 
+_SLURM_CGROUP_JOB = re.compile(r"(?:^|[/_.-])job[_-]?(\d+)(?=$|[/_.-])", re.MULTILINE)
+_AMBIGUOUS = object()
+
+
+def _valid_job_id(value):
+    """A Slurm job id is a non-empty string of digits; anything else is no id."""
+    value = (value or "").strip()
+    return value if value.isdigit() else None
+
+
+def _same_job(left, right):
+    """Whether two job ids are both valid and equal (an absent id never matches)."""
+    left = _valid_job_id(left)
+    return left is not None and left == _valid_job_id(right)
+
+
+def _proc_environ_value(pid, name):
+    """One variable from `/proc/<pid>/environ`, or None when it cannot be read."""
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    prefix = name.encode() + b"="
+    for item in raw.split(b"\0"):
+        if item.startswith(prefix):
+            value = item[len(prefix):].decode(errors="replace").strip()
+            return value or None
+    return None
+
+
+def _proc_cgroup_job_id(pid):
+    """The Slurm job id named by `/proc/<pid>/cgroup`.
+
+    Returns None when no job id is present and `_AMBIGUOUS` when the cgroup names
+    more than one distinct job, so callers cannot mistake ambiguity for absence.
+    """
+    try:
+        text = pathlib.Path(f"/proc/{pid}/cgroup").read_text()
+    except OSError:
+        return None
+    jobs = set(_SLURM_CGROUP_JOB.findall(text))
+    if len(jobs) > 1:
+        return _AMBIGUOUS
+    return jobs.pop() if jobs else None
+
+
+def proc_slurm_job_id(pid):
+    """The Slurm job id `pid` belongs to, from its environment or cgroup, or None.
+
+    Both readable sources must agree; a process with no job id, an invalid id,
+    an ambiguous cgroup, or conflicting environment and cgroup ids cannot be
+    shown to belong to a job.
+    """
+    env_raw = _proc_environ_value(pid, "SLURM_JOB_ID")
+    env_job = _valid_job_id(env_raw) if env_raw is not None else None
+    if env_raw is not None and env_job is None:
+        return None
+    cgroup_job = _proc_cgroup_job_id(pid)
+    if cgroup_job is _AMBIGUOUS:
+        return None
+    cgroup_job = _valid_job_id(cgroup_job) if cgroup_job is not None else None
+    ids = {value for value in (env_job, cgroup_job) if value}
+    return ids.pop() if len(ids) == 1 else None
+
+
+def own_slurm_job_id():
+    """The recorder's own Slurm job id, from `SLURM_JOB_ID` or its cgroup."""
+    env_job = _valid_job_id(os.environ.get("SLURM_JOB_ID"))
+    if env_job:
+        return env_job
+    return _valid_job_id(proc_slurm_job_id(os.getpid()))
+
+
 def ancestor_pids(pid=None):
     """This process and its ancestors, nearest first."""
     out = []
@@ -312,8 +385,9 @@ def ancestor_processes(pid=None, seconds=OBSERVER_SAMPLE_SECONDS, sleep=time.sle
         rate = None
         if before[p] is not None and after is not None and seconds:
             rate = max(0.0, after - before[p]) / seconds
-        out.append({"pid": p, "comm": _proc_field(p, "Name:") or "?",
-                    "affinity": proc_affinity(p), "cpu_fraction": rate})
+        comm = _proc_field(p, "Name:") or "?"
+        out.append({"pid": p, "comm": comm, "affinity": proc_affinity(p), "cpu_fraction": rate,
+                    "slurm_job_id": proc_slurm_job_id(p) if comm == "slurmstepd" else None})
     return out
 
 
@@ -384,11 +458,27 @@ def require_quiet_ancestors(cpu_sets, *, sampler=None, clock=time.monotonic, sle
     free_cpus = observer_cpus(cpu_sets)
     record = {"sample_count": 0, "last_busy_sample": None}
     started = clock()
+    own_job = None
+    own_job_read = False
     for offset in range(0, OBSERVER_RETRY_LIMIT_SECONDS + 1, OBSERVER_RETRY_SECONDS):
         delay = started + offset - clock()
         if delay > 0:
             sleep(delay)
-        workers = [entry for entry in sampler()
+        ancestors = sampler()
+        # Only the nearest slurmstepd ancestor can be the recorder's own step
+        # daemon. Exclude it and the entries nearer than it (its descendants on
+        # the launch chain) only when its job id is provably ours; a foreign or
+        # unidentifiable slurmstepd, and everything above it, stays eligible.
+        for index, entry in enumerate(ancestors):
+            if entry["comm"] != "slurmstepd":
+                continue
+            if not own_job_read:
+                own_job = own_slurm_job_id()
+                own_job_read = True
+            if _same_job(entry.get("slurm_job_id"), own_job):
+                ancestors = ancestors[index + 1:]
+            break
+        workers = [entry for entry in ancestors
                    if entry["affinity"] and entry["affinity"] & domains
                    and (entry["cpu_fraction"] or 0.0) >= OBSERVER_BUSY_FRACTION]
         record["sample_count"] += 1

@@ -143,7 +143,7 @@ class FixtureCampaignTest(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, stdout='all comparisons within tolerance', stderr='')
 
         waits = []
-        sampler = mock.Mock(side_effect=[[{'pid': 42, 'comm': 'slurmstepd', 'affinity': {0},
+        sampler = mock.Mock(side_effect=[[{'pid': 42, 'comm': 'worker', 'affinity': {0},
                                            'cpu_fraction': 0.02}], []])
         check_ancestors = record_run.require_quiet_ancestors
         with (mock.patch.object(record_run, 'require_quiet_ancestors', side_effect=lambda cpu_sets:
@@ -1826,13 +1826,13 @@ exit 74
                 mock.patch.object(record_run.os, 'sched_getaffinity', create=True,
                                   return_value={0, 1, 2, 3, 12, 13, 14, 15}))
         with topo[0], topo[1], topo[2]:
-            busy = {'pid': 4242, 'comm': 'slurmstepd', 'affinity': set(range(24)), 'cpu_fraction': 0.02}
+            busy = {'pid': 4242, 'comm': 'worker', 'affinity': set(range(24)), 'cpu_fraction': 0.02}
             waits = []
             sampler = mock.Mock(return_value=[busy])
             with self.assertRaisesRegex(SystemExit, 'observing side still overlaps') as refusal:
                 record_run.require_quiet_ancestors({'1': '4'}, sampler=sampler,
                                                    clock=lambda: sum(waits), sleep=waits.append)
-            self.assertIn('slurmstepd', str(refusal.exception))
+            self.assertIn('(worker)', str(refusal.exception))
             self.assertEqual(waits, [5] * 12)
             self.assertEqual(sampler.call_count, 13)
 
@@ -1845,6 +1845,137 @@ exit 74
                 self.assertEqual(waits, [5])
                 self.assertEqual(sampler.call_count, 2)
             record_run.ancestor_processes.assert_not_called()
+
+    def test_own_slurm_step_is_not_a_competing_observer(self):
+        step = {'pid': 42, 'comm': 'slurmstepd', 'affinity': {4}, 'cpu_fraction': 0.02,
+                'slurm_job_id': '12345'}
+        child = dict(step, pid=43, comm='job-shell')
+        competitor = dict(step, pid=41, comm='worker')
+        waits = []
+
+        def check(entries):
+            return record_run.require_quiet_ancestors(
+                {'1': '4'}, sampler=lambda: entries, clock=lambda: sum(waits), sleep=waits.append)
+
+        with (mock.patch.object(record_run, 'l3_domain', return_value={4}),
+              mock.patch.object(record_run, 'observer_cpus', return_value={0}),
+              mock.patch.dict(os.environ, {'SLURM_JOB_ID': '12345'})):
+            for entries in ([step], [child, step]):
+                self.assertEqual(check(entries), {'sample_count': 1, 'last_busy_sample': None})
+            self.assertEqual(waits, [])
+            with self.assertRaisesRegex(SystemExit, r'pid 41 \(worker\)') as refusal:
+                check([child, step, competitor])
+            self.assertNotIn('slurmstepd', str(refusal.exception))
+            self.assertNotIn('job-shell', str(refusal.exception))
+
+        # An absent, empty or non-numeric own id never matches an unidentifiable daemon.
+        for own in ('', None, 'abc'):
+            with (mock.patch.object(record_run, 'own_slurm_job_id', return_value=own),
+                  mock.patch.object(record_run, 'l3_domain', return_value={4}),
+                  mock.patch.object(record_run, 'observer_cpus', return_value={0})):
+                for job_id in ('', None):
+                    with self.subTest(own=own, job_id=job_id):
+                        waits.clear()
+                        daemon = {'pid': 42, 'comm': 'slurmstepd', 'affinity': {4},
+                                  'cpu_fraction': 0.02, 'slurm_job_id': job_id}
+                        with self.assertRaisesRegex(SystemExit, 'observing side still overlaps'):
+                            check([daemon])
+
+    def test_foreign_slurm_step_remains_eligible_to_block(self):
+        waits = []
+
+        def check(entries):
+            return record_run.require_quiet_ancestors(
+                {'1': '4'}, sampler=lambda: entries, clock=lambda: sum(waits), sleep=waits.append)
+
+        with (mock.patch.object(record_run, 'l3_domain', return_value={4}),
+              mock.patch.object(record_run, 'observer_cpus', return_value={0}),
+              mock.patch.dict(os.environ, {'SLURM_JOB_ID': '12345'})):
+            for job_id in ('99999', None):
+                with self.subTest(job_id=job_id):
+                    foreign = {'pid': 42, 'comm': 'slurmstepd', 'affinity': {4},
+                               'cpu_fraction': 0.02, 'slurm_job_id': job_id}
+                    with self.assertRaisesRegex(SystemExit, r'pid 42 \(slurmstepd\)') as refusal:
+                        check([foreign])
+                    self.assertIn('slurmstepd', str(refusal.exception))
+                    self.assertEqual(waits, [5] * 12)
+                    waits.clear()
+
+    def test_nearest_slurm_step_decides_the_ancestor_boundary(self):
+        def step(pid, job_id):
+            return {'pid': pid, 'comm': 'slurmstepd', 'affinity': {4},
+                    'cpu_fraction': 0.02, 'slurm_job_id': job_id}
+
+        shell = {'pid': 43, 'comm': 'job-shell', 'affinity': {4}, 'cpu_fraction': 0.02,
+                 'slurm_job_id': None}
+        own = step(42, '12345')
+        foreign = step(41, '99999')
+        quiet_foreign = dict(foreign, cpu_fraction=0.0)
+        waits = []
+
+        def check(entries):
+            return record_run.require_quiet_ancestors(
+                {'1': '4'}, sampler=lambda: entries, clock=lambda: sum(waits), sleep=waits.append)
+
+        with (mock.patch.object(record_run, 'l3_domain', return_value={4}),
+              mock.patch.object(record_run, 'observer_cpus', return_value={0}),
+              mock.patch.dict(os.environ, {'SLURM_JOB_ID': '12345'})):
+            # Own daemon skips itself and nearer descendants; a busy ancestor above still blocks.
+            worker = dict(shell, pid=40, comm='worker')
+            with self.assertRaisesRegex(SystemExit, r'pid 40 \(worker\)') as refusal:
+                check([shell, own, worker])
+            self.assertNotIn('job-shell', str(refusal.exception))
+            self.assertNotIn('slurmstepd', str(refusal.exception))
+            waits.clear()
+            # A nearer foreign daemon is not skipped; an own daemon above it cannot hide it.
+            with self.assertRaisesRegex(SystemExit, r'pid 41 \(slurmstepd\)'):
+                check([shell, foreign, own])
+            waits.clear()
+            # A quiet foreign daemon still stops the walk: the busy own daemon above stays eligible.
+            with self.assertRaisesRegex(SystemExit, r'pid 42 \(slurmstepd\)'):
+                check([quiet_foreign, own])
+            waits.clear()
+
+    def test_proc_job_identity_requires_agreement_and_finds_late_environ_entry(self):
+        def job_id(environ, cgroup, pid=42):
+            class FakePath:
+                def __init__(self, path):
+                    self.path = str(path)
+
+                def read_bytes(self):
+                    if self.path == f'/proc/{pid}/environ':
+                        return environ
+                    raise FileNotFoundError(self.path)
+
+                def read_text(self):
+                    if self.path == f'/proc/{pid}/cgroup':
+                        return cgroup
+                    raise FileNotFoundError(self.path)
+
+            with mock.patch.object(record_run.pathlib, 'Path', FakePath):
+                return record_run.proc_slurm_job_id(pid)
+
+        # SLURM_JOB_ID is not the first entry in /proc/<pid>/environ.
+        self.assertEqual(job_id(b'HOME=/home/user\0SLURM_JOB_ID=12345\0PATH=/bin\0',
+                                '0::/slurm/uid_1/job_12345/step_0\n'), '12345')
+        # Two distinct job ids in the cgroup are ambiguous, not absent: fail closed.
+        self.assertIsNone(job_id(b'SLURM_JOB_ID=12345\0',
+                                 '0::/slurm/job_12345/step_0\n1::/slurm/job_99999/step_0\n'))
+        # A conflicting environment and cgroup do not identify a job.
+        self.assertIsNone(job_id(b'SLURM_JOB_ID=12345\0', '0::/slurm/job_99999/step_0\n'))
+
+    def test_own_slurm_job_id_rejects_non_numeric_ids(self):
+        with (mock.patch.dict(os.environ, {'SLURM_JOB_ID': 'abc'}),
+              mock.patch.object(record_run, 'proc_slurm_job_id', return_value=None)):
+            self.assertIsNone(record_run.own_slurm_job_id())
+        with mock.patch.dict(os.environ, {'SLURM_JOB_ID': ' 12345 '}):
+            self.assertEqual(record_run.own_slurm_job_id(), '12345')
+        with (mock.patch.dict(os.environ, {'SLURM_JOB_ID': ''}),
+              mock.patch.object(record_run, 'proc_slurm_job_id', return_value='67890')):
+            self.assertEqual(record_run.own_slurm_job_id(), '67890')
+        with (mock.patch.dict(os.environ, {'SLURM_JOB_ID': ''}),
+              mock.patch.object(record_run, 'proc_slurm_job_id', return_value='abc')):
+            self.assertIsNone(record_run.own_slurm_job_id())
 
     def test_ancestor_sampling_reaches_final_attempt_after_deadline(self):
         busy = {'pid': 4242, 'comm': 'worker', 'affinity': {4}, 'cpu_fraction': 0.02}
