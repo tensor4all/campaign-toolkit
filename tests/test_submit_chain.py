@@ -1,8 +1,10 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,7 +12,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from campaign_toolkit import record_run, submit, submit_chain
+from campaign_toolkit import campaign, descriptor, frequency, observer_audit, record_run, submit, submit_chain
+from tests.frequency_fixture import patch_frequency
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -231,3 +234,111 @@ class SubmitChainTests(unittest.TestCase):
         sigkill_receipts = [p for m, p in receipts if m == 'sigkill']
         self.assertEqual(len(sigkill_receipts), 3)
         self.assertTrue(all(not p.exists() for p in sigkill_receipts))
+
+    def test_real_pinned_sh_exit_75_reaches_chain_worker(self):
+        # Run the real recorder and real pinned.sh: the post-run idle check fails on the
+        # timing attempt, pinned.sh exits 75, and the chain worker records a measured discard.
+        patch_frequency(self)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'campaign'
+        shutil.copytree(REPO_ROOT / 'tests/fixture', root)
+        checkout = root / 'extern/fixture-rs'
+        checkout.mkdir(parents=True)
+
+        def git(cwd, *args):
+            env = dict(os.environ, GIT_AUTHOR_NAME='fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                       GIT_COMMITTER_NAME='fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+            return subprocess.run(['git', *args], cwd=cwd, env=env, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        git(checkout, 'init', '-q')
+        (checkout / 'README').write_text('fixture\n')
+        git(checkout, 'add', 'README')
+        git(checkout, 'commit', '-q', '-m', 'fixture')
+        rev = git(checkout, 'rev-parse', 'HEAD')
+        suite_path = root / 'benchmarks/suites/fixture-kernels.yaml'
+        sha = hashlib.sha256(suite_path.read_bytes()).hexdigest()
+        for path in root.rglob('*'):
+            if path.suffix in ('.yaml', '.rev'):
+                path.write_text(path.read_text().replace('@COMMIT@', rev).replace('@SUITE_SHA@', sha))
+        previous_descriptor = descriptor._current
+        self.addCleanup(setattr, descriptor, '_current', previous_descriptor)
+        descriptor.set_root(root)
+        original = campaign.load(root / 'data/results/fixture-cpu/fixture-kernels/20260101T000000Z/run.yaml')
+
+        scripts = checkout / 'benchmarks/scripts'
+        scripts.mkdir(parents=True)
+        shutil.copyfile(REPO_ROOT / 'benchmarks/scripts/pinned.sh', scripts / 'pinned.sh')
+        (scripts / 'pinned.sh').chmod(0o755)
+        checks = root / 'idle-checks'
+        (scripts / 'idle_cpus.py').write_text(
+            'import pathlib\n'
+            f'p = pathlib.Path({str(checks)!r})\n'
+            'n = int(p.read_text()) + 1 if p.exists() else 1\n'
+            'p.write_text(str(n))\n'
+            'raise SystemExit(1 if n >= 4 else 0)\n'
+        )
+        binary = root / 'fixturebench'
+        binary.write_text(
+            '#!/bin/sh\n'
+            'family=mul\n'
+            'while [ $# -gt 0 ]; do\n'
+            '    case "$1" in\n'
+            '        --family) family=$2; shift 2 ;;\n'
+            '        *) shift ;;\n'
+            '    esac\n'
+            'done\n'
+            'printf "%s: all comparisons within tolerance\\n" "$family"\n'
+        )
+        binary.chmod(0o755)
+        bin_dir = root / 'bin'
+        bin_dir.mkdir()
+        taskset = bin_dir / 'taskset'
+        taskset.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
+        taskset.chmod(0o755)
+
+        sysfs = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'sysfs'
+        for cpu in range(8):
+            cpufreq = sysfs / f'sys/devices/system/cpu/cpu{cpu}/cpufreq'
+            cpufreq.mkdir(parents=True)
+            (cpufreq / 'scaling_cur_freq').write_text(str(3_000_000 - cpu * 1000))
+        pin = {'FIXTURE_REV': rev, 'FIXTURE_DIRTY': 'false', 'FIXTURE_DIR': str(checkout),
+               'BUILD_FEATURES': '', 'BIN_DIR': str(root)}
+        for patcher in (
+            patch.object(record_run, 'ancestor_processes', return_value=[]),
+            patch.object(record_run, 'l3_domain', return_value={0}),
+            patch.object(record_run, 'host_info', return_value=original['host']),
+            patch.object(frequency, 'SYSFS_ROOT', str(sysfs)),
+            patch.object(record_run, 'build', return_value=pin),
+            patch.object(record_run, 'boost_state', return_value={}),
+            patch.object(observer_audit, 'offenders', return_value=([], [], 0)),
+            patch.object(record_run.os, 'sched_getaffinity', create=True, return_value={8}),
+            patch.object(record_run, 'git', side_effect=lambda path, *args:
+                         original['library']['commit'] if args[0] == 'rev-parse' else ''),
+            patch.object(record_run, 'vendor_identity', return_value={'vendor.name': 'openblas'}),
+            patch.object(descriptor, 'run_module', return_value=subprocess.CompletedProcess([], 0, '', '')),
+        ):
+            self.enterContext(patcher)
+        pinned_returns = []
+        run_pinned = frequency.run_pinned
+
+        def capture(args, **kwargs):
+            result = run_pinned(args, **kwargs)
+            if 'run' in args:
+                pinned_returns.append(result.returncode)
+            return result
+
+        self.enterContext(patch.object(frequency, 'run_pinned', side_effect=capture))
+        receipt = root / 'receipt.json'
+        env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
+                   PINNED_WAIT='0', PINNED_RETRIES='1', SLURM_JOB_ID='501')
+        argv = ['fixture-cpu', 'fixture-kernels', '--label', 'selected', '--allow-local-commits',
+                '--no-publish', '--cells', 'small/mul/4/f64/-/1']
+        with patch.dict(os.environ, env, clear=True), self.assertRaises(SystemExit) as caught:
+            submit_chain._worker(str(receipt), argv)
+        message = str(caught.exception.code)
+        self.assertEqual(pinned_returns, [75])
+        self.assertIn('ERROR: run refused (exit 75)', message)
+        self.assertIn('pinned.sh: cpus 0 busy after run (attempt 1); discarding it', message)
+        self.assertIn('pinned.sh: no valid run on cpus 0', message)
+        self.assertEqual(json.loads(receipt.read_text()),
+                         {'job': '501', 'row': False, 'measured': True})

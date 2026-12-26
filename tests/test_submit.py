@@ -207,6 +207,10 @@ class SubmitDryRunTest(unittest.TestCase):
         directives = (
             "#SBATCH --dependency=afterany:141",
             "#SBATCH --dependency afterok:141",
+            "#SBATCH--dependency=afterok:141",
+            "#SLURM --dependency=afterany:141",
+            "#SLURM --dependency afterany:141",
+            "#SLURM--dependency=afterok:141",
             "#SBATCH --dep=afterany:141",
             "#SBATCH -d afterany:141",
             "#SBATCH -dafterok:141",
