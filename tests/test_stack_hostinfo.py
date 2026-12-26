@@ -356,7 +356,7 @@ class StackFilesTest(unittest.TestCase):
         self.assertEqual(commits["colmat"], "7b9ad9af145a9ee61eff22def10fdc9453562398")
         self.assertEqual(libs["colmat"]["version"], "0.35.0")
         self.assertEqual(libs["colmat"]["tag"], "v0.35.0")
-        self.assertTrue(commits["tlinalg"].startswith("53d1f0d"))
+        self.assertTrue(commits["tlinalg"].startswith("68d84a80"))
         self.assertTrue(commits["tcontract"].startswith("56abe0d7"))
         self.assertIsNone(libs["tcontract"]["version"])
         self.assertIsNone(libs["tcontract"]["tag"])
@@ -402,17 +402,17 @@ class StackRemoteTest(unittest.TestCase):
         self.assertEqual(stackmod.remote_problems(self.stack, self.tags(), self.crates()), [])
 
     def test_a_missing_or_moved_tag_is_named(self):
-        lib = self.libs["tlinalg"]
+        lib = self.libs["colmat"]
         missing = stackmod.remote_problems(self.stack, self.tags({(lib["repo"], lib["tag"]): None}), self.crates())
-        self.assertEqual(missing, [f"tlinalg: tag {lib['tag']} not found on {lib['repo']}"])
+        self.assertEqual(missing, [f"colmat: tag {lib['tag']} not found on {lib['repo']}"])
         moved = stackmod.remote_problems(self.stack, self.tags({(lib["repo"], lib["tag"]): "2" * 40}), self.crates())
-        self.assertIn(f"tlinalg: tag {lib['tag']} is {'2' * 40}", moved[0])
+        self.assertIn(f"colmat: tag {lib['tag']} is {'2' * 40}", moved[0])
 
     def test_an_unpublished_or_foreign_crate_version_is_named(self):
-        lib = self.libs["tlinalg"]
+        lib = self.libs["colmat"]
         key = (lib["crate"], lib["version"])
         absent = stackmod.remote_problems(self.stack, self.tags(), self.crates({key: (False, None)}))
-        self.assertEqual(absent, [f"tlinalg: {lib['crate']} {lib['version']} is not on crates.io"])
+        self.assertEqual(absent, [f"colmat: {lib['crate']} {lib['version']} is not on crates.io"])
         foreign = stackmod.remote_problems(self.stack, self.tags(), self.crates({key: (True, "3" * 40)}))
         self.assertIn("was published from " + "3" * 40, foreign[0])
         unrecorded = stackmod.remote_problems(self.stack, self.tags(), self.crates({key: (True, None)}))
