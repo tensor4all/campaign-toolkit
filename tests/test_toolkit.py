@@ -1847,7 +1847,8 @@ exit 74
             record_run.ancestor_processes.assert_not_called()
 
     def test_own_slurm_step_is_not_a_competing_observer(self):
-        step = {'pid': 42, 'comm': 'slurmstepd', 'affinity': {4}, 'cpu_fraction': 0.02}
+        step = {'pid': 42, 'comm': 'slurmstepd', 'affinity': {4}, 'cpu_fraction': 0.02,
+                'slurm_job_id': '12345'}
         child = dict(step, pid=43, comm='job-shell')
         competitor = dict(step, pid=41, comm='worker')
         waits = []
@@ -1857,7 +1858,8 @@ exit 74
                 {'1': '4'}, sampler=lambda: entries, clock=lambda: sum(waits), sleep=waits.append)
 
         with (mock.patch.object(record_run, 'l3_domain', return_value={4}),
-              mock.patch.object(record_run, 'observer_cpus', return_value={0})):
+              mock.patch.object(record_run, 'observer_cpus', return_value={0}),
+              mock.patch.dict(os.environ, {'SLURM_JOB_ID': '12345'})):
             for entries in ([step], [child, step]):
                 self.assertEqual(check(entries), {'sample_count': 1, 'last_busy_sample': None})
             self.assertEqual(waits, [])
@@ -1865,6 +1867,26 @@ exit 74
                 check([child, step, competitor])
             self.assertNotIn('slurmstepd', str(refusal.exception))
             self.assertNotIn('job-shell', str(refusal.exception))
+
+    def test_foreign_slurm_step_remains_eligible_to_block(self):
+        waits = []
+
+        def check(entries):
+            return record_run.require_quiet_ancestors(
+                {'1': '4'}, sampler=lambda: entries, clock=lambda: sum(waits), sleep=waits.append)
+
+        with (mock.patch.object(record_run, 'l3_domain', return_value={4}),
+              mock.patch.object(record_run, 'observer_cpus', return_value={0}),
+              mock.patch.dict(os.environ, {'SLURM_JOB_ID': '12345'})):
+            for job_id in ('99999', None):
+                with self.subTest(job_id=job_id):
+                    foreign = {'pid': 42, 'comm': 'slurmstepd', 'affinity': {4},
+                               'cpu_fraction': 0.02, 'slurm_job_id': job_id}
+                    with self.assertRaisesRegex(SystemExit, r'pid 42 \(slurmstepd\)') as refusal:
+                        check([foreign])
+                    self.assertIn('slurmstepd', str(refusal.exception))
+                    self.assertEqual(waits, [5] * 12)
+                    waits.clear()
 
     def test_ancestor_sampling_reaches_final_attempt_after_deadline(self):
         busy = {'pid': 4242, 'comm': 'worker', 'affinity': {4}, 'cpu_fraction': 0.02}

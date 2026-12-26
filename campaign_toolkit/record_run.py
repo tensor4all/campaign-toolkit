@@ -279,6 +279,52 @@ def proc_cpu_seconds(pid):
         return None
 
 
+_SLURM_CGROUP_JOB = re.compile(r"(?:^|[/_.-])job[_-]?(\d+)(?=$|[/_.-])")
+
+
+def _proc_environ_value(pid, name):
+    """One variable from `/proc/<pid>/environ`, or None when it cannot be read."""
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return None
+    prefix = name.encode() + b"="
+    for item in raw.split(b"\0"):
+        if item.startswith(prefix):
+            value = item[len(prefix):].decode(errors="replace").strip()
+            return value or None
+    return None
+
+
+def _proc_cgroup_job_id(pid):
+    """The Slurm job id named by `/proc/<pid>/cgroup`, or None when absent or ambiguous."""
+    try:
+        text = pathlib.Path(f"/proc/{pid}/cgroup").read_text()
+    except OSError:
+        return None
+    jobs = set(_SLURM_CGROUP_JOB.findall(text))
+    return jobs.pop() if len(jobs) == 1 else None
+
+
+def proc_slurm_job_id(pid):
+    """The Slurm job id `pid` belongs to, from its environment or cgroup, or None.
+
+    Both readable sources must agree; a process with no job id, or conflicting
+    environment and cgroup ids, cannot be shown to belong to a job.
+    """
+    ids = {value for value in (_proc_environ_value(pid, "SLURM_JOB_ID"),
+                               _proc_cgroup_job_id(pid)) if value}
+    return ids.pop() if len(ids) == 1 else None
+
+
+def own_slurm_job_id():
+    """The recorder's own Slurm job id, from `SLURM_JOB_ID` or its cgroup."""
+    env_job = os.environ.get("SLURM_JOB_ID", "").strip()
+    if env_job:
+        return env_job
+    return proc_slurm_job_id(os.getpid())
+
+
 def ancestor_pids(pid=None):
     """This process and its ancestors, nearest first."""
     out = []
@@ -312,8 +358,9 @@ def ancestor_processes(pid=None, seconds=OBSERVER_SAMPLE_SECONDS, sleep=time.sle
         rate = None
         if before[p] is not None and after is not None and seconds:
             rate = max(0.0, after - before[p]) / seconds
-        out.append({"pid": p, "comm": _proc_field(p, "Name:") or "?",
-                    "affinity": proc_affinity(p), "cpu_fraction": rate})
+        comm = _proc_field(p, "Name:") or "?"
+        out.append({"pid": p, "comm": comm, "affinity": proc_affinity(p), "cpu_fraction": rate,
+                    "slurm_job_id": proc_slurm_job_id(p) if comm == "slurmstepd" else None})
     return out
 
 
@@ -384,17 +431,32 @@ def require_quiet_ancestors(cpu_sets, *, sampler=None, clock=time.monotonic, sle
     free_cpus = observer_cpus(cpu_sets)
     record = {"sample_count": 0, "last_busy_sample": None}
     started = clock()
+    own_job = None
+    own_job_read = False
     for offset in range(0, OBSERVER_RETRY_LIMIT_SECONDS + 1, OBSERVER_RETRY_SECONDS):
         delay = started + offset - clock()
         if delay > 0:
             sleep(delay)
         ancestors = sampler()
-        # In the nearest-first chain, the first slurmstepd and everything below it
-        # belong to this job step, not to the observing side that launched it.
+        # In the nearest-first chain, a slurmstepd and the entries nearer than it
+        # belong to the recorder's own step only when its job id is provably ours;
+        # a foreign or unidentifiable slurmstepd stays eligible to block.
+        cut = None
         for index, entry in enumerate(ancestors):
-            if entry["comm"] == "slurmstepd":
-                ancestors = ancestors[index + 1:]
+            if entry["comm"] != "slurmstepd":
+                continue
+            if not own_job_read:
+                own_job = own_slurm_job_id()
+                own_job_read = True
+            entry_job = entry.get("slurm_job_id")
+            if own_job and entry_job and str(entry_job) == str(own_job):
+                cut = index
                 break
+        if cut is not None:
+            foreign_nearer = [entry for entry in ancestors[:cut]
+                              if entry["comm"] == "slurmstepd"
+                              and str(entry.get("slurm_job_id")) != str(own_job)]
+            ancestors = foreign_nearer + ancestors[cut + 1:]
         workers = [entry for entry in ancestors
                    if entry["affinity"] and entry["affinity"] & domains
                    and (entry["cpu_fraction"] or 0.0) >= OBSERVER_BUSY_FRACTION]
