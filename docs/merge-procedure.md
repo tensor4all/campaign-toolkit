@@ -44,7 +44,13 @@ checks all of it:
 1. **The agent is pinned off the measured domain.** The recorder samples the ancestor chain and
    refuses any process that still owns a measured CPU and was using at least 1% of a core, naming
    the pid, the comm, the affinity and the rate, and printing the `taskset -pc <free> <pid>` that
-   fixes it. Do it before anything else, and again after a restart.
+   fixes it. The nearest `slurmstepd` ancestor, and the launch-chain entries nearer than it, are
+   excluded only when the job-id/cgroup ownership check proves that step belongs to the recorder's
+   own Slurm job: the step's readable `SLURM_JOB_ID` and cgroup job id must agree on one valid job
+   id (a single readable source is enough when the other yields no id). A foreign step, a
+   disagreement between environment and cgroup, an ambiguous cgroup, an invalid `SLURM_JOB_ID`, or
+   no readable id leaves the step in the check, so a busy one still stops the run. Do it before
+   anything else, and again after a restart.
 2. **The measured sets come from the suite**, not from memory.
 3. **Nothing else is running.** The idle guard checks the whole domain before and after every cell;
    a rejected attempt is archived, but a rejection costs a rebuild and a retry.
