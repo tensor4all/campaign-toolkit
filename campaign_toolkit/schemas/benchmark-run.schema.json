@@ -1211,6 +1211,15 @@
                 },
                 "minItems": 1
               },
+              "threads": {
+                "description": "The population's own thread budgets when the declaration scopes them to it.",
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "minItems": 1
+              },
               "skipped": {
                 "description": "`family/shape` pairs the harness reported as not applicable to that family. Recorded, not inferred: a family the provider rejects is coverage the run did not have.",
                 "type": "array",

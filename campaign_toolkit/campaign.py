@@ -78,13 +78,28 @@ def threads_for(suite: dict, profile: "str | None") -> list:
 
     `threads` is the grid every profile measures; `profile_threads` replaces it for a profile it
     names, so a row only one machine has (evo2's 16T, one thread per physical core) is declared
-    for that machine without moving the rows the other profiles publish.
+    for that machine without moving the rows the other profiles publish. A population may narrow
+    the grid further for itself with its own `threads`; the suite-wide list is their union.
     """
     spec = run_spec(suite)
-    return list(spec.get("profile_threads", {}).get(profile, spec["threads"]))
+    base = list(spec.get("profile_threads", {}).get(profile, spec["threads"]))
+    extra = ([int(t) for pop in populations(suite, profile=profile)
+              for t in pop.get("threads", [])] if "family_groups" in suite else [])
+    if extra:
+        return sorted(set(int(t) for t in base) | set(extra))
+    return base
 
 
-def populations(suite: dict, vendor: "str | None" = None) -> list:
+def population_threads(suite: dict, profile: "str | None", population: dict) -> list:
+    """The thread budgets one declared population measures on `profile`."""
+    if population.get("threads"):
+        return [int(t) for t in population["threads"]]
+    spec = run_spec(suite)
+    return [int(t) for t in spec.get("profile_threads", {}).get(profile, spec["threads"])]
+
+
+def populations(suite: dict, vendor: "str | None" = None,
+                profile: "str | None" = None) -> list:
     """The declared populations with their family groups expanded.
 
     The expansion is the definition of what the suite covers, so every entry point
@@ -96,6 +111,9 @@ def populations(suite: dict, vendor: "str | None" = None) -> list:
     that arm is then declared, and so expected to cover, only those families (a population left
     with none is dropped). Every other arm keeps the full set. The narrowing is part of the
     declaration, so coverage, validation and the recorder all read it through here.
+
+    A population may name the `profiles` it belongs to and its own `threads`; both are carried
+    into the expanded declaration only for the profile being resolved.
     """
     groups = suite["family_groups"]
     spec_run = run_spec(suite)
@@ -103,13 +121,19 @@ def populations(suite: dict, vendor: "str | None" = None) -> list:
             or spec_run.get("collector_families", {}).get(vendor)) if vendor else None
     out = []
     for spec in spec_run["populations"]:
+        if (profile is not None and spec.get("profiles") is not None
+                and profile not in spec["profiles"]):
+            continue
         families = [f for group in spec["groups"] for f in groups[group]]
         if only is not None:
             families = [f for f in families if f in only]
             if not families:
                 continue
-        out.append({"regime": spec["regime"], "families": families,
-                    "n": [str(n) for n in spec["n"]], "batch": [int(b) for b in spec["batch"]]})
+        entry = {"regime": spec["regime"], "families": families,
+                 "n": [str(n) for n in spec["n"]], "batch": [int(b) for b in spec["batch"]]}
+        if spec.get("threads") is not None:
+            entry["threads"] = [int(t) for t in spec["threads"]]
+        out.append(entry)
     return out
 
 
@@ -124,23 +148,24 @@ def same_populations(covered: list, declared: list) -> bool:
     def axes(populations):
         grouped = {}
         for p in populations:
-            entry = grouped.setdefault(p["regime"], (set(), set(), set()))
+            entry = grouped.setdefault(p["regime"], (set(), set(), set(), set()))
             entry[0].update(p.get("families", []))
             entry[1].update(p.get("n", []))
             entry[2].update(p.get("batch", []))
+            entry[3].update(int(t) for t in p.get("threads", []))
         return {regime: tuple(frozenset(values) for values in entry)
                 for regime, entry in grouped.items()}
     return axes(covered) == axes(declared)
 
 
-def declared_for(suite: dict, regime: str) -> list:
+def declared_for(suite: dict, regime: str, profile: "str | None" = None) -> list:
     """Every population the suite declares under one regime.
 
     A regime may be declared more than once, because a population carries one shape
     grid for a set of families, so "which declaration does this population belong
     to" is a list, not one entry.
     """
-    return [p for p in populations(suite) if p["regime"] == regime]
+    return [p for p in populations(suite, profile=profile) if p["regime"] == regime]
 
 
 def population_covers(covered: dict, declared: list) -> bool:
@@ -156,7 +181,9 @@ def population_covers(covered: dict, declared: list) -> bool:
         return False
     return (set(covered.get("families", [])) <= {f for p in candidates for f in p["families"]}
             and set(covered.get("n", [])) <= {n for p in candidates for n in p["n"]}
-            and set(covered.get("batch", [])) <= {b for p in candidates for b in p["batch"]})
+            and set(covered.get("batch", [])) <= {b for p in candidates for b in p["batch"]}
+            and set(covered.get("threads", []))
+            <= {int(t) for p in candidates for t in p.get("threads", [])})
 
 
 def vendor_engines(engines) -> list:
@@ -390,7 +417,7 @@ def coverage_of(suite: dict, manifest: dict) -> str:
     vendor_arm = vendor_of_engines(recorded_raw)
     collector_arm = collector_of_engines(recorded_raw)
     arm = collector_arm or vendor_arm
-    want = populations(suite, arm)
+    want = populations(suite, arm, manifest.get("target_profile"))
     got = rs.get("populations", [])
     if not got:
         return "declaration-changed"

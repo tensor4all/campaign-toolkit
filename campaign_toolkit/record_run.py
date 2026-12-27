@@ -50,8 +50,8 @@ from . import allocation, descriptor, diagnostics, hostinfo, observer_audit, fre
 from . import cells as cell_selector
 from . import link_preflight, timing_evidence
 from .campaign import (canonical_engines, check_cpu_sets, collector_engines, cpu_sets_for,
-                       engines_for_arm, populations, provider_of, same_populations, threads_for,
-                       vendor_engines)
+                       engines_for_arm, population_threads, populations, provider_of,
+                       same_populations, threads_for, vendor_engines)
 
 
 def _merge_csv_parts(parts, dest, selected):
@@ -1688,10 +1688,15 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         sys.exit("ERROR: recording requires campaign-toolkit from a Git checkout or a pinned Git "
                  "installation (direct_url.json vcs_info.commit_id), so the run can name the toolkit "
                  "that measured it; nothing was built or timed")
-    # What this arm is declared to measure: a suite may narrow one arm to some families.
-    declared = populations(suite, collector_name or arm)
-    # The profile's own budgets when the suite scopes some to it (`profile_threads`).
+    # What this arm is declared to measure: a suite may narrow one arm to some families and
+    # scope a population to some profiles.
+    declared = populations(suite, collector_name or arm, args.profile)
+    # The profile's own budgets when the suite scopes some to it (`profile_threads`, or a
+    # population's own `threads`).
     declared_threads = threads_for(suite, args.profile)
+
+    def pop_threads(population):
+        return [int(t) for t in population_threads(suite, args.profile, population)]
     selected_cells = None
     declared_full_cells = None
     selector_full = None
@@ -1728,7 +1733,11 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                 for batch in pop["batch"]:
                     if batch not in batches and any(c.get("batch") == batch for c in chosen):
                         batches.append(batch)
-            covered.append({"regime": regime, "families": families, "n": shapes, "batch": batches})
+            entry = {"regime": regime, "families": families, "n": shapes, "batch": batches}
+            matching = [pop for pop in declared if pop["regime"] == regime]
+            if any("threads" in pop for pop in matching):
+                entry["threads"] = sorted({int(c["threads"]) for c in chosen})
+            covered.append(entry)
         threads = [int(t) for t in declared_threads
                    if any(str(c["threads"]) == str(t) for c in selected_cells)]
         dtypes = [str(v) for v in spec["dtypes"]
@@ -1773,11 +1782,12 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             selected_cells = []
             seen_cells = set()
             for p in covered:
+                pop_rehearsal_threads = [t for t in pop_threads(p) if t in threads]
                 pop_cells = rehearsal_cells([
                     {"regime": p["regime"], "family": family, "shape": p["n"][0], "dtype": dtype,
                      "order": layout, "threads": t, "batch": int(p["batch"][0])}
                     for family in p["families"] for dtype in dtypes
-                    for layout in (order or [""]) for t in threads
+                    for layout in (order or [""]) for t in pop_rehearsal_threads
                 ], rehearsal_order)
                 for cell in pop_cells:
                     key = cell_selector.cell_key(cell) + (int(cell.get("batch", 1)),)
@@ -2182,7 +2192,13 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             pop_cells = None
             population_n = verify_population_shapes(population, narrow_n)
         verified_n.append({"regime": population["regime"], "shapes": [str(n) for n in population_n]})
-        for t in verify_threads:
+        if selected_cells is not None:
+            pop_verify_threads = [t for t in verify_threads
+                                  if any(str(c["threads"]) == str(t) for c in pop_cells)]
+        else:
+            pop_verify_threads = [t for t in pop_threads(population)
+                                  if str(t) in {str(v) for v in verify_threads}]
+        for t in pop_verify_threads:
             # A check-only pass times nothing and publishes nothing, and its rehearsal verifies the
             # narrowed grid. A cross-arm comparison needs the whole grid, so it is never narrowed.
             if check_only and not cross_arm:
@@ -2395,7 +2411,13 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
     row_sample_columns = d.row_sample_columns
     for rep in range(args.aa):
         for population, suffix in zip(covered, population_suffixes):
-            for t in threads:
+            if selected_cells is not None:
+                pop_cells_all = _cells_for_population(selected_cells, population)
+                run_threads = [t for t in threads
+                               if any(str(c["threads"]) == str(t) for c in pop_cells_all)]
+            else:
+                run_threads = [t for t in pop_threads(population) if t in threads]
+            for t in run_threads:
                 stem = f"run{rep}-{population['regime']}-{t}t{suffix}"
                 cells_group = None
                 if selected_cells is not None:
@@ -2628,7 +2650,9 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             if any(str(c["threads"]) == str(t) for c in _cells_for_population(selected_cells, population))
         )
     else:
-        cells_total = args.aa * len(covered) * len(threads)
+        cells_total = args.aa * sum(
+            len([t for t in pop_threads(population) if t in threads])
+            for population in covered)
     if failed_cells and len(failed_cells) == cells_total:
         sys.exit(f"ERROR: all {cells_total} timing cell(s) failed; that is a build or environment "
                  f"problem, not one bad cell, so nothing is recorded. Archives: "

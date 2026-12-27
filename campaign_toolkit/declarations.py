@@ -142,6 +142,8 @@ def check(root, out=None) -> list:
         valid_suites += 1
         groups = set(suite["family_groups"])
         known_families.update(f for g in suite["family_groups"].values() for f in g)
+        named = list(dict.fromkeys(suite["required_profiles"] + suite.get("optional_profiles", [])))
+        by_name = {p["name"]: p for p in d.profiles()}
         for spec in suite["runs"]:
             # A regime is a *population's* identity, not a bare shape class: the harness's raw-data
             # file names, its skip keys and the report's tables are all keyed by it, so two
@@ -155,6 +157,28 @@ def check(root, out=None) -> list:
                 unknown = set(population["groups"]) - groups
                 if unknown:
                     problems.append(f"{path}: population names unknown groups {sorted(unknown)}")
+                scoped = population.get("profiles")
+                if scoped is not None:
+                    unknown_profiles = sorted(set(scoped) - set(named))
+                    if unknown_profiles:
+                        problems.append(f"{path}: population {population['regime']!r} names "
+                                        f"profiles {unknown_profiles}, which the suite does not list")
+                if population.get("threads") is not None:
+                    targets = scoped if scoped is not None else named
+                    sets = spec["cpu_sets"]
+                    for profile in targets:
+                        if isinstance(sets, dict) and profile in sets:
+                            continue
+                        declared = by_name.get(profile, {})
+                        if declared.get("pinned") is False:
+                            continue
+                        rows = {r["threads"] for r in declared.get("thread_rows", [])}
+                        missing = [t for t in population["threads"] if t not in rows]
+                        if missing:
+                            problems.append(
+                                f"{path}: population {population['regime']!r} gives {profile!r} the "
+                                f"budgets {population['threads']}, but neither cpu_sets nor that "
+                                f"profile's thread_rows declare CPUs for {missing}")
             known = {f for g in suite["family_groups"].values() for f in g}
             for provider, only in spec.get("vendor_families", {}).items():
                 if provider not in d.vendor_providers:
@@ -179,7 +203,6 @@ def check(root, out=None) -> list:
             problems.append(f"{path}: suite id {suite['id']!r} is also a historical name "
                             f"(aliases.suites maps it to {d.aliases['suites'][suite['id']]!r}); "
                             f"a name means one suite")
-        named = list(dict.fromkeys(suite["required_profiles"] + suite.get("optional_profiles", [])))
         for profile in named:
             if profile not in profiles:
                 problems.append(f"{path}: unknown profile {profile!r}")

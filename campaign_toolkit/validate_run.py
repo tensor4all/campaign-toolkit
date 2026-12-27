@@ -163,7 +163,7 @@ def check_declaration(manifest, suite, spec, errors, *, rehearsal=False):
     vendor_arm = vendor_of_engines(raw_engines)
     collector_arm = collector_of_engines(raw_engines)
     arm = collector_arm or vendor_arm
-    declared_list = populations(suite, arm)
+    declared_list = populations(suite, arm, manifest.get("target_profile"))
     declared = {}
     for population in declared_list:
         declared.setdefault(population["regime"], []).append(population)
@@ -187,6 +187,12 @@ def check_declaration(manifest, suite, spec, errors, *, rehearsal=False):
         declared_families = {f for want in candidates for f in want["families"]}
         declared_n = {n for want in candidates for n in want["n"]}
         declared_batches = {b for want in candidates for b in want["batch"]}
+        declared_threads = {t for want in candidates for t in want.get("threads", [])}
+        if population.get("threads") is not None:
+            extra = [t for t in population["threads"] if t not in declared_threads]
+            if extra:
+                errors.append(f"run_spec.populations[{population['regime']}] contains threads "
+                              f"{extra}, which the suite does not declare for that population")
         for family in population.get("families", []):
             if family not in declared_families:
                 errors.append(f"run_spec.populations[{population['regime']}] contains family "

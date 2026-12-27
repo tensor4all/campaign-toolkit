@@ -192,6 +192,24 @@
                     "minimum": 1
                   },
                   "minItems": 1
+                },
+                "profiles": {
+                  "description": "Optional profile scope: the hardware profiles this population is declared for. A profile not named does not measure this population; absent means every profile the suite lists.",
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 1
+                },
+                "threads": {
+                  "description": "Optional thread budgets for this population, overriding the suite's `threads`/`profile_threads` grid for it.",
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "minItems": 1
                 }
               }
             }

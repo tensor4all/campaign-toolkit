@@ -2844,6 +2844,84 @@ class CpuSetsTest(unittest.TestCase):
             # zen5-cpu does not gain the row
             self.assertEqual(campaign.coverage_of(suite, manifest("zen5-cpu", [16])), "declaration-changed")
 
+    def test_a_population_may_scope_itself_to_a_profile_and_its_own_threads(self):
+        from campaign_toolkit import cells
+        suite = {
+            "required_profiles": [],
+            "optional_profiles": ["zen5-cpu", "evo2-zen5-16c"],
+            "family_groups": {"g": ["householder_factor"]},
+            "runs": [{
+                "threads": [8],
+                "cpu_sets": {"zen5-cpu": ["4-11"]},
+                "dtypes": ["f64"],
+                "engines": ["algo-lane"],
+                "populations": [
+                    {"regime": "all", "groups": ["g"], "n": ["8"], "batch": [1]},
+                    {"regime": "evo-only", "groups": ["g"], "n": ["16x8"], "batch": [1],
+                     "profiles": ["evo2-zen5-16c"], "threads": [1, 4, 8, 16]},
+                ],
+            }],
+        }
+        self.assertEqual([p["regime"] for p in campaign.populations(suite, None, "zen5-cpu")],
+                         ["all"])
+        self.assertEqual([p["regime"] for p in campaign.populations(suite, None, "evo2-zen5-16c")],
+                         ["all", "evo-only"])
+        self.assertEqual(campaign.threads_for(suite, "zen5-cpu"), [8])
+        self.assertEqual(campaign.threads_for(suite, "evo2-zen5-16c"), [1, 4, 8, 16])
+        zen = cells.declared_cells(suite, None, "zen5-cpu")
+        self.assertEqual({(c["regime"], c["threads"]) for c in zen}, {("all", 8)})
+        evo = cells.declared_cells(suite, None, "evo2-zen5-16c")
+        self.assertEqual({(c["regime"], c["threads"]) for c in evo},
+                         {("all", 8), ("evo-only", 1), ("evo-only", 4),
+                          ("evo-only", 8), ("evo-only", 16)})
+
+    def test_the_suite_schema_takes_population_profiles_and_threads(self):
+        import json
+        schema = json.loads((TOOLKIT / "campaign_toolkit/schemas/benchmark-suite.schema.json").read_text())
+        field = schema["properties"]["runs"]["items"]["properties"]["populations"]["items"]
+        jsonschema_lite.validate(
+            {"regime": "r", "groups": ["g"], "n": ["8"], "batch": [1],
+             "profiles": ["zen5-cpu"], "threads": [1, 8]}, field)
+        for bad in ({"profiles": []}, {"profiles": [""]}, {"threads": []}, {"threads": [0]}):
+            with self.assertRaises(jsonschema_lite.ValidationError):
+                jsonschema_lite.validate(
+                    {"regime": "r", "groups": ["g"], "n": ["8"], "batch": [1], **bad}, field)
+
+    def test_declarations_check_population_scope(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        root = tmp / "campaign"
+        shutil.copytree(FIXTURE, root)
+        listing = root / "benchmarks/profiles.yaml"
+        listing.write_text(listing.read_text() + "  - zen2-cpu\n")
+        path = root / "benchmarks/suites/fixture-kernels.yaml"
+        suite = yaml.safe_load(path.read_text())
+        suite["optional_profiles"] = ["fixture-cpu", "zen2-cpu"]
+        suite["runs"][0]["cpu_sets"] = {"fixture-cpu": ["0"]}
+        suite["runs"][0]["populations"].append(
+            {"regime": "scoped", "groups": ["core"], "n": ["8"], "batch": [1],
+             "profiles": ["zen2-cpu"], "threads": [1, 4, 8, 64]})
+        path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CAMPAIGN_DESCRIPTOR", None)
+            self.assertEqual(declarations.check(root, out=out), [], out.getvalue())
+        suite["runs"][0]["populations"][-1]["threads"] = [1, 16]
+        path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CAMPAIGN_DESCRIPTOR", None)
+            problems = declarations.check(root, out=out)
+        self.assertTrue(any("declare CPUs for [16]" in p for p in problems), problems)
+        suite["runs"][0]["populations"][-1]["profiles"] = ["no-such-profile"]
+        suite["runs"][0]["populations"][-1]["threads"] = [1]
+        path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CAMPAIGN_DESCRIPTOR", None)
+            problems = declarations.check(root, out=out)
+        self.assertTrue(any("does not list" in p for p in problems), problems)
+
     def test_the_suite_schema_takes_profile_threads_as_a_mapping_of_budgets(self):
         import json
         schema = json.loads((TOOLKIT / "campaign_toolkit/schemas/benchmark-suite.schema.json").read_text())
