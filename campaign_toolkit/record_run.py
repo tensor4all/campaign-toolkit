@@ -119,8 +119,16 @@ def _drop_sidecars(parts):
 
 def sh(cmd, **kw):
     print(f"+ {' '.join(str(c) for c in cmd)}", file=sys.stderr)
-    return subprocess.run([str(c) for c in cmd], check=True, text=True,
-                          capture_output=True, **kw)
+    try:
+        return subprocess.run([str(c) for c in cmd], check=True, text=True,
+                              capture_output=True, **kw)
+    except subprocess.CalledProcessError as exc:
+        # A failed command's captured output is the only explanation of the failure; without it a
+        # whole measurement chain can abort with nothing but the exit code.
+        for name, text in (("stdout", exc.stdout), ("stderr", exc.stderr)):
+            if text:
+                print(f"--- {name} (tail) ---\n{text.rstrip()[-4000:]}", file=sys.stderr)
+        raise
 
 
 def git(dir_, *args):
