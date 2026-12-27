@@ -281,6 +281,59 @@ class TwoRunClassificationTest(unittest.TestCase):
         self.assertEqual(candidate.two_run_classification([1.10, 1.12], 1.01), 'slower')
         self.assertEqual(candidate.two_run_classification([0.90, 0.88], 1.01), 'faster')
 
+    def test_exactly_five_percent_is_inside_the_threshold(self):
+        # float64 makes abs(1.05 - 1.0) > 0.05 true; the boundary must stay inside, as in
+        # candidate_compare.py's `> 1.05` / `< 0.95`.
+        self.assertEqual(candidate.two_run_classification([1.05, 1.05], 1.01),
+                         'slower in both runs')
+        self.assertEqual(candidate.two_run_classification([0.95, 0.95], 1.01),
+                         'faster in both runs')
+        self.assertEqual(candidate.two_run_classification([1.05, 0.95], 1.01),
+                         'inside the recorded spread (beyond 5 %)')
+        self.assertEqual(candidate.two_run_classification([1.04, 1.04], 1.05),
+                         'slower in both runs')
+        self.assertEqual(candidate.two_run_classification([0.96, 0.96], 0.95),
+                         'faster in both runs')
+
+    def test_one_run_over_threshold_goes_through_the_control_check(self):
+        self.assertEqual(candidate.two_run_classification([1.03, 1.06], 1.01),
+                         'slower in both runs')
+        self.assertEqual(candidate.two_run_classification([0.97, 0.94], 1.01),
+                         'faster in both runs')
+        self.assertEqual(candidate.two_run_classification([1.03, 1.06], 1.20),
+                         'inside the recorded spread (beyond 5 %)')
+        self.assertEqual(candidate.two_run_classification([0.97, 0.94], 0.80),
+                         'inside the recorded spread (beyond 5 %)')
+
+    def test_both_over_threshold_in_opposite_directions_stay_inside(self):
+        self.assertEqual(candidate.two_run_classification([1.10, 0.90], 1.01),
+                         'inside the recorded spread (beyond 5 %)')
+        self.assertEqual(candidate.two_run_classification([0.90, 1.10], 1.01),
+                         'inside the recorded spread (beyond 5 %)')
+
+    def test_noise_floor_keeps_tiny_pairs_inside(self):
+        self.assertEqual(candidate.two_run_classification([1.0001, 1.0001], 1.01),
+                         'inside the recorded spread (beyond 5 %)')
+        self.assertEqual(candidate.two_run_classification([1.02, 1.02], 1.01),
+                         'inside the recorded spread (beyond 5 %)')
+        self.assertEqual(candidate.two_run_classification([1.021, 1.021], 1.01),
+                         'slower in both runs')
+        self.assertEqual(candidate.two_run_classification([0.98, 0.98], 1.01),
+                         'inside the recorded spread (beyond 5 %)')
+
+    def test_ratio_exactly_one_stays_inside(self):
+        self.assertEqual(candidate.two_run_classification([1.0, 1.0], 1.01),
+                         'inside the recorded spread (beyond 5 %)')
+        self.assertEqual(candidate.two_run_classification([1.0, 1.04], 1.01),
+                         'inside the recorded spread (beyond 5 %)')
+
+    def test_non_positive_ratio_raises(self):
+        for ratios in ([0.0, 1.0], [-0.1, 1.0], [1.0, 0.0]):
+            with self.assertRaisesRegex(ValueError, 'positive'):
+                candidate.two_run_classification(ratios, 1.01)
+        with self.assertRaisesRegex(ValueError, 'positive'):
+            candidate.two_run_classification([1.0, 1.0], 0.0)
+
 
 if __name__ == '__main__':
     unittest.main()
