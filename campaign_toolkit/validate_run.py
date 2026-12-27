@@ -171,7 +171,7 @@ def check_declaration(manifest, suite, spec, errors, *, rehearsal=False):
     # profile -- but for this vendor arm it may only be a subset of what the suite
     # declares, and the manifest has to say whether it covered the declaration.
     for t in manifest["threads"]["counts"]:
-        if t not in threads_for(suite, manifest["target_profile"]):
+        if t not in threads_for(suite, manifest["target_profile"], arm):
             errors.append(f"threads.counts contains {t}, which the suite does not declare")
         if str(t) not in manifest["threads"]["cpu_sets"]:
             errors.append(f"threads.cpu_sets is missing an entry for {t}T")
@@ -267,7 +267,7 @@ def check_declaration(manifest, suite, spec, errors, *, rehearsal=False):
         except (cells.CellSelectionError, KeyError, TypeError) as exc:
             errors.append(f"run_spec.cells: {exc}")
     covers = (same_populations(covered, declared_list)
-              and manifest["threads"]["counts"] == threads_for(suite, manifest["target_profile"])
+              and manifest["threads"]["counts"] == threads_for(suite, manifest["target_profile"], arm)
               and rs.get("dtypes") == spec["dtypes"]
               and rs.get("order", []) == spec.get("order", [])
               and recorded_engines == declared_engines

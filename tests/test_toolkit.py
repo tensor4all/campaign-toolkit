@@ -2875,6 +2875,124 @@ class CpuSetsTest(unittest.TestCase):
                          {("all", 8), ("evo-only", 1), ("evo-only", 4),
                           ("evo-only", 8), ("evo-only", 16)})
 
+    def test_cpu_sets_pair_with_scoped_population_threads(self):
+        suite = {
+            "required_profiles": [],
+            "optional_profiles": ["zen5-cpu", "evo2-zen5-16c"],
+            "family_groups": {"g": ["householder_factor"]},
+            "runs": [{
+                "threads": [8],
+                "cpu_sets": {"zen5-cpu": ["4-11"],
+                             "evo2-zen5-16c": ["8", "0-3", "0-7", "0-15"]},
+                "dtypes": ["f64"], "engines": ["algo-lane"],
+                "populations": [
+                    {"regime": "all", "groups": ["g"], "n": ["8"], "batch": [1]},
+                    {"regime": "scoped", "groups": ["g"], "n": ["16x8"], "batch": [1],
+                     "profiles": ["evo2-zen5-16c"], "threads": [1, 4, 8, 16]},
+                ],
+            }],
+        }
+        campaign.check_cpu_sets(suite)
+        evo2 = descriptor.shared_profile("evo2-zen5-16c")
+        zen5 = descriptor.shared_profile("zen5-cpu")
+        got, source = campaign.cpu_sets_for(suite, evo2, [1, 4, 8, 16])
+        self.assertEqual(got, {"1": "8", "4": "0-3", "8": "0-7", "16": "0-15"})
+        self.assertEqual(source, "the suite's cpu_sets for evo2-zen5-16c")
+        self.assertEqual(campaign.cpu_sets_for(suite, zen5, [8])[0], {"8": "4-11"})
+        # A list paired with only the suite-wide grid is refused for the resolved four budgets.
+        bad = copy.deepcopy(suite)
+        bad["runs"][0]["cpu_sets"]["evo2-zen5-16c"] = ["0-7"]
+        with self.assertRaises(SystemExit):
+            campaign.check_cpu_sets(bad)
+        # Both places use the same resolved order, so an 8T budget is never pinned to the
+        # one-CPU set of a suite that lists its base budgets as [8, 1].
+        swapped = copy.deepcopy(suite)
+        swapped["runs"][0]["threads"] = [8, 1]
+        swapped["runs"][0]["cpu_sets"] = {"zen5-cpu": ["4-11", "4"],
+                                          "evo2-zen5-16c": ["0-7", "8"]}
+        swapped["runs"][0]["populations"][-1]["threads"] = [1, 8]
+        campaign.check_cpu_sets(swapped)
+        got, _ = campaign.cpu_sets_for(swapped, evo2, [1, 8])
+        self.assertEqual(got, {"1": "8", "8": "0-7"})
+
+    def test_threads_for_drops_budgets_of_a_population_the_arm_dropped(self):
+        suite = {
+            "required_profiles": [],
+            "optional_profiles": ["evo2-zen5-16c"],
+            "family_groups": {"g": ["householder_factor"], "h": ["svd_full"]},
+            "runs": [{
+                "threads": [8],
+                "cpu_sets": {"evo2-zen5-16c": ["8", "0-3", "0-7", "0-15"]},
+                "dtypes": ["f64"], "engines": ["algo-lane"],
+                "vendor_families": {"mkl": ["householder_factor"]},
+                "populations": [
+                    {"regime": "all", "groups": ["g"], "n": ["8"], "batch": [1]},
+                    {"regime": "scoped", "groups": ["h"], "n": ["16x8"], "batch": [1],
+                     "profiles": ["evo2-zen5-16c"], "threads": [1, 4, 8, 16]},
+                ],
+            }],
+        }
+        self.assertEqual(campaign.threads_for(suite, "evo2-zen5-16c", "mkl"), [8])
+        self.assertEqual(campaign.threads_for(suite, "evo2-zen5-16c"), [1, 4, 8, 16])
+
+    def test_exact_cell_shards_join_keeps_population_threads(self):
+        from campaign_toolkit import cells
+        suite = {
+            "required_profiles": [],
+            "optional_profiles": ["evo2-zen5-16c"],
+            "family_groups": {"g": ["householder_factor"]},
+            "runs": [{
+                "threads": [8],
+                "cpu_sets": {"evo2-zen5-16c": ["8", "0-3", "0-7", "0-15"]},
+                "dtypes": ["f64"], "engines": ["algo-lane"],
+                "populations": [
+                    {"regime": "all", "groups": ["g"], "n": ["8"], "batch": [1]},
+                    {"regime": "scoped", "groups": ["g"], "n": ["16x8"], "batch": [1],
+                     "profiles": ["evo2-zen5-16c"], "threads": [1, 4, 8, 16]},
+                ],
+            }],
+        }
+        profile = "evo2-zen5-16c"
+        spec = campaign.run_spec(suite)
+        decl = campaign.populations(suite, None, profile)
+        declared = cells.declared_cells(suite, None, profile)
+
+        def manifest(pops, counts, chosen=None):
+            rs = {"populations": pops, "dtypes": spec["dtypes"],
+                  "engines": spec["engines"], "aa": 2}
+            if chosen is not None:
+                rs["cells"] = chosen
+            return {"target_profile": profile, "threads": {"counts": counts}, "run_spec": rs}
+
+        shards = []
+        for t in campaign.threads_for(suite, profile):
+            chosen = [cells.record_cell(c) for c in declared if c["threads"] == t]
+            pops = []
+            for p in decl:
+                if any(c["regime"] == p["regime"] for c in chosen):
+                    q = dict(p)
+                    if "threads" in p:
+                        q["threads"] = [t]
+                    pops.append(q)
+            shards.append(manifest(pops, [t], chosen))
+        merged = publish_report._merge_populations_from_cells(shards)
+        self.assertEqual(next(p for p in merged if p["regime"] == "scoped")["threads"],
+                         [1, 4, 8, 16])
+        joined = manifest(merged, campaign.threads_for(suite, profile),
+                          [c for shard in shards for c in shard["run_spec"]["cells"]])
+        one = manifest(decl, campaign.threads_for(suite, profile),
+                       [cells.record_cell(c) for c in declared])
+        with mock.patch.object(campaign, "vendor_of_engines", return_value=None), \
+                mock.patch.object(campaign, "collector_of_engines", return_value=None), \
+                mock.patch.object(campaign, "engines_for_vendor", return_value=spec["engines"]), \
+                mock.patch.object(campaign, "canonical_engines", side_effect=list):
+            self.assertEqual(campaign.coverage_of(suite, joined), "full")
+            self.assertEqual(campaign.coverage_of(suite, one), "full")
+        self.assertNotEqual(
+            publish_report._population_grid_key(manifest([{**decl[0], "threads": [1]}], [1])),
+            publish_report._population_grid_key(manifest([{**decl[0], "threads": [4]}], [4])),
+        )
+
     def test_the_suite_schema_takes_population_profiles_and_threads(self):
         import json
         schema = json.loads((TOOLKIT / "campaign_toolkit/schemas/benchmark-suite.schema.json").read_text())
@@ -3224,7 +3342,7 @@ class VerifyGateWiringTest(unittest.TestCase):
 
     def _run_recorder(self, *, verify_stdout="verify: diagnostics written\n", verify_rc=0,
                       suite_updates=None, campaign_updates=None, extra_env=None,
-                      v2=True, write_census=True, census_overrides=None):
+                      v2=True, write_census=True, census_overrides=None, threads_arg="1"):
         original = campaign.load(self.root / RUN_A_REL / "run.yaml")
         source_csv = self.root / RUN_A_REL / original["result_files"][0]
 
@@ -3307,7 +3425,7 @@ class VerifyGateWiringTest(unittest.TestCase):
                 shutil.copyfile(source_csv, args[args.index("--csv") + 1])
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
-        cli = ["fixture-cpu", "fixture-kernels", "--threads", "1", "--label", "gate",
+        cli = ["fixture-cpu", "fixture-kernels", "--threads", threads_arg, "--label", "gate",
                "--allow-local-commits", "--no-publish",
                "--aa", "3" if v2 else "1", "--reps", "2", "--prime-ms", "1"]
         with (mock.patch.object(record_run, "build", return_value=pin),
@@ -3355,6 +3473,25 @@ class VerifyGateWiringTest(unittest.TestCase):
         self.assertEqual(by_regime["rect"][by_regime["rect"].index("--n") + 1], "8192x512")
         self.assertTrue(by_regime["small"][by_regime["small"].index("--csv") + 1].endswith("verify-small-1t.csv"))
         self.assertTrue(by_regime["rect"][by_regime["rect"].index("--csv") + 1].endswith("verify-rect-1t.csv"))
+
+    def test_wiring_verify_threads_outside_a_population_grid_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "verify\\.threads is 2, which population 'base' does not measure"):
+            self._run_recorder(
+                suite_updates={
+                    "verify": {"threads": 2},
+                    "runs0": {
+                        "threads": [1, 2],
+                        "cpu_sets": ["0", "0-1"],
+                        "populations": [
+                            {"regime": "base", "groups": ["core"], "n": ["4", "8"],
+                             "batch": [1], "threads": [1]},
+                            {"regime": "other", "groups": ["core"], "n": ["4"],
+                             "batch": [1], "threads": [2]},
+                        ],
+                    },
+                },
+                threads_arg="1,2",
+            )
 
     def test_wiring_declared_reference_requires_verdict_line_across_sources(self):
         cases = [

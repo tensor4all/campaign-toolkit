@@ -30,7 +30,8 @@ import pathlib
 import sys
 
 from . import cells, descriptor, hostinfo, quiet_cell, report_run, validate_run
-from .campaign import coverage_of, find_suite, load, page_relative, page_sources, threads_for
+from .campaign import (collector_of_engines, coverage_of, find_suite, load, page_relative,
+                       page_sources, threads_for, vendor_of_engines)
 
 
 def page_header(run_rel):
@@ -307,7 +308,8 @@ def _population_grid_key(manifest):
     return tuple(
         (p["regime"], tuple(p.get("families") or ()),
          tuple(str(n) for n in (p.get("n") or ())),
-         tuple(int(b) for b in (p.get("batch") or ())))
+         tuple(int(b) for b in (p.get("batch") or ())),
+         tuple(int(t) for t in (p.get("threads") or ())))
         for p in (manifest.get("run_spec") or {}).get("populations") or ()
     )
 
@@ -347,7 +349,8 @@ def _merge_populations_from_cells(ordered_manifests):
             reg = p["regime"]
             if reg not in by_regime:
                 order.append(reg)
-                by_regime[reg] = {"regime": reg, "families": [], "n": [], "batch": [], "skipped": set()}
+                by_regime[reg] = {"regime": reg, "families": [], "n": [], "batch": [],
+                                  "skipped": set(), "threads": []}
             entry = by_regime[reg]
             for f in p.get("families") or ():
                 if f not in entry["families"]:
@@ -360,12 +363,18 @@ def _merge_populations_from_cells(ordered_manifests):
                 bi = int(b)
                 if bi not in entry["batch"]:
                     entry["batch"].append(bi)
+            for t in p.get("threads") or ():
+                ti = int(t)
+                if ti not in entry["threads"]:
+                    entry["threads"].append(ti)
             entry["skipped"].update(p.get("skipped") or ())
     merged = []
     for reg in order:
         entry = by_regime[reg]
         out = {"regime": entry["regime"], "families": entry["families"],
                "n": entry["n"], "batch": entry["batch"]}
+        if entry["threads"]:
+            out["threads"] = entry["threads"]
         if entry["skipped"]:
             out["skipped"] = sorted(entry["skipped"])
         merged.append(out)
@@ -534,7 +543,12 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
                          f"{seen_threads[t]} and {run_dir}; nothing published")
             seen_threads[t] = run_dir
 
-    declared_threads = threads_for(suite, first["target_profile"]) if suite is not None else sorted(seen_threads)
+    if suite is not None:
+        engines = (first.get("run_spec") or {}).get("engines") or []
+        arm = collector_of_engines(engines) or vendor_of_engines(engines)
+        declared_threads = threads_for(suite, first["target_profile"], arm)
+    else:
+        declared_threads = sorted(seen_threads)
     if suite is not None and check_coverage:
         unexpected = [t for t in sorted(seen_threads) if t not in declared_threads]
         if unexpected:

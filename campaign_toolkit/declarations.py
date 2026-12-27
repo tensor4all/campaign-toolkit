@@ -224,7 +224,7 @@ def check(root, out=None) -> list:
         if dup_arms:
             problems.append(f"{path}: verify.arms names {dup_arms} more than once")
         try:
-            check_cpu_sets(suite)
+            check_cpu_sets(suite, d.profiles())
         except SystemExit as exc:
             problems.append(f"{path}: {str(exc).removeprefix('ERROR: ')}")
     if valid_suites:

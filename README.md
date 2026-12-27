@@ -212,10 +212,45 @@ runs:
 ```
 
 A named profile's budgets are pinned by its own `cpu_sets` entry (paired by position with its
-`profile_threads` list) or else by its `thread_rows`; `cpu_sets` must then be a mapping, and
-`declarations` fails a budget that neither declares. `record_run` measures the profile's own
-grid by default, and `validate_run` and the index judge a run's coverage against it, so an
-earlier run without the new row stays as a `partial` run rather than being displaced.
+`profile_threads` list, or with the profile's resolved budgets when a population scopes its own
+`threads`) or else by its `thread_rows`; `cpu_sets` must then be a mapping, and `declarations`
+fails a budget that neither declares. `record_run` measures the profile's own grid by default,
+and `validate_run` and the index judge a run's coverage against it, so an earlier run without the
+new row stays as a `partial` run rather than being displaced.
+
+A population may also scope itself to some hardware profiles and/or to its own thread budgets.
+`profiles` lists the profiles that measure the population (absent means every profile the suite
+lists), and `threads` replaces the suite grid for that population (absent means the profile's
+grid from `threads`/`profile_threads`):
+
+```yaml
+runs:
+  - threads: [8]
+    cpu_sets:
+      zen5-cpu: ["4-11"]
+    populations:
+      - regime: batch-small
+        groups: [factor, decompose]
+        n: ["4", "8", "16"]
+        batch: [1024]
+      - regime: householder-scaling
+        groups: [householder]
+        n: ["512x256", "1024x256"]
+        batch: [1]
+        profiles: [evo2-zen5-16c]
+        threads: [1, 4, 8, 16]
+```
+
+The suite-wide thread grid for a profile is the union of its base grid and the `threads` of the
+populations that profile measures; an arm narrowed by `vendor_families`/`collector_families` only
+inherits budgets from the populations it still declares. A `cpu_sets` entry for a profile is paired
+by position with that same resolved grid, so `check_cpu_sets` refuses a list whose length or CPUs do
+not match every budget the profile actually measures. A recording writes the effective `threads`
+list into each population of `run_spec.populations` (including populations that inherit the grid),
+and timing v2 evidence, coverage and joins read it there; a manifest without the field keeps the
+older behaviour of timing every population at `threads.counts`. `--threads` and `--regimes` narrow
+the recorded populations to the budgets and regimes actually selected, and drop populations left
+with none.
 
 ### The CPU set a row was actually given (`measured.require_allocation`)
 

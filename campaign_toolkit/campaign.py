@@ -73,20 +73,34 @@ def run_spec(suite: dict) -> dict:
     return suite["runs"][0]
 
 
-def threads_for(suite: dict, profile: "str | None") -> list:
-    """The thread budgets this suite declares for `profile`.
+def _profile_threads(suite: dict, profile: "str | None") -> list:
+    spec = run_spec(suite)
+    return [int(t) for t in spec.get("profile_threads", {}).get(profile, spec["threads"])]
+
+
+def _has_population_scope(suite: dict) -> bool:
+    """Whether any population narrows itself to profiles or thread budgets."""
+    return any(pop.get("profiles") is not None or pop.get("threads") is not None
+               for pop in run_spec(suite).get("populations", []))
+
+
+def threads_for(suite: dict, profile: "str | None", vendor: "str | None" = None) -> list:
+    """The thread budgets this suite declares for `profile` on one arm.
 
     `threads` is the grid every profile measures; `profile_threads` replaces it for a profile it
     names, so a row only one machine has (evo2's 16T, one thread per physical core) is declared
     for that machine without moving the rows the other profiles publish. A population may narrow
-    the grid further for itself with its own `threads`; the suite-wide list is their union.
+    the grid further for itself with its own `threads`; the suite-wide list is their union over
+    the populations this arm actually declares, so a family-narrowed arm does not inherit budgets
+    from a population it dropped.
     """
-    spec = run_spec(suite)
-    base = list(spec.get("profile_threads", {}).get(profile, spec["threads"]))
-    extra = ([int(t) for pop in populations(suite, profile=profile)
-              for t in pop.get("threads", [])] if "family_groups" in suite else [])
-    if extra:
-        return sorted(set(int(t) for t in base) | set(extra))
+    base = _profile_threads(suite, profile)
+    if "family_groups" not in suite or not _has_population_scope(suite):
+        return base
+    extra = {int(t) for pop in populations(suite, vendor=vendor, profile=profile)
+             for t in pop.get("threads", [])}
+    if extra - set(base):
+        return sorted(set(base) | extra)
     return base
 
 
@@ -94,8 +108,7 @@ def population_threads(suite: dict, profile: "str | None", population: dict) -> 
     """The thread budgets one declared population measures on `profile`."""
     if population.get("threads"):
         return [int(t) for t in population["threads"]]
-    spec = run_spec(suite)
-    return [int(t) for t in spec.get("profile_threads", {}).get(profile, spec["threads"])]
+    return _profile_threads(suite, profile)
 
 
 def populations(suite: dict, vendor: "str | None" = None,
@@ -120,6 +133,7 @@ def populations(suite: dict, vendor: "str | None" = None,
     only = (spec_run.get("vendor_families", {}).get(vendor)
             or spec_run.get("collector_families", {}).get(vendor)) if vendor else None
     out = []
+    scope = _has_population_scope(suite)
     for spec in spec_run["populations"]:
         if (profile is not None and spec.get("profiles") is not None
                 and profile not in spec["profiles"]):
@@ -131,8 +145,8 @@ def populations(suite: dict, vendor: "str | None" = None,
                 continue
         entry = {"regime": spec["regime"], "families": families,
                  "n": [str(n) for n in spec["n"]], "batch": [int(b) for b in spec["batch"]]}
-        if spec.get("threads") is not None:
-            entry["threads"] = [int(t) for t in spec["threads"]]
+        if scope:
+            entry["threads"] = population_threads(suite, profile, spec)
         out.append(entry)
     return out
 
@@ -240,7 +254,7 @@ def _check_pairs(threads, sets, where) -> None:
                              f"than the budget measure something other than the declared budget")
 
 
-def check_cpu_sets(suite: dict) -> None:
+def check_cpu_sets(suite: dict, profiles=None) -> None:
     """Refuse a declaration whose CPU sets cannot hold the thread budgets it pairs them with.
 
     A suite declares `threads` and `cpu_sets` positionally: the budget at index i is pinned to
@@ -248,14 +262,18 @@ def check_cpu_sets(suite: dict) -> None:
     measures less than it claims - a list shorter than the budgets (an index error, or the wrong
     budget pinned), and a set with fewer CPUs than the budget it is paired with, which is what an
     8-thread arm pinned to one core looks like in the manifest. A per-profile mapping is checked
-    list by list.
+    list by list against the profile's resolved budgets (including population `threads`); an
+    unpinned profile records no CPU sets, so its entry is not paired.
     """
     spec = run_spec(suite)
     threads, sets = spec.get("threads", []), spec.get("cpu_sets", [])
     scoped = spec.get("profile_threads", {})
+    unpinned = {p.get("name") for p in (profiles or []) if p.get("pinned") is False}
     if isinstance(sets, dict):
         for profile, listed in sets.items():
-            _check_pairs(scoped.get(profile, threads), listed, f" for {profile}")
+            if profile in unpinned:
+                continue
+            _check_pairs(threads_for(suite, profile), listed, f" for {profile}")
     else:
         if scoped:
             # One list is paired with `threads` by position; a profile's own budgets have no
@@ -411,12 +429,12 @@ def coverage_of(suite: dict, manifest: dict) -> str:
     they cannot disagree about which pages are full.
     """
     spec = run_spec(suite)
-    declared_threads = threads_for(suite, manifest.get("target_profile"))
     rs = manifest.get("run_spec", {})
     recorded_raw = rs.get("engines", [])
     vendor_arm = vendor_of_engines(recorded_raw)
     collector_arm = collector_of_engines(recorded_raw)
     arm = collector_arm or vendor_arm
+    declared_threads = threads_for(suite, manifest.get("target_profile"), arm)
     want = populations(suite, arm, manifest.get("target_profile"))
     got = rs.get("populations", [])
     if not got:

@@ -1693,7 +1693,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
     declared = populations(suite, collector_name or arm, args.profile)
     # The profile's own budgets when the suite scopes some to it (`profile_threads`, or a
     # population's own `threads`).
-    declared_threads = threads_for(suite, args.profile)
+    declared_threads = threads_for(suite, args.profile, collector_name or arm)
 
     def pop_threads(population):
         return [int(t) for t in population_threads(suite, args.profile, population)]
@@ -1772,6 +1772,20 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             covered = [dict(p, n=[s for s in p["n"] if s in wanted]) for p in covered]
             covered = [p for p in covered if p["n"]]
         threads = [int(t) for t in args.threads.split(",")] if args.threads else declared_threads
+        # Keep only populations that measure a selected budget, and record the budgets this run
+        # actually selected for each of them (a --threads/--regimes run covers only those).
+        narrowed, kept_threads = [], set()
+        for p in covered:
+            selected = [t for t in pop_threads(p) if t in threads]
+            if not selected:
+                continue
+            kept_threads.update(selected)
+            entry = dict(p)
+            if "threads" in entry:
+                entry["threads"] = selected
+            narrowed.append(entry)
+        covered = narrowed
+        threads = [t for t in threads if t in kept_threads]
         dtypes = args.dtypes.split(",") if args.dtypes else spec["dtypes"]
         # A declared case axis -- the memory order, in the campaigns that declare one. It is part
         # of a cell's identity, so it is recorded and it is part of the coverage comparison.
@@ -1835,7 +1849,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         print(link_report["text"], file=sys.stderr)
         if not link_report["ok"]:
             sys.exit(f"ERROR: the link preflight failed ({link_preflight.CONFIG}); nothing was built or measured")
-    check_cpu_sets(suite)
+    check_cpu_sets(suite, profiles)
     profile = next(p for p in profiles if p["name"] == args.profile)
     is_pinned = profile.get("pinned", True)
     if is_pinned and not can_pin():
@@ -2198,6 +2212,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         else:
             pop_verify_threads = [t for t in pop_threads(population)
                                   if str(t) in {str(v) for v in verify_threads}]
+        if verify_budget is not None and not pop_verify_threads:
+            sys.exit(f"ERROR: verify.threads is {verify_budget}, which population "
+                     f"{population['regime']!r} does not measure; it would be timed but never "
+                     f"verified")
         for t in pop_verify_threads:
             # A check-only pass times nothing and publishes nothing, and its rehearsal verifies the
             # narrowed grid. A cross-arm comparison needs the whole grid, so it is never narrowed.
