@@ -16,7 +16,7 @@ import sys
 from . import cells, descriptor, diagnostics, frequency, hostinfo, jsonschema_lite, quiet_cell
 from .campaign import (canonical_engines, collector_engines, collector_of_engines, engines_for_arm,
                        find_suite, load, populations, same_populations, threads_for,
-                       vendor_engines, vendor_of_engines)
+                       vendor_engines, vendor_of_engines, with_recorded_threads)
 
 
 def known_profiles():
@@ -163,7 +163,7 @@ def check_declaration(manifest, suite, spec, errors, *, rehearsal=False):
     vendor_arm = vendor_of_engines(raw_engines)
     collector_arm = collector_of_engines(raw_engines)
     arm = collector_arm or vendor_arm
-    declared_list = populations(suite, arm)
+    declared_list = populations(suite, arm, manifest.get("target_profile"))
     declared = {}
     for population in declared_list:
         declared.setdefault(population["regime"], []).append(population)
@@ -171,7 +171,7 @@ def check_declaration(manifest, suite, spec, errors, *, rehearsal=False):
     # profile -- but for this vendor arm it may only be a subset of what the suite
     # declares, and the manifest has to say whether it covered the declaration.
     for t in manifest["threads"]["counts"]:
-        if t not in threads_for(suite, manifest["target_profile"]):
+        if t not in threads_for(suite, manifest["target_profile"], arm):
             errors.append(f"threads.counts contains {t}, which the suite does not declare")
         if str(t) not in manifest["threads"]["cpu_sets"]:
             errors.append(f"threads.cpu_sets is missing an entry for {t}T")
@@ -187,6 +187,12 @@ def check_declaration(manifest, suite, spec, errors, *, rehearsal=False):
         declared_families = {f for want in candidates for f in want["families"]}
         declared_n = {n for want in candidates for n in want["n"]}
         declared_batches = {b for want in candidates for b in want["batch"]}
+        declared_threads = {t for want in candidates for t in want.get("threads", [])}
+        if population.get("threads") is not None:
+            extra = [t for t in population["threads"] if t not in declared_threads]
+            if extra:
+                errors.append(f"run_spec.populations[{population['regime']}] contains threads "
+                              f"{extra}, which the suite does not declare for that population")
         for family in population.get("families", []):
             if family not in declared_families:
                 errors.append(f"run_spec.populations[{population['regime']}] contains family "
@@ -260,8 +266,11 @@ def check_declaration(manifest, suite, spec, errors, *, rehearsal=False):
             cells.check_complete_orders(recorded_cells, declared_full)
         except (cells.CellSelectionError, KeyError, TypeError) as exc:
             errors.append(f"run_spec.cells: {exc}")
-    covers = (same_populations(covered, declared_list)
-              and manifest["threads"]["counts"] == threads_for(suite, manifest["target_profile"])
+    covered_for_compare = (with_recorded_threads(covered, manifest["threads"]["counts"])
+                           if any(p.get("threads") is not None for p in declared_list)
+                           else covered)
+    covers = (same_populations(covered_for_compare, declared_list)
+              and manifest["threads"]["counts"] == threads_for(suite, manifest["target_profile"], arm)
               and rs.get("dtypes") == spec["dtypes"]
               and rs.get("order", []) == spec.get("order", [])
               and recorded_engines == declared_engines

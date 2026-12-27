@@ -164,9 +164,9 @@ def declared_cells(suite, arm, profile):
     spec = campaign.run_spec(suite)
     dtypes = [str(v) for v in spec["dtypes"]]
     orders = [str(v) for v in spec.get("order", [""])]
-    threads = [int(t) for t in campaign.threads_for(suite, profile)]
     out, seen = [], set()
-    for pop in campaign.populations(suite, arm):
+    for pop in campaign.populations(suite, arm, profile):
+        threads = [int(t) for t in campaign.population_threads(suite, profile, pop)]
         for family in pop["families"]:
             for shape in pop["n"]:
                 for dtype in dtypes:

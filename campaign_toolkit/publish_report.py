@@ -30,7 +30,8 @@ import pathlib
 import sys
 
 from . import cells, descriptor, hostinfo, quiet_cell, report_run, validate_run
-from .campaign import coverage_of, find_suite, load, page_relative, page_sources, threads_for
+from .campaign import (collector_of_engines, coverage_of, find_suite, load, page_relative,
+                       page_sources, threads_for, vendor_of_engines)
 
 
 def page_header(run_rel):
@@ -312,6 +313,12 @@ def _population_grid_key(manifest):
     )
 
 
+def _population_shape_key(population):
+    return (population["regime"], tuple(population.get("families") or ()),
+            tuple(str(n) for n in (population.get("n") or ())),
+            tuple(int(b) for b in (population.get("batch") or ())))
+
+
 def _host_key(manifest):
     h = manifest.get("host") or {}
     return (h.get("cpu"), h.get("logical_cpus"),
@@ -340,14 +347,22 @@ def _verify_header_key(manifest):
 
 
 def _merge_populations_from_cells(ordered_manifests):
-    """Merge per-regime populations across runs that carry `run_spec.cells`."""
+    """Merge per-regime populations across runs, including per-thread narrowed shards.
+
+    Exact-cell shards and per-thread population-grid runs each record only the populations and
+    budgets they measured; the union per regime is what the joined run covered. A manifest from
+    before populations carried `threads` timed each population at its own `threads.counts`, so
+    that grid is used when any source records the field.
+    """
     order, by_regime = [], {}
     for m in ordered_manifests:
+        counts = (m.get("threads") or {}).get("counts") or ()
         for p in (m.get("run_spec") or {}).get("populations") or ():
             reg = p["regime"]
             if reg not in by_regime:
                 order.append(reg)
-                by_regime[reg] = {"regime": reg, "families": [], "n": [], "batch": [], "skipped": set()}
+                by_regime[reg] = {"regime": reg, "families": [], "n": [], "batch": [],
+                                  "skipped": set(), "threads": [], "has_threads": False}
             entry = by_regime[reg]
             for f in p.get("families") or ():
                 if f not in entry["families"]:
@@ -360,12 +375,21 @@ def _merge_populations_from_cells(ordered_manifests):
                 bi = int(b)
                 if bi not in entry["batch"]:
                     entry["batch"].append(bi)
+            recorded = p.get("threads")
+            if recorded is not None:
+                entry["has_threads"] = True
+            for t in (recorded if recorded is not None else counts):
+                ti = int(t)
+                if ti not in entry["threads"]:
+                    entry["threads"].append(ti)
             entry["skipped"].update(p.get("skipped") or ())
     merged = []
     for reg in order:
         entry = by_regime[reg]
         out = {"regime": entry["regime"], "families": entry["families"],
                "n": entry["n"], "batch": entry["batch"]}
+        if entry["has_threads"]:
+            out["threads"] = entry["threads"]
         if entry["skipped"]:
             out["skipped"] = sorted(entry["skipped"])
         merged.append(out)
@@ -426,6 +450,15 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
     first_rs = first.get("run_spec") or {}
     first_has_cells = first_rs.get("cells") is not None
     first_pop_grid = _population_grid_key(first)
+    has_population_threads = any(
+        p.get("threads") is not None
+        for _, m in normalized
+        for p in (m.get("run_spec") or {}).get("populations") or ()
+    )
+    seen_pop_shapes = {
+        p["regime"]: _population_shape_key(p)
+        for p in first_rs.get("populations") or ()
+    }
 
     for run_dir, m in normalized[1:]:
         if m["suite_id"] != first["suite_id"]:
@@ -518,9 +551,25 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
         if (rs.get("cells") is not None) != first_has_cells:
             sys.exit(f"ERROR: cannot join exact-cell run with population-grid run "
                      f"({first_dir} vs {run_dir}); nothing published")
-        if not first_has_cells and _population_grid_key(m) != first_pop_grid:
-            sys.exit(f"ERROR: mixed run_spec.populations across joined runs ({first_dir} vs {run_dir}); "
-                     f"nothing published")
+        if not first_has_cells:
+            if not has_population_threads:
+                # Without per-population `threads` a manifest timed every population at its
+                # own `threads.counts`; a run that dropped a regime did not measure the whole
+                # grid, so every run must declare the same population grid exactly.
+                if _population_grid_key(m) != first_pop_grid:
+                    sys.exit(f"ERROR: mixed run_spec.populations across joined runs "
+                             f"({first_dir} vs {run_dir}); nothing published")
+            else:
+                # Per-thread runs narrow each population to the budget they measured, and a run
+                # may omit a population that does not measure its budget; the non-thread grid
+                # of every regime any run declares must still agree.
+                for p in rs.get("populations") or ():
+                    shape = _population_shape_key(p)
+                    regime = p["regime"]
+                    if regime in seen_pop_shapes and seen_pop_shapes[regime] != shape:
+                        sys.exit(f"ERROR: mixed run_spec.populations across joined runs "
+                                 f"({first_dir} vs {run_dir}); nothing published")
+                    seen_pop_shapes.setdefault(regime, shape)
 
     # Thread-count disjointness and suite coverage check.
     seen_threads = {}
@@ -534,7 +583,12 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
                          f"{seen_threads[t]} and {run_dir}; nothing published")
             seen_threads[t] = run_dir
 
-    declared_threads = threads_for(suite, first["target_profile"]) if suite is not None else sorted(seen_threads)
+    if suite is not None:
+        engines = (first.get("run_spec") or {}).get("engines") or []
+        arm = collector_of_engines(engines) or vendor_of_engines(engines)
+        declared_threads = threads_for(suite, first["target_profile"], arm)
+    else:
+        declared_threads = sorted(seen_threads)
     if suite is not None and check_coverage:
         unexpected = [t for t in sorted(seen_threads) if t not in declared_threads]
         if unexpected:
@@ -677,20 +731,7 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
         ]
         joined["run_spec"]["populations"] = _merge_populations_from_cells(ordered_manifests)
     else:
-        merged_pops = []
-        for idx, pop in enumerate(ordered_manifests[0]["run_spec"]["populations"]):
-            entry = copy.deepcopy(pop)
-            skipped = sorted({
-                item
-                for m in ordered_manifests
-                for item in (m["run_spec"]["populations"][idx].get("skipped") or ())
-            })
-            if skipped:
-                entry["skipped"] = skipped
-            else:
-                entry.pop("skipped", None)
-            merged_pops.append(entry)
-        joined["run_spec"]["populations"] = merged_pops
+        joined["run_spec"]["populations"] = _merge_populations_from_cells(ordered_manifests)
 
     # Merge failed_cells (if any).
     merged_failed = [

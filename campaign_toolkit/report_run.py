@@ -30,7 +30,7 @@ import sys
 
 import yaml
 
-from . import allocation, descriptor, quiet_cell
+from . import allocation, descriptor, quiet_cell, timing_evidence
 from .campaign import below_timing_baseline, case_dims, load, page_relative, provider_of, same_name
 
 
@@ -959,6 +959,9 @@ def render(manifest, suite, rows, run_dir, *, source_runs=None):
     # on another page. A verify the run narrowed stays visible above the tables (`narrowed_note`),
     # because it changes what the page may claim.
     verdicts_on = bool(report.get("verdicts", True))
+    process_runs = manifest['run_spec']['aa'] * sum(
+        len(timing_evidence.manifest_population_threads(manifest, pop))
+        for pop in manifest['run_spec']['populations'])
     method = (
         verify_note.splitlines() + [""] * bool(cross_verify_lines) + cross_verify_lines + [
             'The recorded timings are in the run directory named in the provenance section below '
@@ -971,8 +974,7 @@ def render(manifest, suite, rows, run_dir, *, source_runs=None):
             *cross_verify_lines,
             f"Each process retains {manifest['timing_policy']['repetitions']} chronological calls; "
             f"{manifest['run_spec']['aa']} complete process sets were declared"
-            + (f", {manifest['run_spec']['aa'] * len(manifest['run_spec']['populations']) * len(manifest['threads']['counts']) - len(manifest['failed_cells'])} of "
-               f"{manifest['run_spec']['aa'] * len(manifest['run_spec']['populations']) * len(manifest['threads']['counts'])} "
+            + (f", {process_runs - len(manifest['failed_cells'])} of {process_runs} "
                f"process runs are recorded (the rest FAILED)." if manifest.get('failed_cells')
                else " and recorded."),
             spread_guide_text(best, within),

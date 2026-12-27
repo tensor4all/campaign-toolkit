@@ -27,6 +27,16 @@ def samples(row, repetitions):
     return values
 
 
+def manifest_population_threads(manifest, population):
+    """The thread budgets one recorded population timed.
+
+    A manifest that records the population's own list (new recordings) is judged by it; a
+    manifest from before that field timed every population at `threads.counts`.
+    """
+    recorded = population.get('threads')
+    return list(recorded) if recorded is not None else list(manifest['threads']['counts'])
+
+
 def expected_cells(manifest):
     spec = manifest['run_spec']
     expected = set()
@@ -45,7 +55,7 @@ def expected_cells(manifest):
     for pop in spec['populations']:
         for family, dtype, order, shape, batch, engine, threads in itertools.product(
                 pop['families'], spec['dtypes'], spec.get('order', ['']), pop['n'],
-                pop['batch'], spec['engines'], manifest['threads']['counts']):
+                pop['batch'], spec['engines'], manifest_population_threads(manifest, pop)):
             m, n, k = cell_identity.shape_dims(shape, family)
             expected.add(tuple(map(str, (pop['regime'], family, dtype, order, m, n, k,
                                          batch, engine, threads))))
@@ -243,7 +253,7 @@ def validate(manifest, run_dir):
     else:
         groups = {(str(pop['regime']), str(t))
                   for pop in manifest['run_spec']['populations']
-                  for t in manifest['threads']['counts']}
+                  for t in manifest_population_threads(manifest, pop)}
     seen_groups = set()
     # The notes an unverified cell carries are not compared with anything checked, but they must be
     # the same in every process set of its group: a variant timed in one set only would leave the

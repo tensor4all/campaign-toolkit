@@ -387,13 +387,14 @@ class PublishJoinTest(unittest.TestCase):
 
     def _create_run(self, threads, *, name=None, v2=False, commit=None, timestamp=None,
                     below_floor=False, observer_caveat=None, with_quiet=False,
-                    mutator=None):
+                    mutator=None, cpu_set=None):
         run_name = name or f"20261224T1200{threads:02d}Z-t{threads}"
         run_dir = self.root / "data/results/fixture-cpu/fixture-kernels" / run_name
         run_dir.mkdir(parents=True, exist_ok=True)
         manifest = self._base_manifest(
             threads, commit=commit, timestamp=timestamp, v2=v2, label=run_name,
             below_floor=below_floor, observer_caveat=observer_caveat, with_quiet=with_quiet,
+            cpu_set=cpu_set,
         )
         if v2:
             vcols = [
@@ -522,6 +523,79 @@ class PublishJoinTest(unittest.TestCase):
             site_html = site.write_site(self.root / "result", root=self.root)
             self.assertTrue(site_html.exists())
             self.assertIn("fixture-kernels", site_html.read_text())
+
+    def test_join_merges_per_thread_narrowed_population_grids(self):
+        def narrowed(t):
+            def mutate(m, _):
+                populations = []
+                for p in m["run_spec"]["populations"]:
+                    populations.append({**p, "threads": [t]})
+                if t in (4, 8):
+                    populations.append({
+                        "regime": "scoped", "families": ["mul", "solve"],
+                        "n": ["4"], "batch": [1], "threads": [t],
+                    })
+                m["run_spec"]["populations"] = populations
+            return mutate
+
+        r1 = self._create_run(1, mutator=narrowed(1))
+        r4 = self._create_run(4, mutator=narrowed(4))
+        r8 = self._create_run(8, mutator=narrowed(8))
+        suite = campaign.load(self.root / SUITE_REL)
+        suite["runs"][0]["populations"].append({
+            "regime": "scoped", "groups": ["core"], "n": ["4"], "batch": [1],
+            "profiles": ["fixture-cpu"], "threads": [4, 8],
+        })
+        sources = [(r, campaign.load(r / "run.yaml")) for r in (r1, r4, r8)]
+        _, joined = publish_report.join_manifests(sources, suite=suite)
+        by_regime = {p["regime"]: p for p in joined["run_spec"]["populations"]}
+        self.assertEqual(by_regime["small"]["threads"], [1, 4, 8])
+        self.assertEqual(by_regime["scoped"]["threads"], [4, 8])
+        self.assertEqual(campaign.coverage_of(suite, joined), "full")
+
+    def test_join_refuses_missing_regime_without_population_threads(self):
+        # A suite whose manifests carry no per-population `threads` (the old shape): every
+        # population was timed at the run's whole `threads.counts`, so a run that dropped a
+        # regime did not measure that regime at its budget. The join must refuse it.
+        suite_path = self.root / SUITE_REL
+        suite = yaml.safe_load(suite_path.read_text())
+        suite["runs"][0]["threads"] = [1, 2]
+        suite["runs"][0]["cpu_sets"] = ["0", "0-1"]
+        suite["runs"][0]["populations"] = [
+            {"regime": "small", "groups": ["core"], "n": ["4", "8"], "batch": [1]},
+            {"regime": "other", "groups": ["core"], "n": ["4"], "batch": [1]},
+        ]
+        suite_path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        self.suite_sha = hashlib.sha256(suite_path.read_bytes()).hexdigest()
+        all_pops = [
+            {"regime": "small", "families": ["mul", "solve"], "n": ["4", "8"], "batch": [1]},
+            {"regime": "other", "families": ["mul", "solve"], "n": ["4"], "batch": [1]},
+        ]
+
+        def populations(regimes):
+            def mutate(m, _):
+                m["run_spec"]["populations"] = [
+                    copy.deepcopy(p) for p in all_pops if p["regime"] in regimes
+                ]
+            return mutate
+
+        r1 = self._create_run(1, cpu_set="0", mutator=populations({"small", "other"}))
+        r2 = self._create_run(2, cpu_set="0-1", mutator=populations({"small"}))
+        sources = [(r, campaign.load(r / "run.yaml")) for r in (r1, r2)]
+        suite = campaign.load(suite_path)
+        with self.assertRaisesRegex(SystemExit, "mixed run_spec.populations"):
+            publish_report.join_manifests(sources, suite=suite)
+
+        # The same grid with no dropped regime still joins and covers the suite.
+        r2_full = self._create_run(
+            2, name="20261224T120002Z-t2full", cpu_set="0-1",
+            mutator=populations({"small", "other"}),
+        )
+        _, joined = publish_report.join_manifests(
+            [(r1, campaign.load(r1 / "run.yaml")), (r2_full, campaign.load(r2_full / "run.yaml"))],
+            suite=suite,
+        )
+        self.assertEqual(campaign.coverage_of(suite, joined), "full")
 
     def test_join_v2_runs_preserves_frequency_warning_observer_caveat_and_quiet_cell(self):
         self._enable_v2_descriptor()
