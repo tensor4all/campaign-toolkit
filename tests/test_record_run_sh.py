@@ -12,42 +12,49 @@ sys.path.insert(0, str(TOOLKIT))
 from campaign_toolkit import record_run  # noqa: E402
 
 
-def run_sh(cmd):
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-        record_run.sh(cmd)
-    return err.getvalue()
-
-
 class ShFailureOutputTest(unittest.TestCase):
     def test_non_zero_exit_prints_captured_stderr_and_raises(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             with self.assertRaises(subprocess.CalledProcessError) as raised:
                 record_run.sh([sys.executable, "-c",
-                               "import sys; sys.stderr.write('--vendor needs a name\\n'); sys.exit(2)"])
+                               "import sys; sys.stderr.write('--vendor' + ' needs a name' + chr(10)); "
+                               "sys.exit(2)"])
         self.assertEqual(raised.exception.returncode, 2)
-        self.assertIn("--vendor needs a name", raised.exception.stderr)
-        self.assertIn("--vendor needs a name", err.getvalue())
+        self.assertEqual(raised.exception.stderr, "--vendor needs a name\n")
+        self.assertEqual(err.getvalue().split("\n", 1)[1],
+                         "--- stderr (tail) ---\n--vendor needs a name\n")
 
     def test_non_zero_exit_prints_captured_stdout(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             with self.assertRaises(subprocess.CalledProcessError):
                 record_run.sh([sys.executable, "-c",
-                               "print('build failed: missing tool'); raise SystemExit(1)"])
-        self.assertIn("build failed: missing tool", err.getvalue())
+                               "print('build failed: ' + 'missing tool'); raise SystemExit(1)"])
+        self.assertEqual(err.getvalue().split("\n", 1)[1],
+                         "--- stdout (tail) ---\nbuild failed: missing tool\n")
 
-    def test_non_zero_exit_prints_the_tail_of_long_output(self):
+    def test_tail_limit_keeps_exactly_4000_characters(self):
+        text = "H" + "m" * 3998 + "T"
+        self.assertEqual(len(text), 4000)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             with self.assertRaises(subprocess.CalledProcessError):
                 record_run.sh([sys.executable, "-c",
-                               "print('HEAD' + '_MARKER' + 'x' * 5000 + 'TAIL' + '_MARKER'); "
-                               "raise SystemExit(1)"])
-        printed = err.getvalue()
-        self.assertIn("TAIL_MARKER", printed)
-        self.assertNotIn("HEAD_MARKER", printed)
+                               "import sys; sys.stdout.write('H' + 'm' * 3998 + 'T'); sys.exit(1)"])
+        self.assertEqual(err.getvalue().split("\n", 1)[1],
+                         "--- stdout (tail) ---\n" + text + "\n")
+
+    def test_tail_limit_drops_the_character_before_the_last_4000(self):
+        text = "H" + "m" * 3999 + "T"
+        self.assertEqual(len(text), 4001)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(subprocess.CalledProcessError):
+                record_run.sh([sys.executable, "-c",
+                               "import sys; sys.stdout.write('H' + 'm' * 3999 + 'T'); sys.exit(1)"])
+        self.assertEqual(err.getvalue().split("\n", 1)[1],
+                         "--- stdout (tail) ---\n" + text[1:] + "\n")
 
     def test_success_is_unchanged_and_quiet(self):
         err = io.StringIO()
