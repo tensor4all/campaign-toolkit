@@ -16,7 +16,7 @@ import sys
 from . import cells, descriptor, diagnostics, frequency, hostinfo, jsonschema_lite, quiet_cell
 from .campaign import (canonical_engines, collector_engines, collector_of_engines, engines_for_arm,
                        find_suite, load, populations, same_populations, threads_for,
-                       vendor_engines, vendor_of_engines)
+                       vendor_engines, vendor_of_engines, with_recorded_threads)
 
 
 def known_profiles():
@@ -266,7 +266,10 @@ def check_declaration(manifest, suite, spec, errors, *, rehearsal=False):
             cells.check_complete_orders(recorded_cells, declared_full)
         except (cells.CellSelectionError, KeyError, TypeError) as exc:
             errors.append(f"run_spec.cells: {exc}")
-    covers = (same_populations(covered, declared_list)
+    covered_for_compare = (with_recorded_threads(covered, manifest["threads"]["counts"])
+                           if any(p.get("threads") is not None for p in declared_list)
+                           else covered)
+    covers = (same_populations(covered_for_compare, declared_list)
               and manifest["threads"]["counts"] == threads_for(suite, manifest["target_profile"], arm)
               and rs.get("dtypes") == spec["dtypes"]
               and rs.get("order", []) == spec.get("order", [])

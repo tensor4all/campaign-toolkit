@@ -523,6 +523,35 @@ class PublishJoinTest(unittest.TestCase):
             self.assertTrue(site_html.exists())
             self.assertIn("fixture-kernels", site_html.read_text())
 
+    def test_join_merges_per_thread_narrowed_population_grids(self):
+        def narrowed(t):
+            def mutate(m, _):
+                populations = []
+                for p in m["run_spec"]["populations"]:
+                    populations.append({**p, "threads": [t]})
+                if t in (4, 8):
+                    populations.append({
+                        "regime": "scoped", "families": ["mul", "solve"],
+                        "n": ["4"], "batch": [1], "threads": [t],
+                    })
+                m["run_spec"]["populations"] = populations
+            return mutate
+
+        r1 = self._create_run(1, mutator=narrowed(1))
+        r4 = self._create_run(4, mutator=narrowed(4))
+        r8 = self._create_run(8, mutator=narrowed(8))
+        suite = campaign.load(self.root / SUITE_REL)
+        suite["runs"][0]["populations"].append({
+            "regime": "scoped", "groups": ["core"], "n": ["4"], "batch": [1],
+            "profiles": ["fixture-cpu"], "threads": [4, 8],
+        })
+        sources = [(r, campaign.load(r / "run.yaml")) for r in (r1, r4, r8)]
+        _, joined = publish_report.join_manifests(sources, suite=suite)
+        by_regime = {p["regime"]: p for p in joined["run_spec"]["populations"]}
+        self.assertEqual(by_regime["small"]["threads"], [1, 4, 8])
+        self.assertEqual(by_regime["scoped"]["threads"], [4, 8])
+        self.assertEqual(campaign.coverage_of(suite, joined), "full")
+
     def test_join_v2_runs_preserves_frequency_warning_observer_caveat_and_quiet_cell(self):
         self._enable_v2_descriptor()
         r1 = self._create_run(1, v2=True, with_quiet=True)

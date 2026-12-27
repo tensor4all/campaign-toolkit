@@ -151,6 +151,18 @@ def populations(suite: dict, vendor: "str | None" = None,
     return out
 
 
+def with_recorded_threads(populations: list, counts) -> list:
+    """Populations with a missing `threads` field read as the manifest's own counts.
+
+    A manifest recorded before populations carried their effective thread list timed every
+    population at `threads.counts`; comparing it with a scoped declaration has to use that
+    grid, not an empty one.
+    """
+    filled = [int(t) for t in counts]
+    return [p if p.get("threads") is not None else {**p, "threads": filled}
+            for p in populations]
+
+
 def same_populations(covered: list, declared: list) -> bool:
     """Whether the covered populations equal the declared grid per regime.
 
@@ -280,6 +292,20 @@ def check_cpu_sets(suite: dict, profiles=None) -> None:
             # positions in it, so the list would pin them to some other row's CPUs.
             raise SystemExit(f"ERROR: profile_threads names {sorted(scoped)}, but cpu_sets is one list "
                              f"paired with `threads`; write cpu_sets as a mapping from profile to list")
+        named = list(dict.fromkeys(suite.get("required_profiles", [])
+                                   + suite.get("optional_profiles", [])))
+        by_name = {p.get("name"): p for p in (profiles or [])}
+        for profile in named:
+            declared_profile = by_name.get(profile)
+            if declared_profile is not None and declared_profile.get("pinned") is False:
+                continue
+            resolved = threads_for(suite, profile)
+            if resolved != threads:
+                # Population `threads` can add budgets the shared list has no positions for;
+                # pairing by position would pin the wrong budget or raise an IndexError.
+                raise SystemExit(f"ERROR: population threads give {profile!r} the budgets {resolved}, "
+                                 f"but cpu_sets is one list {sets} paired with `threads` {threads}; "
+                                 f"write cpu_sets as a mapping from profile to list")
         _check_pairs(threads, sets, "")
 
 
@@ -439,6 +465,8 @@ def coverage_of(suite: dict, manifest: dict) -> str:
     got = rs.get("populations", [])
     if not got:
         return "declaration-changed"
+    if _has_population_scope(suite):
+        got = with_recorded_threads(got, manifest.get("threads", {}).get("counts") or [])
     subset = all(population_covers(p, want) for p in got)
     # A run recorded under a historical engine name covers the engine of its current name.
     recorded = canonical_engines(recorded_raw)

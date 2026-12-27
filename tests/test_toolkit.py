@@ -2914,6 +2914,52 @@ class CpuSetsTest(unittest.TestCase):
         campaign.check_cpu_sets(swapped)
         got, _ = campaign.cpu_sets_for(swapped, evo2, [1, 8])
         self.assertEqual(got, {"1": "8", "8": "0-7"})
+        # A single shared cpu_sets list cannot pair with budgets a population adds; refuse it
+        # instead of pinning by position in the sorted union.
+        flat = copy.deepcopy(suite)
+        flat["runs"][0]["threads"] = [8, 1]
+        flat["runs"][0]["cpu_sets"] = ["0-7", "8"]
+        flat["runs"][0]["populations"][-1]["threads"] = [1, 4]
+        with self.assertRaisesRegex(SystemExit, "mapping"):
+            campaign.check_cpu_sets(flat)
+        # A population whose budgets stay inside the shared grid does not change the pairing.
+        subset = copy.deepcopy(suite)
+        subset["runs"][0]["threads"] = [1, 4, 8]
+        subset["runs"][0]["cpu_sets"] = ["0", "0-3", "0-7"]
+        subset["runs"][0]["populations"][-1]["threads"] = [4, 8]
+        campaign.check_cpu_sets(subset)
+        got, _ = campaign.cpu_sets_for(subset, evo2, [4, 8])
+        self.assertEqual(got, {"4": "0-3", "8": "0-7"})
+
+    def test_manifest_without_population_threads_keeps_its_coverage(self):
+        suite = {
+            "required_profiles": [],
+            "optional_profiles": ["zen5-cpu", "evo2-zen5-16c"],
+            "family_groups": {"g": ["householder_factor"]},
+            "runs": [{
+                "threads": [8],
+                "cpu_sets": {"zen5-cpu": ["4-11"], "evo2-zen5-16c": ["8", "0-3", "0-7", "0-15"]},
+                "dtypes": ["f64"], "engines": ["algo-lane"],
+                "populations": [
+                    {"regime": "all", "groups": ["g"], "n": ["8"], "batch": [1]},
+                    {"regime": "scoped", "groups": ["g"], "n": ["16x8"], "batch": [1],
+                     "profiles": ["evo2-zen5-16c"], "threads": [1, 4, 8, 16]},
+                ],
+            }],
+        }
+        old_manifest = {
+            "target_profile": "zen5-cpu", "threads": {"counts": [8]},
+            "run_spec": {
+                "populations": [{"regime": "all", "families": ["householder_factor"],
+                                 "n": ["8"], "batch": [1]}],
+                "dtypes": ["f64"], "engines": ["algo-lane"],
+            },
+        }
+        with mock.patch.object(campaign, "vendor_of_engines", return_value=None), \
+                mock.patch.object(campaign, "collector_of_engines", return_value=None), \
+                mock.patch.object(campaign, "engines_for_vendor", return_value=["algo-lane"]), \
+                mock.patch.object(campaign, "canonical_engines", side_effect=list):
+            self.assertEqual(campaign.coverage_of(suite, old_manifest), "full")
 
     def test_threads_for_drops_budgets_of_a_population_the_arm_dropped(self):
         suite = {

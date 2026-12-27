@@ -245,7 +245,9 @@ The suite-wide thread grid for a profile is the union of its base grid and the `
 populations that profile measures; an arm narrowed by `vendor_families`/`collector_families` only
 inherits budgets from the populations it still declares. A `cpu_sets` entry for a profile is paired
 by position with that same resolved grid, so `check_cpu_sets` refuses a list whose length or CPUs do
-not match every budget the profile actually measures. A recording writes the effective `threads`
+not match every budget the profile actually measures. A single shared `cpu_sets` list cannot name
+positions for budgets that only a population adds; write `cpu_sets` as a mapping from profile to
+list when population `threads` widen the suite grid. A recording writes the effective `threads`
 list into each population of `run_spec.populations` (including populations that inherit the grid),
 and timing v2 evidence, coverage and joins read it there; a manifest without the field keeps the
 older behaviour of timing every population at `threads.counts`. `--threads` and `--regimes` narrow
