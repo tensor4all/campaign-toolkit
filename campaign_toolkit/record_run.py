@@ -1771,7 +1771,15 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                 sys.exit(f"ERROR: {sorted(unknown)} are not declared by this suite")
             covered = [dict(p, n=[s for s in p["n"] if s in wanted]) for p in covered]
             covered = [p for p in covered if p["n"]]
-        threads = [int(t) for t in args.threads.split(",")] if args.threads else declared_threads
+        if args.threads:
+            threads = [int(t) for t in args.threads.split(",")]
+            undeclared = [t for t in threads if t not in declared_threads]
+            if undeclared:
+                sys.exit(f"ERROR: --threads names {undeclared}, which this suite does not declare "
+                         f"for profile {args.profile!r} ({declared_threads}); nothing was built or "
+                         f"measured")
+        else:
+            threads = declared_threads
         # Keep only populations that measure a selected budget, and record the budgets this run
         # actually selected for each of them (a --threads/--regimes run covers only those).
         narrowed, kept_threads = [], set()
@@ -2212,7 +2220,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         else:
             pop_verify_threads = [t for t in pop_threads(population)
                                   if str(t) in {str(v) for v in verify_threads}]
-        if verify_budget is not None and not pop_verify_threads:
+        if selected_cells is None and verify_budget is not None and not pop_verify_threads:
             sys.exit(f"ERROR: verify.threads is {verify_budget}, which population "
                      f"{population['regime']!r} does not measure; it would be timed but never "
                      f"verified")

@@ -13,7 +13,7 @@ import pathlib
 import sys
 
 from . import descriptor, jsonschema_lite, quiet_cell
-from .campaign import check_cpu_sets, load
+from .campaign import check_cpu_sets, load, population_threads, populations
 
 
 def cpu_set(text) -> set:
@@ -218,6 +218,16 @@ def check(root, out=None) -> list:
                             f"it was written for (`cpu_sets: {{{named[0]}: {sets}}}`), and the others "
                             f"take their own thread_rows")
         problems += check_profile_threads(path, suite, named, d)
+        verify_threads = (suite.get("verify") or {}).get("threads")
+        if verify_threads is not None:
+            for profile in named:
+                for population in populations(suite, None, profile):
+                    budgets = population_threads(suite, profile, population)
+                    if int(verify_threads) not in {int(t) for t in budgets}:
+                        problems.append(
+                            f"{path}: verify.threads is {verify_threads}, which population "
+                            f"{population['regime']!r} does not measure on {profile!r}; a grid run "
+                            f"would time it but never verify it")
         verify_arms = (suite.get("verify") or {}).get("arms") or []
         arm_names = [a["name"] for a in verify_arms]
         dup_arms = sorted({name for name in arm_names if arm_names.count(name) > 1})

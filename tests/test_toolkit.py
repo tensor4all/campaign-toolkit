@@ -2931,6 +2931,39 @@ class CpuSetsTest(unittest.TestCase):
         got, _ = campaign.cpu_sets_for(subset, evo2, [4, 8])
         self.assertEqual(got, {"4": "0-3", "8": "0-7"})
 
+    def test_old_manifest_validates_against_scoped_suite_without_population_threads(self):
+        suite = {
+            "required_profiles": [],
+            "optional_profiles": ["zen5-cpu", "evo2-zen5-16c"],
+            "family_groups": {"g": ["householder_factor"]},
+            "runs": [{
+                "threads": [8],
+                "cpu_sets": {"zen5-cpu": ["4-11"], "evo2-zen5-16c": ["8", "0-3", "0-7", "0-15"]},
+                "dtypes": ["f64"], "engines": ["algo-lane"],
+                "populations": [
+                    {"regime": "all", "groups": ["g"], "n": ["8"], "batch": [1]},
+                    {"regime": "scoped", "groups": ["g"], "n": ["16x8"], "batch": [1],
+                     "profiles": ["evo2-zen5-16c"], "threads": [1, 4, 8, 16]},
+                ],
+            }],
+        }
+        manifest = {
+            "target_profile": "zen5-cpu",
+            "threads": {"counts": [8], "cpu_sets": {"8": "4-11"}},
+            "run_spec": {
+                "populations": [{"regime": "all", "families": ["householder_factor"],
+                                 "n": ["8"], "batch": [1]}],
+                "dtypes": ["f64"], "engines": ["algo-lane"], "covers_declared_suite": True,
+            },
+        }
+        errors = []
+        with mock.patch.object(validate_run, "vendor_of_engines", return_value=None), \
+                mock.patch.object(validate_run, "collector_of_engines", return_value=None), \
+                mock.patch.object(validate_run, "engines_for_arm", return_value=["algo-lane"]), \
+                mock.patch.object(validate_run, "canonical_engines", side_effect=list):
+            validate_run.check_declaration(manifest, suite, campaign.run_spec(suite), errors)
+        self.assertEqual(errors, [])
+
     def test_manifest_without_population_threads_keeps_its_coverage(self):
         suite = {
             "required_profiles": [],
@@ -3034,10 +3067,6 @@ class CpuSetsTest(unittest.TestCase):
                 mock.patch.object(campaign, "canonical_engines", side_effect=list):
             self.assertEqual(campaign.coverage_of(suite, joined), "full")
             self.assertEqual(campaign.coverage_of(suite, one), "full")
-        self.assertNotEqual(
-            publish_report._population_grid_key(manifest([{**decl[0], "threads": [1]}], [1])),
-            publish_report._population_grid_key(manifest([{**decl[0], "threads": [4]}], [4])),
-        )
 
     def test_the_suite_schema_takes_population_profiles_and_threads(self):
         import json
@@ -3070,6 +3099,15 @@ class CpuSetsTest(unittest.TestCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("CAMPAIGN_DESCRIPTOR", None)
             self.assertEqual(declarations.check(root, out=out), [], out.getvalue())
+        suite["verify"] = {"threads": 4}
+        path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        out = io.StringIO()
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CAMPAIGN_DESCRIPTOR", None)
+            problems = declarations.check(root, out=out)
+        self.assertTrue(any("verify.threads is 4" in p and "does not measure" in p
+                            for p in problems), problems)
+        suite.pop("verify")
         suite["runs"][0]["populations"][-1]["threads"] = [1, 16]
         path.write_text(yaml.safe_dump(suite, sort_keys=False))
         out = io.StringIO()

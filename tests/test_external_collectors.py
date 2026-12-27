@@ -427,6 +427,76 @@ class ExternalCollectorTest(unittest.TestCase):
                 SystemExit, r"verify\.threads is 4, which population 'batch-small' does not measure"):
             self._record_scoped(["f64"], label="verifybad", mutate=mutate)
 
+    def test_scoped_population_per_thread_runs_join_full(self):
+        path = self.root / "benchmarks/suites/comp.yaml"
+        suite = yaml.safe_load(path.read_text())
+        suite["runs"][0]["populations"] = [
+            p for p in suite["runs"][0]["populations"] if p["regime"] != "scaling"]
+        suite["runs"][0]["populations"].append(
+            {"regime": "scaling", "groups": ["basic"], "n": ["4"], "batch": [1],
+             "profiles": ["test-unpinned"], "threads": [1, 2, 4]})
+        path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        _git(self.root, "commit", "-qam", "scoped", "--allow-empty")
+        fake_toolkit = {"commit": "1" * 40, "dirty": False, "measured_path": str(TOOLKIT_ROOT)}
+        runs = []
+        for t in ("1", "2", "4"):
+            with (mock.patch.object(record_run, "toolkit_identity", return_value=fake_toolkit),
+                  mock.patch.object(record_run, "source_changed", return_value=False),
+                  mock.patch.object(record_run, "require_boost_disabled", return_value=None)):
+                rc = record_run.main([
+                    "test-unpinned", "comp", "--collector", "pyfake",
+                    "--external-provider-json", str(self.provider_json),
+                    "--allow-local-commits", "--no-publish",
+                    "--aa", "2", "--reps", "3", "--prime-ms", "1",
+                    "--threads", t, "--label", f"join-{t}",
+                ], root=self.root)
+            self.assertEqual(rc, 0)
+            run_dir = sorted((self.root / "data/results/test-unpinned/comp").glob(f"*-join-{t}"))[-1]
+            runs.append((run_dir, campaign.load(run_dir / "run.yaml")))
+        suite = campaign.load(path)
+        _, joined = publish_report.join_manifests(runs, suite=suite)
+        by_regime = {p["regime"]: p for p in joined["run_spec"]["populations"]}
+        self.assertEqual(by_regime["batch-small"]["threads"], [2])
+        self.assertEqual(by_regime["scaling"]["threads"], [1, 2, 4])
+        self.assertEqual(campaign.coverage_of(suite, joined), "full")
+
+    def test_exact_cell_selection_allows_verify_threads_elsewhere(self):
+        def mutate(suite):
+            suite["runs"][0]["threads"] = [1, 2]
+            suite["runs"][0]["cpu_sets"] = {"test-unpinned": ["0", "0-1"]}
+            suite["runs"][0]["populations"] = [
+                {"regime": "batch-small", "groups": ["basic"], "n": ["4"], "batch": [16]},
+                {"regime": "other", "groups": ["basic"], "n": ["4"], "batch": [16]},
+            ]
+            suite["verify"] = {"n": ["4"], "threads": 2}
+
+        rc, manifest, _ = self._record_scoped(
+            ["f64"], label="cellsverify", mutate=mutate,
+            extra=("--cells", "batch-small/cholesky/4/f64/-/2",
+                   "--cells", "other/cholesky/4/f64/-/1"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            sorted((c["regime"], c["threads"]) for c in manifest["run_spec"]["cells"]),
+            [("batch-small", 2), ("other", 1)])
+        self.assertEqual(manifest["threads"]["counts"], [1, 2])
+        self.assertTrue(any("verify-batch-small-2t" in name
+                            for name in manifest.get("verification_files", [])))
+        self.assertFalse(any("verify-other-1t" in name
+                             for name in manifest.get("verification_files", [])))
+
+    def test_undeclared_threads_are_refused_by_name(self):
+        def unscoped(suite):
+            suite["runs"][0]["threads"] = [2]
+            suite["runs"][0]["populations"] = [
+                {"regime": "batch-small", "groups": ["basic"], "n": ["4"], "batch": [16]},
+            ]
+        for scoped, mutate in ((True, None), (False, unscoped)):
+            with self.subTest(scoped=scoped):
+                with self.assertRaisesRegex(SystemExit, r"99"):
+                    self._record_scoped(
+                        ["f64"], extra=("--threads", "2,99"),
+                        label=f"badthreads-{scoped}", mutate=mutate)
+
     def test_record_validate_report_and_publish_external_collector_v2(self):
         fake_toolkit = {"commit": "1" * 40, "dirty": False, "measured_path": str(TOOLKIT_ROOT)}
         with (mock.patch.object(record_run, "toolkit_identity", return_value=fake_toolkit),

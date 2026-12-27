@@ -308,8 +308,7 @@ def _population_grid_key(manifest):
     return tuple(
         (p["regime"], tuple(p.get("families") or ()),
          tuple(str(n) for n in (p.get("n") or ())),
-         tuple(int(b) for b in (p.get("batch") or ())),
-         tuple(int(t) for t in (p.get("threads") or ())))
+         tuple(int(b) for b in (p.get("batch") or ())))
         for p in (manifest.get("run_spec") or {}).get("populations") or ()
     )
 
@@ -450,7 +449,7 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
     first_verify = _verify_header_key(first)
     first_rs = first.get("run_spec") or {}
     first_has_cells = first_rs.get("cells") is not None
-    first_pop_shapes = {
+    seen_pop_shapes = {
         p["regime"]: _population_shape_key(p)
         for p in first_rs.get("populations") or ()
     }
@@ -549,12 +548,14 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
         if not first_has_cells:
             # Per-thread runs narrow each population to the budget they measured, and a run may
             # omit a population that does not measure its budget; the non-thread grid of every
-            # regime they share must still be the same declaration.
+            # regime any run declares must still agree.
             for p in rs.get("populations") or ():
                 shape = _population_shape_key(p)
-                if p["regime"] in first_pop_shapes and first_pop_shapes[p["regime"]] != shape:
+                regime = p["regime"]
+                if regime in seen_pop_shapes and seen_pop_shapes[regime] != shape:
                     sys.exit(f"ERROR: mixed run_spec.populations across joined runs "
                              f"({first_dir} vs {run_dir}); nothing published")
+                seen_pop_shapes.setdefault(regime, shape)
 
     # Thread-count disjointness and suite coverage check.
     seen_threads = {}
