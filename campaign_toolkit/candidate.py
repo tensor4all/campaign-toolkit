@@ -269,3 +269,48 @@ def fork_comparison(baseline_run, candidate_run, fork_engine, cells=None):
                      'rotation_averaged_ratio': ratio,
                      'candidate_between_start_sd_ms': statistics.stdev([cand[r] for r in shared])})
     return rows
+
+
+SPREAD_THRESHOLD = 0.05
+NOISE_FLOOR = 0.02
+
+
+def _beyond(ratio, threshold):
+    return ratio > 1.0 + threshold or ratio < 1.0 - threshold
+
+
+def two_run_classification(ratios, control_ratio, threshold=SPREAD_THRESHOLD):
+    """Classify a cell compared in two runs, given each run's candidate/baseline ratio.
+
+    A ratio above 1 is slower and below 1 faster. When both runs are beyond `threshold` on the
+    same side the cell keeps the existing faster/slower classification; beyond `threshold` in
+    opposite directions it stays inside the recorded spread. Otherwise, when both runs are on the
+    same side and beyond `NOISE_FLOOR` and the control arm reproduces (its ratio stays within the
+    same threshold), the cell is reported as slower/faster in both runs; a pair whose runs are
+    not both beyond `NOISE_FLOOR` stays inside the recorded spread. The caller passes the control
+    ratio farthest from 1.0; the 5% tolerance is applied here.
+    """
+    if len(ratios) != 2:
+        raise ValueError('two-run classification needs exactly two run ratios')
+    first, second = ratios
+    if min(first, second, control_ratio) <= 0:
+        raise ValueError('ratios must be positive')
+    beyond = [_beyond(ratio, threshold) for ratio in (first, second)]
+    sides = [1 if ratio > 1.0 else -1 if ratio < 1.0 else 0 for ratio in (first, second)]
+    if all(beyond):
+        if sides[0] != 0 and sides[0] == sides[1]:
+            return 'slower' if sides[0] > 0 else 'faster'
+        return 'inside the recorded spread (beyond 5 %)'
+    if sides[0] != 0 and sides[0] == sides[1]:
+        floored = [_beyond(ratio, NOISE_FLOOR) for ratio in (first, second)]
+        if all(floored) and not _beyond(control_ratio, threshold):
+            return 'slower in both runs' if sides[0] > 0 else 'faster in both runs'
+    return 'inside the recorded spread (beyond 5 %)'
+
+
+def two_run_line(cell, ratios, control_ratio, control='control',
+                 threshold=SPREAD_THRESHOLD):
+    """One report line for a cell compared in two runs, keeping both ratios and the control."""
+    classification = two_run_classification(ratios, control_ratio, threshold)
+    return (f'{cell}: {ratios[0]:.3f} and {ratios[1]:.3f} over 2 runs '
+            f'({control} control {control_ratio:.3f}): {classification}')
