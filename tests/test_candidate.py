@@ -258,6 +258,30 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(sorted(row['cell'][5] for row in rows), ['', 'variant-a'])
 
 
+class TwoRunClassificationTest(unittest.TestCase):
+    """A 2-4% agreeing pair with a reproducing control is a finding, not inside the spread."""
+
+    def test_an_agreeing_pair_with_a_reproducing_control_is_slower_in_both_runs(self):
+        self.assertEqual(candidate.two_run_classification([1.04, 1.04], 1.01),
+                         'slower in both runs')
+        self.assertEqual(candidate.two_run_classification([0.96, 0.96], 1.01),
+                         'faster in both runs')
+        self.assertEqual(
+            candidate.two_run_line('lu/f64', [1.04, 1.04], 1.01, control='faer'),
+            'lu/f64: 1.040 and 1.040 over 2 runs (faer control 1.010): slower in both runs')
+
+    def test_a_control_that_moved_more_than_five_percent_keeps_the_old_wording(self):
+        for control in (1.06, 0.94):
+            self.assertEqual(candidate.two_run_classification([1.04, 1.04], control),
+                             'inside the recorded spread (beyond 5 %)')
+        self.assertEqual(candidate.two_run_classification([1.04, 0.96], 1.01),
+                         'inside the recorded spread (beyond 5 %)')
+
+    def test_a_cell_beyond_five_percent_behaves_as_today(self):
+        self.assertEqual(candidate.two_run_classification([1.10, 1.12], 1.01), 'slower')
+        self.assertEqual(candidate.two_run_classification([0.90, 0.88], 1.01), 'faster')
+
+
 if __name__ == '__main__':
     unittest.main()
 

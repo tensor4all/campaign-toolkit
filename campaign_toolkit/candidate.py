@@ -269,3 +269,40 @@ def fork_comparison(baseline_run, candidate_run, fork_engine, cells=None):
                      'rotation_averaged_ratio': ratio,
                      'candidate_between_start_sd_ms': statistics.stdev([cand[r] for r in shared])})
     return rows
+
+
+SPREAD_THRESHOLD = 0.05
+
+
+def two_run_classification(ratios, control_ratio, threshold=SPREAD_THRESHOLD):
+    """Classify a cell compared in two runs, given each run's candidate/baseline ratio.
+
+    A ratio above 1 is slower and below 1 faster. A cell beyond `threshold` keeps the existing
+    faster/slower classification. Inside it, two runs that agree in direction are reported as
+    slower/faster in both runs when the control arm reproduces (its own ratio stays within the
+    same threshold); otherwise the cell stays inside the recorded spread.
+    """
+    if len(ratios) != 2:
+        raise ValueError('two-run classification needs exactly two run ratios')
+    first, second = ratios
+    if min(first, second, control_ratio) <= 0:
+        raise ValueError('ratios must be positive')
+    directions = [1 if ratio > 1 else -1 if ratio < 1 else 0 for ratio in (first, second)]
+    if any(abs(ratio - 1.0) > threshold for ratio in (first, second)):
+        if all(direction > 0 for direction in directions):
+            return 'slower'
+        if all(direction < 0 for direction in directions):
+            return 'faster'
+        return 'inside the recorded spread (beyond 5 %)'
+    agrees = directions[0] != 0 and directions[0] == directions[1]
+    if agrees and abs(control_ratio - 1.0) <= threshold:
+        return 'slower in both runs' if directions[0] > 0 else 'faster in both runs'
+    return 'inside the recorded spread (beyond 5 %)'
+
+
+def two_run_line(cell, ratios, control_ratio, runs=2, control='control',
+                 threshold=SPREAD_THRESHOLD):
+    """One report line for a cell compared in two runs, keeping both ratios and the control."""
+    classification = two_run_classification(ratios, control_ratio, threshold)
+    return (f'{cell}: {ratios[0]:.3f} and {ratios[1]:.3f} over {runs} runs '
+            f'({control} control {control_ratio:.3f}): {classification}')
