@@ -449,6 +449,12 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
     first_verify = _verify_header_key(first)
     first_rs = first.get("run_spec") or {}
     first_has_cells = first_rs.get("cells") is not None
+    first_pop_grid = _population_grid_key(first)
+    has_population_threads = any(
+        p.get("threads") is not None
+        for _, m in normalized
+        for p in (m.get("run_spec") or {}).get("populations") or ()
+    )
     seen_pop_shapes = {
         p["regime"]: _population_shape_key(p)
         for p in first_rs.get("populations") or ()
@@ -546,16 +552,24 @@ def join_manifests(source_runs, suite=None, *, check_coverage=True):
             sys.exit(f"ERROR: cannot join exact-cell run with population-grid run "
                      f"({first_dir} vs {run_dir}); nothing published")
         if not first_has_cells:
-            # Per-thread runs narrow each population to the budget they measured, and a run may
-            # omit a population that does not measure its budget; the non-thread grid of every
-            # regime any run declares must still agree.
-            for p in rs.get("populations") or ():
-                shape = _population_shape_key(p)
-                regime = p["regime"]
-                if regime in seen_pop_shapes and seen_pop_shapes[regime] != shape:
+            if not has_population_threads:
+                # Without per-population `threads` a manifest timed every population at its
+                # own `threads.counts`; a run that dropped a regime did not measure the whole
+                # grid, so every run must declare the same population grid exactly.
+                if _population_grid_key(m) != first_pop_grid:
                     sys.exit(f"ERROR: mixed run_spec.populations across joined runs "
                              f"({first_dir} vs {run_dir}); nothing published")
-                seen_pop_shapes.setdefault(regime, shape)
+            else:
+                # Per-thread runs narrow each population to the budget they measured, and a run
+                # may omit a population that does not measure its budget; the non-thread grid
+                # of every regime any run declares must still agree.
+                for p in rs.get("populations") or ():
+                    shape = _population_shape_key(p)
+                    regime = p["regime"]
+                    if regime in seen_pop_shapes and seen_pop_shapes[regime] != shape:
+                        sys.exit(f"ERROR: mixed run_spec.populations across joined runs "
+                                 f"({first_dir} vs {run_dir}); nothing published")
+                    seen_pop_shapes.setdefault(regime, shape)
 
     # Thread-count disjointness and suite coverage check.
     seen_threads = {}
