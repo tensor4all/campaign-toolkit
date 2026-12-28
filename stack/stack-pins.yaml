@@ -19,23 +19,24 @@
 # `campaign_toolkit/stack/stack-pins.yaml` is the packaged copy that an installed toolkit
 # reads; a test fails if the two differ. Edit this one and copy it over.
 #
-# State: colmat 0.35.0 (v0.35.0, colmat-rs#392), the releases of
-# 2026-10-30, tlinalg-rs main at 68d84a80 (untagged, three commits past v0.17.0), tenferro-rs 0.15.1
-# (v0.15.1, tenferro-rs#3255), tensor4all-rs main, whose own git dependency stays on tenferro v0.8.0,
-# and tcontract-rs main (untagged, at the canonical ZQCBench seed manifest, L2 diagnostic controls,
-# boundary protocol b1, and the ZQCBench routine-vs-heavy tier/corpus update). Every declared tag
-# and crates.io source commit is checked with `python -m campaign_toolkit.stack --remote`;
-# tlinalg-rs and tcontract-rs main have no remote tag.
+# State: colmat-rs main at ab8af9df (untagged, 39 commits past v0.37.0; measured by the
+# 2026-12-28 evo2 weekly), tlinalg-rs main at 68d84a80 (untagged, three commits past v0.17.0),
+# tenferro-rs 0.15.1 (v0.15.1, tenferro-rs#3255), tensor4all-rs main, whose own git dependency stays
+# on tenferro v0.8.0, and tcontract-rs main (untagged, at the canonical ZQCBench seed manifest, L2
+# diagnostic controls, boundary protocol b1, and the ZQCBench routine-vs-heavy tier/corpus update).
+# Every declared tag and crates.io source commit is checked with
+# `python -m campaign_toolkit.stack --remote`; colmat-rs, tlinalg-rs and tcontract-rs main have no
+# remote tag.
 schema_version: 1
 
 libraries:
   colmat:
     repo: https://github.com/tensor4all/colmat-rs
     crate: colmat
-    version: "0.35.0"
-    tag: v0.35.0
-    commit: 7b9ad9af145a9ee61eff22def10fdc9453562398
-    note: "colmat 0.35.0 (colmat-rs #392), 7b9ad9af1, reachable from colmat-rs main (main is 5960f67, two commits ahead); tagged v0.35.0 and published on crates.io as colmat 0.35.0. Previous entry was 81560db9 (colmat-rs #296, t4a-private-gemm-x86 0.1.30)."
+    version: null
+    tag: null
+    commit: ab8af9df84e730a7fffcbe39fb53e5db096a528d
+    note: "colmat-rs origin/main at ab8af9df, 39 commits past v0.37.0 (the nearest reachable release tag), measured by the 2026-12-28 evo2 weekly (evo2-zen5-16c, MKL/OpenBLAS/AOCL arms; colmat-benchmark#405); untagged on main, and v0.37.1 is tagged on release/0.37 and is not an ancestor of main, so no tag or version is claimed here. Previous entry was 7b9ad9af1 (colmat 0.35.0, colmat-rs#392)."
   faer-upstream:
     repo: https://codeberg.org/sarah-quinones/faer
     crate: faer
@@ -106,9 +107,9 @@ repositories:
         file: pins/colmat.rev
         library: colmat
         field: commit
-        # colmat-benchmark moves pins/colmat.rev to 7b9ad9af1 (colmat 0.35.0) in the PR that
-        # records the ohtaka colmat-0.35 campaign; earlier pages stay at 81560db9 and 93da6217,
-        # the revisions they were measured at.
+        # colmat-benchmark moves pins/colmat.rev to ab8af9df (colmat-rs origin/main) in the PR
+        # that records the 2026-12-28 evo2 weekly (colmat-benchmark#405); earlier pages stay at
+        # 7b9ad9af1 (colmat 0.35.0), 81560db9 and 93da6217, the revisions they were measured at.
         # The file was `pins/t4a-faer.rev` until colmat-benchmark#113 named it after the library.
       - {kind: rev-file, file: pins/upstream-faer.rev, library: faer-upstream, field: tag}
     run_dirs: [data/results/*/*/*]
