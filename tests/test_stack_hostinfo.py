@@ -363,9 +363,9 @@ class StackFilesTest(unittest.TestCase):
         self.assertTrue(commits["tcontract-v1"].startswith("0df08df"))
         self.assertTrue(commits["cpueinsum"].startswith("124aa12"))
         self.assertTrue(commits["einsum-corpus"].startswith("753c0b3"))
-        self.assertEqual(commits["tenferro"], "4a9a7fdca885c1717fdf5a7c7c6246920e796dcd")
-        self.assertEqual(libs["tenferro"]["version"], "0.15.1")
-        self.assertEqual(libs["tenferro"]["tag"], "v0.15.1")
+        self.assertEqual(commits["tenferro"], "99666418ed3522d8b4369101ccf3826fdb006a39")
+        self.assertIsNone(libs["tenferro"]["version"])
+        self.assertIsNone(libs["tenferro"]["tag"])
         self.assertTrue(commits["tensor4all-rs"].startswith("12f14b9"))
         self.assertEqual(libs["faer-upstream"]["tag"], "faer-v0.24.4")
 
@@ -402,17 +402,17 @@ class StackRemoteTest(unittest.TestCase):
         self.assertEqual(stackmod.remote_problems(self.stack, self.tags(), self.crates()), [])
 
     def test_a_missing_or_moved_tag_is_named(self):
-        lib = self.libs["tenferro"]
+        lib = self.libs["faer-upstream"]
         missing = stackmod.remote_problems(self.stack, self.tags({(lib["repo"], lib["tag"]): None}), self.crates())
-        self.assertEqual(missing, [f"tenferro: tag {lib['tag']} not found on {lib['repo']}"])
+        self.assertEqual(missing, [f"faer-upstream: tag {lib['tag']} not found on {lib['repo']}"])
         moved = stackmod.remote_problems(self.stack, self.tags({(lib["repo"], lib["tag"]): "2" * 40}), self.crates())
-        self.assertIn(f"tenferro: tag {lib['tag']} is {'2' * 40}", moved[0])
+        self.assertIn(f"faer-upstream: tag {lib['tag']} is {'2' * 40}", moved[0])
 
     def test_an_unpublished_or_foreign_crate_version_is_named(self):
-        lib = self.libs["tenferro"]
+        lib = self.libs["faer-upstream"]
         key = (lib["crate"], lib["version"])
         absent = stackmod.remote_problems(self.stack, self.tags(), self.crates({key: (False, None)}))
-        self.assertEqual(absent, [f"tenferro: {lib['crate']} {lib['version']} is not on crates.io"])
+        self.assertEqual(absent, [f"faer-upstream: {lib['crate']} {lib['version']} is not on crates.io"])
         foreign = stackmod.remote_problems(self.stack, self.tags(), self.crates({key: (True, "3" * 40)}))
         self.assertIn("was published from " + "3" * 40, foreign[0])
         unrecorded = stackmod.remote_problems(self.stack, self.tags(), self.crates({key: (True, None)}))

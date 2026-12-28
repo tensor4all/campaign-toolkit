@@ -21,12 +21,13 @@
 #
 # State: colmat-rs main at ab8af9df (untagged, 39 commits past v0.37.0; measured by the
 # 2026-12-28 evo2 weekly), tlinalg-rs main at 68d84a80 (untagged, three commits past v0.17.0),
-# tenferro-rs 0.15.1 (v0.15.1, tenferro-rs#3255), tensor4all-rs main, whose own git dependency stays
-# on tenferro v0.8.0, and tcontract-rs main (untagged, at the canonical ZQCBench seed manifest, L2
+# tenferro-rs main at 99666418 (untagged, 9 commits past v0.19.0; measured by the 2026-12-28
+# nightly linux-cpu run 52351103390), tensor4all-rs main, whose own git dependency stays on
+# tenferro v0.8.0, and tcontract-rs main (untagged, at the canonical ZQCBench seed manifest, L2
 # diagnostic controls, boundary protocol b1, and the ZQCBench routine-vs-heavy tier/corpus update).
 # Every declared tag and crates.io source commit is checked with
-# `python -m campaign_toolkit.stack --remote`; colmat-rs, tlinalg-rs and tcontract-rs main have no
-# remote tag.
+# `python -m campaign_toolkit.stack --remote`; colmat-rs, tlinalg-rs, tenferro-rs and tcontract-rs
+# main have no remote tag.
 schema_version: 1
 
 libraries:
@@ -81,10 +82,10 @@ libraries:
   tenferro:
     repo: https://github.com/tensor4all/tenferro-rs
     crate: tenferro-runtime
-    version: "0.15.1"
-    tag: v0.15.1
-    commit: 4a9a7fdca885c1717fdf5a7c7c6246920e796dcd
-    note: "tenferro-rs 0.15.1 (tenferro-rs#3255, v0.15.1, 4a9a7fdca885; published on crates.io as tenferro-runtime 0.15.1), advancing the 2026-12-17 main pin (52861eea99e5) for the evo2 cpu/latency recording (tenferro-benchmark#662). tenferro-runtime is the crate tensor4all-rs imports as `tenferro`"
+    version: null
+    tag: null
+    commit: 99666418ed3522d8b4369101ccf3826fdb006a39
+    note: "tenferro-rs origin/main at 99666418, workspace version 0.19.0, 9 commits past v0.19.0 (the nearest reachable release tag), measured by the 2026-12-28 nightly linux-cpu run 52351103390 (tenferro-benchmark); untagged on main, and v0.19.0 is tagged at 1419c5f5 and tenferro-runtime 0.19.0 was published from 1419c5f5, so no tag or version is claimed here. Previous entry was 4a9a7fdc (v0.15.1, measured by tenferro-benchmark#662). tenferro-runtime is the crate tensor4all-rs imports as `tenferro`"
   tensor4all-rs:
     repo: https://github.com/tensor4all/tensor4all-rs
     crate: tensor4all-core
@@ -145,8 +146,10 @@ repositories:
         # tenferro-benchmark#624; the 2026-12-17 move to 52861eea carries the
         # A100 gpu/nn and gpu public-API re-collection at that revision
         # (tenferro-benchmark#642); the 2026-12-20 move to 4a9a7fdc (v0.15.1)
-        # carries the evo2 cpu/latency recording (tenferro-benchmark#662), while
-        # older pages stay as the history of the revisions they were measured at.
+        # carries the evo2 cpu/latency recording (tenferro-benchmark#662); the next
+        # move to 99666418 (tenferro-rs origin/main) carries the 2026-12-28 nightly
+        # linux-cpu publication (run 52351103390), while older pages stay as the
+        # history of the revisions they were measured at.
     run_dirs: [data/results/*/*/*/*]
   - name: tensor4all-benchmark
     consumes:
