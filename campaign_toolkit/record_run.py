@@ -2302,6 +2302,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                         if cross_arm:
                             lock.close()
                             sys.exit(f"ERROR: verify did not write {csv_path}; nothing published")
+                    else:
+                        _consolidate_sidecars(part_paths, csv_path)
                     expected = timing_evidence.expected_cells({
                         "run_spec": {"cells": cell_selector.selected_record_cells(cells_group),
                                      "engines": list(engines)},

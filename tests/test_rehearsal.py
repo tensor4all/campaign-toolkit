@@ -85,11 +85,13 @@ class RehearsalTest(unittest.TestCase):
             # A v1 verify writes no CSV; the rehearsal's is the one narrowed to the smallest shape.
             self.calls.append(("verify", int(option("--threads")[0]), option("--n")))
         if "--csv" in args and "verify" in args:  # the v2 verification census
-            self.write_csv(pathlib.Path(args[args.index("--csv") + 1]), option("--family"), option("--n"),
+            path = pathlib.Path(args[args.index("--csv") + 1])
+            self.write_csv(path, option("--family"), option("--n"),
                            option("--rows"), option("--threads")[0], 2,
                            dtypes=option("--dtype"),
                            regime=option("--regime")[0] if "--regime" in args else "small",
                            batch=option("--batch")[0] if "--batch" in args else "1")
+            self.write_affinity(path, args[1])
         if "--csv" in args and "verify" not in args:
             path = pathlib.Path(args[args.index("--csv") + 1])
             threads, shapes = option("--threads")[0], option("--n")
@@ -101,11 +103,14 @@ class RehearsalTest(unittest.TestCase):
                            dtypes=option("--dtype"),
                            regime=option("--regime")[0] if "--regime" in args else "small",
                            batch=option("--batch")[0] if "--batch" in args else "1")
-            # the CPUs the "measured process" was allowed, in the range-compressed spelling
-            cpus = record_run.parse_cpu_list(args[1])
-            pathlib.Path(f"{path}.affinity").write_text(
-                f"observed_cpus: {record_run.format_cpu_list(cpus).replace(' ', '')}\nplacement: declared\n")
+            self.write_affinity(path, args[1])
         return subprocess.CompletedProcess(args, 0, stdout="all comparisons within tolerance", stderr="")
+
+    def write_affinity(self, path, cpu_spec):
+        """The CPUs the "measured process" was allowed, in the range-compressed spelling."""
+        cpus = record_run.parse_cpu_list(cpu_spec)
+        pathlib.Path(f"{path}.affinity").write_text(
+            f"observed_cpus: {record_run.format_cpu_list(cpus).replace(' ', '')}\nplacement: declared\n")
 
     def write_csv(self, path, families, shapes, rows, threads, reps, dtypes=("f64",), regime="small", batch="1"):
         samples = json.dumps([0.4] * reps).replace(",", ";")
@@ -221,6 +226,28 @@ class RehearsalTest(unittest.TestCase):
         code, err = self.record("--rehearse-only")
         self.assertEqual(code, 0, err)
         self.assertEqual([c[:2] for c in self.calls if c[0] == "run"], [("run", True)] * 3)
+
+    def test_a_v2_rehearsal_consolidates_verify_sidecars_for_the_allocation_check(self):
+        self.declare_the_fat_row()
+        campaign = self.root / "benchmarks/campaign.yaml"
+        data = yaml.safe_load(campaign.read_text())
+        data["timing"] = {"version": 2, "reps": 5, "aa": 3, "prime_ms": 500}
+        campaign.write_text(yaml.safe_dump(data, sort_keys=False))
+        path = self.root / test_toolkit.SUITE_REL
+        suite = yaml.safe_load(path.read_text())
+        suite["runs"][0]["dtypes"] = ["f64", "c64"]
+        path.write_text(yaml.safe_dump(suite, sort_keys=False))
+        descriptor.set_root(self.root)
+        (self.root / "fixturebench").write_text("binary\n")
+        self.patch(record_run, "toolkit_identity", mock.Mock(return_value={
+            "commit": self.original["library"]["commit"], "dirty": False,
+            "measured_path": str(test_toolkit.TOOLKIT)}))
+        code, err = self.record("--no-publish")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("reported no Cpus_allowed_list", err)
+        (run,) = self.runs()
+        manifest = yaml.safe_load((run / "run.yaml").read_text())
+        self.assertTrue(manifest["threads"]["allocation"]["ok"])
 
     def test_a_validator_refusing_one_of_four_thread_rows_is_found_by_the_rehearsal(self):
         self.declare([1, 2, 4, 8], ["0", "0-1", "0-3", "0-7"])
