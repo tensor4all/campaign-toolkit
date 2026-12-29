@@ -1,0 +1,349 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tensor4all.example/schemas/standalone-campaign-record.schema.json",
+  "title": "Standalone campaign record manifest",
+  "description": "Run manifest of a standalone measurement campaign recorded under campaigns/<name>/run.yaml (not a crate benchmark repository, so not a validate_run manifest): measured revision, host, Slurm jobs, protocol, and the evidence files beside it.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "campaign",
+    "issue",
+    "step",
+    "kind",
+    "measured",
+    "host",
+    "slurm",
+    "build",
+    "protocol",
+    "files",
+    "raw_location"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "campaign": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9/_.-]*$",
+      "description": "Campaign record name, matching the directory under campaigns/."
+    },
+    "issue": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]+/[a-z0-9-]+#[0-9]+$",
+      "description": "The issue this campaign answers, as owner/repo#number."
+    },
+    "step": {
+      "type": "string",
+      "minLength": 1
+    },
+    "kind": {
+      "const": "standalone-campaign-record"
+    },
+    "measured": {
+      "type": "object",
+      "required": [
+        "repository",
+        "commit",
+        "commit_short",
+        "branch",
+        "contains_main"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^https?://"
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "commit_short": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,40}$"
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "contains_main": {
+          "type": "boolean",
+          "description": "False when the measured branch does not contain main; the report then says so in one line."
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "required": [
+        "name",
+        "profile",
+        "cpu",
+        "smt",
+        "nproc",
+        "nominal_mhz",
+        "governor",
+        "boost",
+        "guard_pre_shared",
+        "guard_pre_exclusive",
+        "guard_post_shared",
+        "guard_post_exclusive"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cpu": {
+          "type": "string",
+          "minLength": 1
+        },
+        "smt": {
+          "enum": ["on", "off"]
+        },
+        "nproc": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "nominal_mhz": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "governor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "boost": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "guard_pre_shared": {
+          "type": "string",
+          "minLength": 1
+        },
+        "guard_pre_exclusive": {
+          "type": "string",
+          "minLength": 1
+        },
+        "guard_post_shared": {
+          "type": "string",
+          "minLength": 1
+        },
+        "guard_post_exclusive": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "slurm": {
+      "type": "object",
+      "required": [
+        "partition",
+        "exclusive",
+        "nodes",
+        "ntasks",
+        "cpus_per_task",
+        "build_job_id",
+        "dry_run_job_id",
+        "shared_job_id",
+        "exclusive_job_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "partition": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exclusive": {
+          "type": "boolean"
+        },
+        "nodes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ntasks": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cpus_per_task": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "build_job_id": {
+          "type": "string",
+          "pattern": "^[0-9]+$"
+        },
+        "dry_run_job_id": {
+          "type": "string",
+          "pattern": "^[0-9]+$"
+        },
+        "shared_job_id": {
+          "type": "string",
+          "pattern": "^[0-9]+$"
+        },
+        "exclusive_job_id": {
+          "type": "string",
+          "pattern": "^[0-9]+$"
+        }
+      }
+    },
+    "build": {
+      "type": "object",
+      "required": [
+        "rustc",
+        "binary",
+        "binary_sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "rustc": {
+          "type": "string",
+          "minLength": 1
+        },
+        "binary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "binary_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "protocol": {
+      "type": "object",
+      "required": [
+        "aa_passes_before_measurement",
+        "measurement_pass",
+        "reps",
+        "prime_ms",
+        "target_sample_ms",
+        "slots",
+        "cases",
+        "pinned_cpus",
+        "materiality_floor_pct"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "aa_passes_before_measurement": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "measurement_pass": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reps": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "prime_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "target_sample_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "slots": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "pinned_cpus": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minProperties": 1
+        },
+        "materiality_floor_pct": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "files": {
+      "type": "object",
+      "required": [
+        "report",
+        "rows_shared",
+        "rows_exclusive",
+        "summary",
+        "meta_shared",
+        "meta_exclusive",
+        "build_info",
+        "harness",
+        "scripts_dir"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "report": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rows_shared": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rows_exclusive": {
+          "type": "string",
+          "minLength": 1
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "meta_shared": {
+          "type": "string",
+          "minLength": 1
+        },
+        "meta_exclusive": {
+          "type": "string",
+          "minLength": 1
+        },
+        "build_info": {
+          "type": "string",
+          "minLength": 1
+        },
+        "harness": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scripts_dir": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "raw_location": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Where the raw measurements live on the measuring host; not a path in this repository."
+    }
+  }
+}

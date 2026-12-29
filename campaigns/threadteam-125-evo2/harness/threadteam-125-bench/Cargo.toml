@@ -1,0 +1,7 @@
+[package]
+name = "threadteam-125-bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+threadteam = { path = "../repos/threadteam-rs" }

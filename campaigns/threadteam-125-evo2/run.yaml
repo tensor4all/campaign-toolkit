@@ -1,0 +1,66 @@
+schema_version: 1
+campaign: threadteam-125-evo2
+issue: tensor4all/threadteam-rs#125
+step: p170.1
+kind: standalone-campaign-record
+
+measured:
+  repository: https://github.com/tensor4all/threadteam-rs
+  commit: 39c5970636c13d28d8250f6b2f3a9340935d3de1
+  commit_short: 39c5970
+  branch: main
+  contains_main: true
+
+host:
+  name: EVO-X2
+  profile: evo2-zen5-16c-smt-off
+  cpu: AMD Ryzen AI MAX+ 395 (Strix Halo)
+  smt: "off"
+  nproc: 16
+  nominal_mhz: 3000
+  governor: performance
+  boost: 0
+  guard_pre_shared: rows/threadteam-125-shared-meta.json#guard_pre
+  guard_pre_exclusive: rows/threadteam-125-exclusive-meta.json#guard_pre
+  guard_post_shared: rows/threadteam-125-shared-meta.json#guard_post
+  guard_post_exclusive: rows/threadteam-125-exclusive-meta.json#guard_post
+
+slurm:
+  partition: perf
+  exclusive: true
+  nodes: 1
+  ntasks: 1
+  cpus_per_task: 16
+  build_job_id: "9718"
+  dry_run_job_id: "9719"
+  shared_job_id: "9720"
+  exclusive_job_id: "9721"
+
+build:
+  rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+  binary: threadteam-125-bench
+  binary_sha256: a342380c97a81fa91ccf58b25ee08070091156a47f9c6b10215a714391951ab0
+
+protocol:
+  aa_passes_before_measurement: [aa0, aa1]
+  measurement_pass: meas
+  reps: 9
+  prime_ms: 250
+  target_sample_ms: 2
+  slots: [1, 2, 8]
+  cases: [inline_loop, multi_phase_fork, team_handoff]
+  pinned_cpus: {"1": "0", "2": "0-1", "8": "0-7"}
+  materiality_floor_pct: 2.0
+
+files:
+  report: REPORT.md
+  rows_shared: rows/threadteam-125-shared.csv
+  rows_exclusive: rows/threadteam-125-exclusive.csv
+  summary: rows/threadteam-125-summary.json
+  meta_shared: rows/threadteam-125-shared-meta.json
+  meta_exclusive: rows/threadteam-125-exclusive-meta.json
+  build_info: rows/build-info.json
+  harness: harness/threadteam-125-bench/src/main.rs
+  scripts_dir: scripts/
+
+raw_location: ~/work/p170.1-evo2-2026-12-29/results/threadteam-125-{shared,exclusive}/
