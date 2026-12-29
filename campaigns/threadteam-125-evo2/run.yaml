@@ -15,12 +15,13 @@ host:
   name: EVO-X2
   profile: evo2-zen5-16c-smt-off
   cpu: AMD Ryzen AI MAX+ 395 (Strix Halo)
-  smt: off
+  smt: "off"
   nproc: 16
   nominal_mhz: 3000
   governor: performance
   boost: 0
-  guard_pre: rows/threadteam-125-shared-meta.json#guard_pre
+  guard_pre_shared: rows/threadteam-125-shared-meta.json#guard_pre
+  guard_pre_exclusive: rows/threadteam-125-exclusive-meta.json#guard_pre
   guard_post_shared: rows/threadteam-125-shared-meta.json#guard_post
   guard_post_exclusive: rows/threadteam-125-exclusive-meta.json#guard_post
 

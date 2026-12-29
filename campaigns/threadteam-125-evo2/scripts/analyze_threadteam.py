@@ -66,6 +66,14 @@ def main() -> int:
                 })
 
     aa_lookup = {(r["mode"], r["slots"], r["case"]): r["aa_noise_pct"] for r in aa_rows}
+    # Spread over all three passes of the same binary (aa0, aa1, meas) in one cell: what the
+    # two-pass A/A envelope can understate when a drift shows up only in the primary pass.
+    full_spread = {}
+    for mode, data in (("shared", sh), ("exclusive", ex)):
+        for slots in (1, 2, 8):
+            for case in ("inline_loop", "multi_phase_fork", "team_handoff"):
+                vals = [float(data[(p, slots, case)]["median_ns"]) for p in ("aa0", "aa1", "meas")]
+                full_spread[(mode, slots, case)] = (max(vals) / min(vals) - 1.0) * 100.0
 
     comp_rows = []
     for slots in (1, 2, 8):
@@ -75,6 +83,8 @@ def main() -> int:
             ms = float(rs["median_ns"])
             me = float(re_["median_ns"])
             noise_env_pct = max(aa_lookup[("shared", slots, case)], aa_lookup[("exclusive", slots, case)])
+            same_binary_spread_pct = max(full_spread[("shared", slots, case)],
+                                          full_spread[("exclusive", slots, case)])
             delta_ns = me - ms
             rel_change_pct = (delta_ns / ms) * 100.0
             speedup = ms / me
@@ -101,6 +111,7 @@ def main() -> int:
                 "rel_change_pct": rel_change_pct,
                 "speedup": speedup,
                 "aa_noise_env_pct": noise_env_pct,
+                "same_binary_spread_pct": same_binary_spread_pct,
                 "beyond_noise": beyond_noise,
                 "verdict": f"{direction} beyond A/A noise" if beyond_noise else "within A/A noise",
             })
@@ -152,7 +163,11 @@ def main() -> int:
     lines.append("`sbatch --exclusive` job. Correctness was verified before timing; each cell ran the")
     lines.append("same-binary A/A repeats (`aa0`, `aa1`) before the primary pass (`meas`), 250 ms")
     lines.append("time-based priming and 9 chronological samples per pass (median reported). Pinning:")
-    lines.append("1 slot -> CPU `0`, 2 slots -> CPUs `0-1`, 8 slots -> CPUs `0-7`.")
+    lines.append("1 slot -> CPU `0`, 2 slots -> CPUs `0-1`, 8 slots -> CPUs `0-7`. A change counts as")
+    lines.append("beyond noise only when its absolute relative change exceeds both the larger of the two")
+    lines.append("cells' A/A envelope and a 2% materiality floor. The record's scripts and build metadata")
+    lines.append("also cover the sibling `cpueinsum-rs#131` cell, which shared the build (`9718`) and")
+    lines.append("dry-run (`9719`) jobs.")
     lines.append("")
     lines.append("## Same-binary A/A noise envelopes (recorded first)")
     lines.append("")
@@ -165,11 +180,11 @@ def main() -> int:
     lines.append("")
     lines.append("## Shared vs exclusive comparison (`meas` pass)")
     lines.append("")
-    lines.append("| `threadteam_commit` | shared job | exclusive job | slots | case | host | nproc | pinned | shared MHz | exclusive MHz | shared (ns) | exclusive (ns) | delta (ns) | change (%) | speedup | A/A env (%) | verdict |")
-    lines.append("|---|---|---|---:|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|")
+    lines.append("| `threadteam_commit` | shared job | exclusive job | slots | case | host | nproc | pinned | shared MHz | exclusive MHz | shared (ns) | exclusive (ns) | delta (ns) | change (%) | speedup | A/A env (%) | same-binary spread (%) | verdict |")
+    lines.append("|---|---|---|---:|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|")
     for r in comp_rows:
         lines.append(
-            f"| `{r['threadteam_commit']}` | `{r['shared_job_id']}` | `{r['exclusive_job_id']}` | {r['slots']} | `{r['case']}` | `{r['host']}` | {r['nproc']} | `{r['pinned_cpus']}` | {r['shared_mhz']} | {r['exclusive_mhz']} | {r['shared_ns']:.2f} | {r['exclusive_ns']:.2f} | {r['delta_ns']:+.2f} | {pct(r['rel_change_pct'])} | {r['speedup']:.3f}x | {r['aa_noise_env_pct']:.2f}% | {r['verdict']} |"
+            f"| `{r['threadteam_commit']}` | `{r['shared_job_id']}` | `{r['exclusive_job_id']}` | {r['slots']} | `{r['case']}` | `{r['host']}` | {r['nproc']} | `{r['pinned_cpus']}` | {r['shared_mhz']} | {r['exclusive_mhz']} | {r['shared_ns']:.2f} | {r['exclusive_ns']:.2f} | {r['delta_ns']:+.2f} | {pct(r['rel_change_pct'])} | {r['speedup']:.3f}x | {r['aa_noise_env_pct']:.2f}% | {r['same_binary_spread_pct']:.2f}% | {r['verdict']} |"
         )
     lines.append("")
     lines.append("## Summary")
@@ -184,7 +199,8 @@ def main() -> int:
     )
     if parallel_beyond:
         detail = "; ".join(
-            f"`{r['case']}` at {r['slots']} slots `{pct(r['rel_change_pct'])}` (A/A env {r['aa_noise_env_pct']:.2f}%)"
+            f"`{r['case']}` at {r['slots']} slots `{pct(r['rel_change_pct'])}` (A/A env {r['aa_noise_env_pct']:.2f}%, "
+            f"same-binary spread {r['same_binary_spread_pct']:.2f}%)"
             for r in parallel_beyond
         )
         lines.append(f"- **Parallel multi-participant paths (2 and 8 slots):** beyond the A/A envelope and 2% floor: {detail}.")
@@ -193,7 +209,8 @@ def main() -> int:
     within = [r for r in parallel_rows if not r["beyond_noise"]]
     if within:
         detail = "; ".join(
-            f"`{r['case']}` at {r['slots']} slots `{pct(r['rel_change_pct'])}` (A/A env {r['aa_noise_env_pct']:.2f}%)"
+            f"`{r['case']}` at {r['slots']} slots `{pct(r['rel_change_pct'])}` (A/A env {r['aa_noise_env_pct']:.2f}%, "
+            f"same-binary spread {r['same_binary_spread_pct']:.2f}%)"
             for r in within
         )
         lines.append(f"- **Within the A/A envelope or the 2% floor:** {detail}.")

@@ -455,6 +455,7 @@
       "rel_change_pct": -52.02635598932678,
       "speedup": 2.0844778849351515,
       "aa_noise_env_pct": 0.7817277339811968,
+      "same_binary_spread_pct": 1.396740937811769,
       "beyond_noise": true,
       "verdict": "faster beyond A/A noise"
     },
@@ -477,6 +478,7 @@
       "rel_change_pct": -23.62288741116171,
       "speedup": 1.3092927529000873,
       "aa_noise_env_pct": 1.4274573033412397,
+      "same_binary_spread_pct": 1.4274573033412397,
       "beyond_noise": true,
       "verdict": "faster beyond A/A noise"
     },
@@ -499,6 +501,7 @@
       "rel_change_pct": -44.12158142622849,
       "speedup": 1.7895996800263507,
       "aa_noise_env_pct": 0.4163885820935187,
+      "same_binary_spread_pct": 0.4163885820935187,
       "beyond_noise": true,
       "verdict": "faster beyond A/A noise"
     },
@@ -521,6 +524,7 @@
       "rel_change_pct": -56.476666872516944,
       "speedup": 2.297618146732756,
       "aa_noise_env_pct": 3.1078248059380087,
+      "same_binary_spread_pct": 3.2814332740550123,
       "beyond_noise": true,
       "verdict": "faster beyond A/A noise"
     },
@@ -543,6 +547,7 @@
       "rel_change_pct": -2.6464754217713122,
       "speedup": 1.0271841767746654,
       "aa_noise_env_pct": 4.699178737590026,
+      "same_binary_spread_pct": 4.699178737590026,
       "beyond_noise": false,
       "verdict": "within A/A noise"
     },
@@ -565,6 +570,7 @@
       "rel_change_pct": -3.416296539726263,
       "speedup": 1.0353713558015658,
       "aa_noise_env_pct": 1.0007646800751946,
+      "same_binary_spread_pct": 1.655108240658354,
       "beyond_noise": true,
       "verdict": "faster beyond A/A noise"
     },
@@ -587,6 +593,7 @@
       "rel_change_pct": -55.45868283026184,
       "speedup": 2.245106484366409,
       "aa_noise_env_pct": 0.08067177587913754,
+      "same_binary_spread_pct": 0.2673523949468404,
       "beyond_noise": true,
       "verdict": "faster beyond A/A noise"
     },
@@ -609,6 +616,7 @@
       "rel_change_pct": 1.7833425945181665,
       "speedup": 0.9824790329236621,
       "aa_noise_env_pct": 1.975589585476345,
+      "same_binary_spread_pct": 2.477721681431966,
       "beyond_noise": false,
       "verdict": "within A/A noise"
     },
@@ -631,6 +639,7 @@
       "rel_change_pct": -1.1407281896250485,
       "speedup": 1.0115389094895735,
       "aa_noise_env_pct": 1.4175004996193064,
+      "same_binary_spread_pct": 2.7087602780103914,
       "beyond_noise": false,
       "verdict": "within A/A noise"
     }

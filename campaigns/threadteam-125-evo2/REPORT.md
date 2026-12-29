@@ -21,7 +21,11 @@ Protocol: one release binary (`threadteam-125-bench`, identical SHA-256 in both 
 `sbatch --exclusive` job. Correctness was verified before timing; each cell ran the
 same-binary A/A repeats (`aa0`, `aa1`) before the primary pass (`meas`), 250 ms
 time-based priming and 9 chronological samples per pass (median reported). Pinning:
-1 slot -> CPU `0`, 2 slots -> CPUs `0-1`, 8 slots -> CPUs `0-7`.
+1 slot -> CPU `0`, 2 slots -> CPUs `0-1`, 8 slots -> CPUs `0-7`. A change counts as
+beyond noise only when its absolute relative change exceeds both the larger of the two
+cells' A/A envelope and a 2% materiality floor. The record's scripts and build metadata
+also cover the sibling `cpueinsum-rs#131` cell, which shared the build (`9718`) and
+dry-run (`9719`) jobs.
 
 ## Same-binary A/A noise envelopes (recorded first)
 
@@ -48,21 +52,21 @@ time-based priming and 9 chronological samples per pass (median reported). Pinni
 
 ## Shared vs exclusive comparison (`meas` pass)
 
-| `threadteam_commit` | shared job | exclusive job | slots | case | host | nproc | pinned | shared MHz | exclusive MHz | shared (ns) | exclusive (ns) | delta (ns) | change (%) | speedup | A/A env (%) | verdict |
-|---|---|---|---:|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---|
-| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 1 | `inline_loop` | `EVO-X2` | 16 | `0` | 2976.1->2976.5 | 2977.7->2976.4 | 250.72 | 120.28 | -130.44 | -52.03% | 2.084x | 0.78% | faster beyond A/A noise |
-| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 1 | `multi_phase_fork` | `EVO-X2` | 16 | `0` | 2976.5->2978.4 | 2976.4->2975.4 | 577.31 | 440.94 | -136.38 | -23.62% | 1.309x | 1.43% | faster beyond A/A noise |
-| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 1 | `team_handoff` | `EVO-X2` | 16 | `0` | 2978.4->2977.0 | 2975.4->2978.0 | 304.26 | 170.01 | -134.24 | -44.12% | 1.790x | 0.42% | faster beyond A/A noise |
-| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 2 | `inline_loop` | `EVO-X2` | 16 | `0-1` | 2977.8->2489.3 | 2979.0->2488.2 | 242.90 | 105.72 | -137.18 | -56.48% | 2.298x | 3.11% | faster beyond A/A noise |
-| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 2 | `multi_phase_fork` | `EVO-X2` | 16 | `0-1` | 2489.3->2974.4 | 2488.2->2973.1 | 5075.20 | 4940.89 | -134.31 | -2.65% | 1.027x | 4.70% | within A/A noise |
-| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 2 | `team_handoff` | `EVO-X2` | 16 | `0-1` | 2974.4->2972.9 | 2973.1->2974.2 | 4588.74 | 4431.98 | -156.77 | -3.42% | 1.035x | 1.00% | faster beyond A/A noise |
-| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 8 | `inline_loop` | `EVO-X2` | 16 | `0-7` | 2962.4->2122.0 | 2948.5->2122.1 | 245.00 | 109.12 | -135.87 | -55.46% | 2.245x | 0.08% | faster beyond A/A noise |
-| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 8 | `multi_phase_fork` | `EVO-X2` | 16 | `0-7` | 2122.0->2965.2 | 2122.1->2959.3 | 6332.88 | 6445.82 | +112.94 | +1.78% | 0.982x | 1.98% | within A/A noise |
-| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 8 | `team_handoff` | `EVO-X2` | 16 | `0-7` | 2965.2->2967.8 | 2959.3->2967.2 | 7252.12 | 7169.40 | -82.73 | -1.14% | 1.012x | 1.42% | within A/A noise |
+| `threadteam_commit` | shared job | exclusive job | slots | case | host | nproc | pinned | shared MHz | exclusive MHz | shared (ns) | exclusive (ns) | delta (ns) | change (%) | speedup | A/A env (%) | same-binary spread (%) | verdict |
+|---|---|---|---:|---|---|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 1 | `inline_loop` | `EVO-X2` | 16 | `0` | 2976.1->2976.5 | 2977.7->2976.4 | 250.72 | 120.28 | -130.44 | -52.03% | 2.084x | 0.78% | 1.40% | faster beyond A/A noise |
+| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 1 | `multi_phase_fork` | `EVO-X2` | 16 | `0` | 2976.5->2978.4 | 2976.4->2975.4 | 577.31 | 440.94 | -136.38 | -23.62% | 1.309x | 1.43% | 1.43% | faster beyond A/A noise |
+| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 1 | `team_handoff` | `EVO-X2` | 16 | `0` | 2978.4->2977.0 | 2975.4->2978.0 | 304.26 | 170.01 | -134.24 | -44.12% | 1.790x | 0.42% | 0.42% | faster beyond A/A noise |
+| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 2 | `inline_loop` | `EVO-X2` | 16 | `0-1` | 2977.8->2489.3 | 2979.0->2488.2 | 242.90 | 105.72 | -137.18 | -56.48% | 2.298x | 3.11% | 3.28% | faster beyond A/A noise |
+| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 2 | `multi_phase_fork` | `EVO-X2` | 16 | `0-1` | 2489.3->2974.4 | 2488.2->2973.1 | 5075.20 | 4940.89 | -134.31 | -2.65% | 1.027x | 4.70% | 4.70% | within A/A noise |
+| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 2 | `team_handoff` | `EVO-X2` | 16 | `0-1` | 2974.4->2972.9 | 2973.1->2974.2 | 4588.74 | 4431.98 | -156.77 | -3.42% | 1.035x | 1.00% | 1.66% | faster beyond A/A noise |
+| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 8 | `inline_loop` | `EVO-X2` | 16 | `0-7` | 2962.4->2122.0 | 2948.5->2122.1 | 245.00 | 109.12 | -135.87 | -55.46% | 2.245x | 0.08% | 0.27% | faster beyond A/A noise |
+| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 8 | `multi_phase_fork` | `EVO-X2` | 16 | `0-7` | 2122.0->2965.2 | 2122.1->2959.3 | 6332.88 | 6445.82 | +112.94 | +1.78% | 0.982x | 1.98% | 2.48% | within A/A noise |
+| `39c5970636c13d28d8250f6b2f3a9340935d3de1` | `9720` | `9721` | 8 | `team_handoff` | `EVO-X2` | 16 | `0-7` | 2965.2->2967.8 | 2959.3->2967.2 | 7252.12 | 7169.40 | -82.73 | -1.14% | 1.012x | 1.42% | 2.71% | within A/A noise |
 
 ## Summary
 
 - **Inline / single-slot paths (`inline_loop` at 1/2/8 slots; `multi_phase_fork` and `team_handoff` at 1 slot):** `Team::exec_mut` changes wall time by **-137 to -130 ns per call** (**1.31x to 2.30x**, `-56.5%` to `-23.6%`), beyond the pre-recorded A/A noise envelopes.
-- **Parallel multi-participant paths (2 and 8 slots):** beyond the A/A envelope and 2% floor: `team_handoff` at 2 slots `-3.42%` (A/A env 1.00%).
-- **Within the A/A envelope or the 2% floor:** `multi_phase_fork` at 2 slots `-2.65%` (A/A env 4.70%); `multi_phase_fork` at 8 slots `+1.78%` (A/A env 1.98%); `team_handoff` at 8 slots `-1.14%` (A/A env 1.42%).
+- **Parallel multi-participant paths (2 and 8 slots):** beyond the A/A envelope and 2% floor: `team_handoff` at 2 slots `-3.42%` (A/A env 1.00%, same-binary spread 1.66%).
+- **Within the A/A envelope or the 2% floor:** `multi_phase_fork` at 2 slots `-2.65%` (A/A env 4.70%, same-binary spread 4.70%); `multi_phase_fork` at 8 slots `+1.78%` (A/A env 1.98%, same-binary spread 2.48%); `team_handoff` at 8 slots `-1.14%` (A/A env 1.42%, same-binary spread 2.71%).
 
