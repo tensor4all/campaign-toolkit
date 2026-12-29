@@ -171,9 +171,10 @@ class MeasuredHoldTest(unittest.TestCase):
                 if "measured" in u}
         # No hold at all: the four v2 campaigns (tcbench, per-shape, qcbench, zqcbench) were
         # recorded at 807183f on epyc-9575f on 2026-11-17, and colmat-benchmark's pin moves to
-        # ab8af9df (colmat-rs origin/main) in the PR that records the 2026-12-28 evo2 weekly;
-        # that repository pins this toolkit by revision, so its CI checks the old stack until
-        # that PR re-pins it.
+        # ab8af9df (colmat-rs origin/main) in the PR that records the 2026-12-28 evo2 weekly,
+        # while tenferro-benchmark's pin moves to 99666418 (tenferro-rs origin/main) in the PR
+        # that records the 2026-12-28 nightly linux-cpu run 52351103390; those repositories pin
+        # this toolkit by revision, so their CI checks the old stack until those PRs re-pin it.
         self.assertEqual(held, {})
 
 
