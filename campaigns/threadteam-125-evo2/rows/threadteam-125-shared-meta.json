@@ -1,0 +1,53 @@
+{
+  "issue": "tensor4all/threadteam-rs#125",
+  "mode": "shared",
+  "slurm_job_id": "9720",
+  "threadteam_commit": "39c5970636c13d28d8250f6b2f3a9340935d3de1",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "binary_sha256": "a342380c97a81fa91ccf58b25ee08070091156a47f9c6b10215a714391951ab0",
+  "guard_pre": {
+    "phase": "pre",
+    "timestamp_utc": "2026-12-29T17:40:31.222085+00:00",
+    "host": "EVO-X2",
+    "nproc": 16,
+    "governor": "performance",
+    "boost": "0",
+    "freq": {
+      "n_cur": 16,
+      "min_mhz": 2000.0,
+      "mean_mhz": 2788.64,
+      "max_mhz": 2994.91,
+      "cpuinfo_max_mhz": 3000.0
+    },
+    "busy": {
+      "total_busy_pct": 0.06,
+      "max_cpu_busy_pct": 1.0,
+      "loadavg": "2.53 1.71 1.32 1/468 3845511"
+    },
+    "passed": true,
+    "fail_reason": null
+  },
+  "guard_post": {
+    "phase": "post",
+    "timestamp_utc": "2026-12-29T17:40:39.669541+00:00",
+    "host": "EVO-X2",
+    "nproc": 16,
+    "governor": "performance",
+    "boost": "0",
+    "freq": {
+      "n_cur": 16,
+      "min_mhz": 2943.53,
+      "mean_mhz": 2964.24,
+      "max_mhz": 2985.62,
+      "cpuinfo_max_mhz": 3000.0
+    },
+    "busy": {
+      "total_busy_pct": 0.06,
+      "max_cpu_busy_pct": 1.0,
+      "loadavg": "2.29 1.69 1.32 1/466 3845598"
+    },
+    "passed": true,
+    "fail_reason": null
+  },
+  "csv": "/home/shinaoka/work/p170.1-evo2-2026-12-29/results/threadteam-125-shared/threadteam-125-shared.csv"
+}

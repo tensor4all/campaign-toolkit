@@ -1,0 +1,14 @@
+{
+  "slurm_job_id": "9718",
+  "host": "EVO-X2",
+  "nproc": 16,
+  "threadteam_commit": "39c5970636c13d28d8250f6b2f3a9340935d3de1",
+  "cpueinsum_commit": "5a1f9eee6c3970e0cab4673510e7e9d51ea4582a",
+  "symtn_gemm_trace_commit": "f8206b55018b74c9aaf52d7aa6cbec46db65920c",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "threadteam_binary_sha256": "a342380c97a81fa91ccf58b25ee08070091156a47f9c6b10215a714391951ab0",
+  "cpueinsum_binary_sha256": "4ee45e67270256eae4b0bb9a2bce18b43fab5631c3b091b3082a8695072d21a0",
+  "governor": "performance",
+  "boost": "0",
+  "cpuinfo_max_mhz": 3000.0
+}
