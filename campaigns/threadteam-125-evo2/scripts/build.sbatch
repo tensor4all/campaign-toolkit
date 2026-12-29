@@ -6,7 +6,7 @@
 #SBATCH --exclusive
 #SBATCH -t 00:30:00
 #SBATCH -J p170-build
-#SBATCH -o /home/shinaoka/work/p170.1-evo2-2026-12-29/logs/build-%j.log
+#SBATCH -o logs/build-%j.log
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$PATH"

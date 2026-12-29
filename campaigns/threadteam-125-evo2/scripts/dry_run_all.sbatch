@@ -6,7 +6,7 @@
 #SBATCH --exclusive
 #SBATCH -t 00:10:00
 #SBATCH -J p170-dryrun
-#SBATCH -o /home/shinaoka/work/p170.1-evo2-2026-12-29/logs/dryrun-%j.log
+#SBATCH -o logs/dryrun-%j.log
 set -euo pipefail
 
 ROOT="$HOME/work/p170.1-evo2-2026-12-29"

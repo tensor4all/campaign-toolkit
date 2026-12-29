@@ -6,7 +6,7 @@
 #SBATCH --exclusive
 #SBATCH -t 01:00:00
 #SBATCH -J p170-ce131
-#SBATCH -o /home/shinaoka/work/p170.1-evo2-2026-12-29/logs/ce131-%j.log
+#SBATCH -o logs/ce131-%j.log
 set -euo pipefail
 
 ROOT="$HOME/work/p170.1-evo2-2026-12-29"

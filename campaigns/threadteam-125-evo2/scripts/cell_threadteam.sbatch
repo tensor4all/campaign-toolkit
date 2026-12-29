@@ -6,7 +6,7 @@
 #SBATCH --exclusive
 #SBATCH -t 00:20:00
 #SBATCH -J p170-tt
-#SBATCH -o /home/shinaoka/work/p170.1-evo2-2026-12-29/logs/tt-%j.log
+#SBATCH -o logs/tt-%j.log
 set -euo pipefail
 
 MODE="${1:?usage: cell_threadteam.sbatch shared|exclusive}"
