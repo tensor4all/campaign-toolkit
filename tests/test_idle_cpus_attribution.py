@@ -135,6 +135,46 @@ class AttributionTest(unittest.TestCase):
         self.assertIn("3180578", tail)
         self.assertIn("shinaoka", tail)
 
+    def test_summary_names_the_busiest_of_each_group_and_counts_the_rest(self):
+        with tempfile.TemporaryDirectory() as t:
+            specs = [dict(pid=200, tid=200, comm="pinned.sh", state="S", ppid=1, cpu=0, ticks=0, delta=0)]
+            # 100 own and 100 foreign processes; the higher the pid, the busier. Every own process is
+            # busier than every foreign one.
+            for i in range(100):
+                specs.append(dict(pid=1000 + i, tid=1000 + i, comm="own", state="S", ppid=200, cpu=14,
+                                  ticks=0, delta=1001 + i))
+                specs.append(dict(pid=5000 + i, tid=5000 + i, comm="other", state="S", ppid=1, cpu=14,
+                                  ticks=0, delta=1 + i))
+            root = fake_root(t, specs)
+            code, err = run_check(root, advance(root, specs), "--own", "200")
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            err.splitlines()[-1],
+            "idle_cpus: busy cpus held by "
+            + "; ".join(f"own {pid} shinaoka" for pid in range(1099, 1094, -1)) + "; 95 more own; "
+            + "; ".join(f"foreign {pid} shinaoka" for pid in range(5099, 5094, -1)) + "; 95 more foreign")
+
+    def test_summary_at_the_limit_has_no_more_count(self):
+        with tempfile.TemporaryDirectory() as t:
+            specs = [dict(pid=5000 + i, tid=5000 + i, comm="other", state="S", ppid=1, cpu=14,
+                          ticks=0, delta=1 + i) for i in range(idle_cpus.SUMMARY_LIMIT)]
+            root = fake_root(t, specs)
+            _code, err = run_check(root, advance(root, specs))
+        summary = err.splitlines()[-1]
+        self.assertEqual(summary.count("foreign "), idle_cpus.SUMMARY_LIMIT)
+        self.assertNotIn("more", summary)
+
+    def test_non_utf8_passwd_does_not_crash_the_check(self):
+        with tempfile.TemporaryDirectory() as t:
+            specs = [dict(pid=300, tid=300, comm="fbench", state="S", ppid=1, cpu=14, ticks=0, delta=50)]
+            root = fake_root(t, specs)
+            (root / "etc/passwd").write_bytes(
+                b"jos\xe9:x:1001:1001:Jos\xe9:/home/jose:/bin/bash\n"
+                b"shinaoka:x:1000:1000::/home/shinaoka:/bin/bash\n")
+            code, err = run_check(root, advance(root, specs))
+        self.assertEqual(code, 1)
+        self.assertIn("foreign (1) [300 shinaoka: fbench]", err)
+
     def test_missing_cmdline_falls_back_to_comm_and_missing_passwd_to_uid(self):
         with tempfile.TemporaryDirectory() as t:
             specs = [
@@ -195,6 +235,33 @@ class PinnedIdleCheckTest(unittest.TestCase):
             own = [args[i + 1] for i, arg in enumerate(args) if arg == "--own"]
             self.assertEqual(len(own), 2)
             self.assertTrue(all(value.isdigit() for value in own))
+
+    def test_idle_check_output_of_a_failed_after_run_check_is_surfaced(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = pathlib.Path(t)
+            shutil.copyfile(SCRIPTS / "pinned.sh", root / "pinned.sh")
+            (root / "pinned.sh").chmod(0o755)
+            # Idle before the run (first call), busy after it (second call).
+            (root / "idle_cpus.py").write_text(
+                "import pathlib, sys\n"
+                f"calls = pathlib.Path({str(root / 'calls')!r})\n"
+                "n = len(calls.read_text()) + 1 if calls.exists() else 1\n"
+                "calls.write_text('x' * n)\n"
+                "print(f'idle_cpus: stub detail of check {n}: 4242 alice: worker', file=sys.stderr)\n"
+                "raise SystemExit(0 if n == 1 else 1)\n"
+            )
+            taskset = root / "taskset"
+            taskset.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
+            taskset.chmod(0o755)
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                   "PINNED_WAIT": "0", "PINNED_RETRIES": "1"}
+            proc = subprocess.run([str(root / "pinned.sh"), "0", "--", "echo", "measured"],
+                                  env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 75, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("idle_cpus: stub detail of check 2: 4242 alice: worker\n"
+                      "pinned.sh: cpus 0 busy after run (attempt 1); discarding it", proc.stderr)
+        self.assertNotIn("busy before run", proc.stderr)
 
 
 if __name__ == "__main__":

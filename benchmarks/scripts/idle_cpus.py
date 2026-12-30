@@ -144,7 +144,7 @@ def _user_name(root: Path, uid: int | None) -> str:
     if uid is None:
         return "?"
     try:
-        for line in (root / "etc/passwd").read_text().splitlines():
+        for line in (root / "etc/passwd").read_text(encoding="utf-8", errors="replace").splitlines():
             parts = line.split(":")
             if len(parts) >= 3 and parts[2] == str(uid):
                 return parts[0]
@@ -164,6 +164,7 @@ def _uid(root: Path, pid: int) -> int | None:
 
 
 CMDLINE_LIMIT = 200
+SUMMARY_LIMIT = 5  # processes named per group (own, foreign) in the final summary line
 
 
 def _sanitize_cmdline(text: str) -> str:
@@ -227,8 +228,11 @@ def attribution_line(root: Path, busy_cpus, before_rows, after_rows, own=()) -> 
               f"[{'; '.join(mine)}]; foreign ({len(foreign)}) [{'; '.join(foreign)}]")
     summary = []
     for label, entries in (("own", mine), ("foreign", foreign)):
-        for entry in entries:
+        # Busiest first. Each group has its own limit, so a busy own tree cannot hide a foreign process.
+        for entry in entries[:SUMMARY_LIMIT]:
             summary.append(f"{label} {entry.partition(':')[0]}")
+        if len(entries) > SUMMARY_LIMIT:
+            summary.append(f"{len(entries) - SUMMARY_LIMIT} more {label}")
     if summary:
         line = "idle_cpus: busy cpus held by " + "; ".join(summary)
         if unattributed:
