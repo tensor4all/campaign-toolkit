@@ -65,7 +65,8 @@ check() (
         exec {PINNED_BOUNDARY_FD}>&-
         unset PINNED_BOUNDARY_FD
     fi
-    python3 "$here/idle_cpus.py" check "$cpus" ${profile:+--profile "$profile"} --seconds "$seconds" --max-busy "$max_busy" 2>/dev/null
+    python3 "$here/idle_cpus.py" check "$cpus" ${profile:+--profile "$profile"} \
+        --own "$$" --own "$PPID" --seconds "$seconds" --max-busy "$max_busy" 2>&1
 )
 # The recorder owns sampling; this script owns the measurement/retry boundaries.
 boundary() {
@@ -88,7 +89,8 @@ fi
 echo "pinned.sh: cpus=$cpus idle_window=${seconds}s max_busy=$max_busy retries=$retries" >&2
 tmp=$(mktemp); trap 'rm -f "$tmp"' EXIT
 for attempt in $(seq 1 "$retries"); do
-    if ! check; then
+    if ! out=$(check); then
+        printf '%s\n' "$out" >&2
         echo "pinned.sh: cpus $cpus busy before run (attempt $attempt); waiting" >&2
         sleep "$wait"; continue
     fi
@@ -107,12 +109,13 @@ for attempt in $(seq 1 "$retries"); do
         boundary discard
         exit "$status"
     fi
-    if check; then
+    if out=$(check); then
         boundary accept
         cat "$tmp"
         echo "pinned.sh: cpus $cpus idle before and after (attempt $attempt)" >&2
         exit 0
     fi
+    printf '%s\n' "$out" >&2
     boundary discard
     echo "pinned.sh: cpus $cpus busy after run (attempt $attempt); discarding it" >&2
 done
