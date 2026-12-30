@@ -86,7 +86,7 @@ def scripts_snapshot(root, descriptor=None):
         base = root / directory
         if base.is_dir():
             for path in sorted(base.rglob("*")):
-                if path.is_file():
+                if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
                     add(path)
 
     measured = data.get("measured") or {}
@@ -152,15 +152,34 @@ def _safe(name):
     return re.sub(r"[^A-Za-z0-9_.+-]", "_", str(name))
 
 
-def record_path(root, profile, suite_id, arm=None):
-    return (pathlib.Path(root) / RECORD_DIR / _safe(profile) / _safe(suite_id)
-            / f"{_safe(arm) if arm else 'none'}.json")
+def _record_revision(record):
+    revisions = record.get("revisions") or {}
+    if isinstance(revisions, dict):
+        library = revisions.get("library")
+        if isinstance(library, str) and library:
+            return library
+    return "no-revision"
+
+
+def record_path(root, profile, suite_id, arm=None, revision=None):
+    base = pathlib.Path(root) / RECORD_DIR / _safe(profile) / _safe(suite_id)
+    arm_name = _safe(arm) if arm else "none"
+    if revision is None:
+        return base / f"{arm_name}.json"
+    return base / arm_name / f"{_safe(revision)}.json"
+
+
+def _same_record_identity(left, right):
+    keys = ("schema_version", "suite_id", "profile", "suite_file", "suite_sha256",
+            "descriptor_sha256", "scripts_sha256", "toolkit_commit", "revisions", "arms", "host")
+    return all(left.get(key) == right.get(key) for key in keys)
 
 
 def write_record(root, record, path=None):
     root = pathlib.Path(root).resolve()
     path = pathlib.Path(path) if path is not None else record_path(
-        root, record["profile"], record["suite_id"], (record.get("arms") or [None])[0])
+        root, record["profile"], record["suite_id"], (record.get("arms") or [None])[0],
+        _record_revision(record))
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
@@ -209,7 +228,16 @@ def record_passed(root, run_dir):
     root = pathlib.Path(root).resolve()
     manifest = yaml.safe_load((pathlib.Path(run_dir) / "run.yaml").read_text())
     record = build_record(root, manifest)
-    return write_record(root, record)
+    path = record_path(root, record["profile"], record["suite_id"],
+                       (record.get("arms") or [None])[0], _record_revision(record))
+    try:
+        existing = json.loads(path.read_text())
+    except (OSError, ValueError):
+        existing = None
+    if isinstance(existing, dict) and _same_record_identity(existing, record):
+        merged = sorted(set(existing.get("threads") or []) | set(record.get("threads") or []))
+        record = dict(record, threads=merged)
+    return write_record(root, record, path=path)
 
 
 def make_record(root, *, profile, suite_id, arm=None, threads=(), revisions=None,
@@ -274,7 +302,11 @@ def _short(value):
     return text[:12] if re.fullmatch(r"[0-9a-f]{12,40}", text) else text
 
 
-def validate_record(record, current, spec, *, local_toolkit_commit=None):
+_UNSET = object()
+
+
+def validate_record(record, current, spec, *, local_toolkit_commit=None,
+                    expected_suite=_UNSET, expected_arm=_UNSET, expected_threads=_UNSET):
     """Every reason this record does not match this submission (empty list: it matches)."""
     if not isinstance(record, dict):
         return ["the rehearsal record is not a JSON object"]
@@ -283,7 +315,10 @@ def validate_record(record, current, spec, *, local_toolkit_commit=None):
     if spec_profile and record.get("profile") != spec_profile:
         diffs.append(f"profile changed: rehearsed {record.get('profile')!r}, submitting {spec_profile!r}")
     suites = list(getattr(spec, "suites", ()) or ())
-    if suites and record.get("suite_id") not in suites:
+    if expected_suite is not _UNSET:
+        if record.get("suite_id") != expected_suite:
+            diffs.append(f"suite changed: rehearsed {record.get('suite_id')!r}, submitting {expected_suite!r}")
+    elif suites and record.get("suite_id") not in suites:
         diffs.append(f"suite changed: rehearsed {record.get('suite_id')!r}, submitting {suites!r}")
 
     suite_file = record.get("suite_file") or record.get("suite_id")
@@ -350,17 +385,25 @@ def validate_record(record, current, spec, *, local_toolkit_commit=None):
                 diffs.append(f"measured revision {name!r} changed: rehearsed {_short(old)}, "
                              f"submitting {_short(new)}")
 
-    expected_arms = set(getattr(spec, "arms", ()) or ())
-    vendor = getattr(spec, "vendor", None)
-    if vendor:
-        expected_arms.add(vendor)
-    if expected_arms:
-        rec_arms = set(record.get("arms") or [])
-        if rec_arms != expected_arms:
+    rec_arms = set(record.get("arms") or [])
+    if expected_arm is not _UNSET:
+        wanted_arms = set() if expected_arm is None else {expected_arm}
+        if rec_arms != wanted_arms:
+            shown = "no arm" if expected_arm is None else repr(expected_arm)
+            diffs.append(f"arms changed: rehearsed {sorted(rec_arms)}, submitting {shown}")
+    else:
+        expected_arms = set(getattr(spec, "arms", ()) or ())
+        vendor = getattr(spec, "vendor", None)
+        if vendor:
+            expected_arms.add(vendor)
+        if expected_arms and rec_arms != expected_arms:
             diffs.append(f"arms changed: rehearsed {sorted(rec_arms)}, "
                          f"submitting {sorted(expected_arms)}")
 
-    requested_threads = {int(t) for t in (getattr(spec, "threads", ()) or ())}
+    if expected_threads is _UNSET:
+        requested_threads = {int(t) for t in (getattr(spec, "threads", ()) or ())}
+    else:
+        requested_threads = set() if expected_threads is None else {int(t) for t in expected_threads}
     if requested_threads:
         rec_threads = {int(t) for t in (record.get("threads") or [])}
         missing = sorted(requested_threads - rec_threads)
@@ -384,44 +427,115 @@ def validate_record(record, current, spec, *, local_toolkit_commit=None):
 
 
 def evaluate(spec, remote, *, local_toolkit_commit=None):
-    """Pick the best record from `remote` and judge it against `spec`."""
+    """Find a valid record for every (suite, arm) pair this submission names."""
     entries = list((remote or {}).get("records") or [])
     explicit = getattr(spec, "rehearsal_record", None)
     if explicit and not entries:
         message = (remote or {}).get("error") or f"no rehearsal record at {explicit}"
         return {"ok": False, "record": None, "record_path": explicit,
                 "diffs": [message], "host": None, "recorded_at": None}
-    suites = list(getattr(spec, "suites", ()) or ())
     profile = getattr(spec, "profile", None)
-    if explicit:
-        candidates = entries
+    suites = list(dict.fromkeys(getattr(spec, "suites", ()) or ()))
+    named_arms = list(dict.fromkeys([
+        *(getattr(spec, "arms", ()) or ()),
+        *([getattr(spec, "vendor", None)] if getattr(spec, "vendor", None) else []),
+    ]))
+    declared = (remote or {}).get("declared") or {}
+    all_diffs = []
+    if not profile:
+        all_diffs.append("submission names no --profile; a rehearsal record cannot be matched without it")
+    if not suites:
+        all_diffs.append("submission names no --suite; a rehearsal record cannot be matched without it")
+
+    pairs = []
+    for suite in suites:
+        info = declared.get(suite) if isinstance(declared.get(suite), dict) else {}
+        if named_arms:
+            arms = named_arms
+        else:
+            declared_arms = info.get("arms")
+            arms = list(declared_arms) if declared_arms else [None]
+        for arm in arms:
+            pairs.append((suite, arm))
+
+    results = []
+    for suite, arm in pairs:
+        info = declared.get(suite) if isinstance(declared.get(suite), dict) else {}
+        if getattr(spec, "threads", ()):
+            expected_threads = {int(t) for t in spec.threads}
+        else:
+            declared_threads = info.get("threads")
+            expected_threads = ({int(t) for t in declared_threads}
+                                if isinstance(declared_threads, list) else None)
+        candidates = []
+        for entry in entries:
+            record = entry.get("record")
+            if not isinstance(record, dict) or record.get("suite_id") != suite:
+                continue
+            rec_arms = set(record.get("arms") or [])
+            if (arm is None and not rec_arms) or (arm is not None and rec_arms == {arm}):
+                candidates.append(entry)
+        pair_label = f"suite {suite!r}" + (f" arm {arm!r}" if arm is not None else " (no arm)")
+        if not candidates:
+            results.append(([f"no passed rehearsal record found for {pair_label}"], None, suite, arm))
+            continue
+        evaluated = []
+        for entry in candidates:
+            record = entry.get("record")
+            current = entry.get("current") or {}
+            if entry.get("error"):
+                diffs = [entry["error"]]
+            else:
+                diffs = validate_record(
+                    record, current, spec, local_toolkit_commit=local_toolkit_commit,
+                    expected_suite=suite, expected_arm=arm, expected_threads=expected_threads)
+            if expected_threads is None:
+                diffs.insert(0, f"submission names no --threads and {pair_label} declares no thread rows "
+                                "to resolve them")
+            evaluated.append((diffs, entry))
+        evaluated.sort(key=lambda item: (len(item[0]), -len(str((item[1].get("record") or {}).get("recorded_at") or ""))))
+        diffs, chosen = evaluated[0]
+        results.append((diffs, chosen, suite, arm))
+
+    diffs_out = list(all_diffs)
+    chosen_records = []
+    chosen_entries = []
+    for diffs, entry, suite, arm in results:
+        if diffs:
+            if len(pairs) > 1:
+                label = f"suite {suite!r}" + (f" arm {arm!r}" if arm is not None else " (no arm)")
+                diffs_out.extend(f"{label}: {diff}" for diff in diffs)
+            else:
+                diffs_out.extend(diffs)
+        elif entry is not None:
+            chosen_entries.append(entry)
+            if isinstance(entry.get("record"), dict):
+                chosen_records.append(entry["record"])
+
+    if not pairs and not entries:
+        diffs_out.append("no passed rehearsal record found on the target host")
+    if not pairs and entries and not all_diffs:
+        diffs_out.append("no passed rehearsal record found on the target host")
+
+    ok = not diffs_out
+    if ok:
+        chosen = chosen_entries[0] if chosen_entries else None
+    elif results:
+        best = min(results, key=lambda item: len(item[0]))
+        chosen = best[1]
     else:
-        candidates = [e for e in entries
-                      if isinstance(e.get("record"), dict)
-                      and (not profile or e["record"].get("profile") == profile)
-                      and (not suites or e["record"].get("suite_id") in suites)]
-    if not candidates and entries:
-        candidates = sorted(entries, key=lambda e: str((e.get("record") or {}).get("recorded_at") or ""),
-                            reverse=True)[:1]
-    if not candidates:
-        return {"ok": False, "record": None, "record_path": None,
-                "diffs": ["no passed rehearsal record found on the target host"], "host": None,
-                "recorded_at": None}
-    evaluated = []
-    for entry in candidates:
-        record = entry.get("record")
-        current = entry.get("current") or {}
-        diffs = entry.get("error") and [entry["error"]] or validate_record(
-            record, current, spec, local_toolkit_commit=local_toolkit_commit)
-        evaluated.append((diffs, entry))
-    evaluated.sort(key=lambda item: (len(item[0]), -len(str((item[1].get("record") or {}).get("recorded_at") or ""))))
-    diffs, chosen = evaluated[0]
-    record = chosen.get("record") if isinstance(chosen.get("record"), dict) else None
+        chosen = None
+    record = chosen.get("record") if chosen and isinstance(chosen.get("record"), dict) else None
+    paths = [entry.get("path") for entry in chosen_entries if entry.get("path")]
+    record_path = chosen.get("path") if chosen else None
+    if ok and len(paths) > 1:
+        record_path = ", ".join(paths)
     return {
-        "ok": not diffs,
+        "ok": ok,
         "record": record,
-        "record_path": chosen.get("path"),
-        "diffs": diffs,
+        "record_path": record_path,
+        "diffs": diffs_out,
         "host": (record or {}).get("host"),
         "recorded_at": (record or {}).get("recorded_at"),
+        "records": chosen_records if ok else [],
     }

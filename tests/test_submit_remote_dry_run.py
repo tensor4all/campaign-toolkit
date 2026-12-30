@@ -91,6 +91,8 @@ class RemoteDryRunTest(unittest.TestCase):
             "python": "python3",
             "binary": "bin/bench",
             "profile": "evo2-zen5-16c",
+            "suite": "fixture-kernels",
+            "threads": [1],
             "check_mkl": False,
             "time": "00:30:00",
             "job_name": "remote-dry-run",

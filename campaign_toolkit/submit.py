@@ -275,7 +275,8 @@ def _saved_runs_dir(spec: JobSpec, resolved: dict[str, Any]) -> str | None:
     )
 
 
-def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner) -> list[str]:
+def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner,
+                     details: dict[str, Any] | None = None) -> list[str]:
     """Report lines for the saved runs this job would repeat; refuses without ``--remeasure``."""
     if spec.rev is not None and not re.fullmatch(r"[0-9a-fA-F]{7,40}", spec.rev):
         raise SubmitError(f"invalid --rev {spec.rev!r}: expected 7 to 40 hex digits", exit_code=2)
@@ -297,6 +298,8 @@ def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Run
         states, runs, head = found["states"], found["runs"], found["head"]
     except (ValueError, IndexError, KeyError, TypeError) as exc:
         raise SubmitError(f"cannot read the saved runs under {scan_dir} on {spec.host or 'local host'}: {exc}") from exc
+    if details is not None:
+        details["head"] = head
     rev = (spec.rev or head or "").lower() or None
     matches = [record for record in states if saved_run_matches(spec, record)]
     if spec.cells:
@@ -356,6 +359,8 @@ def script_hashes(record):
     declared = record.get("scripts_sha256") if isinstance(record, dict) else {}
     if isinstance(declared, dict):
         for key in declared:
+            if "__pycache__" in key.replace("\\", "/").split("/") or key.endswith(".pyc"):
+                continue
             path = key if os.path.isabs(key) else os.path.join(root, key)
             value = sha(path)
             if value is not None:
@@ -365,8 +370,10 @@ def script_hashes(record):
         if not os.path.isdir(base):
             continue
         for top, dirs, files in os.walk(base):
-            dirs.sort()
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
             for name in sorted(files):
+                if name.endswith(".pyc"):
+                    continue
                 path = os.path.join(top, name)
                 if not os.path.isfile(path):
                     continue
@@ -436,7 +443,52 @@ for path in paths:
     except Exception as exc:
         entry["error"] = f"cannot read rehearsal record {path}: {exc}"
     records.append(entry)
-out = {"records": records}
+def declared_for(suite_id):
+    try:
+        import yaml
+        with open(desc_path, encoding="utf-8") as fh:
+            desc = yaml.safe_load(fh) or {}
+        suites_dir = desc.get("suites_dir") or os.path.join("benchmarks", "suites")
+        path = os.path.join(root, suites_dir, str(suite_id) + ".yaml")
+        with open(path, encoding="utf-8") as fh:
+            suite = yaml.safe_load(fh) or {}
+    except Exception:
+        return {}
+    runs = suite.get("runs") or []
+    if not runs or not isinstance(runs[0], dict):
+        return {}
+    run = runs[0]
+    engines = run.get("engines") or []
+    engine_map = desc.get("engines") or {}
+    vendor_providers = set(desc.get("vendor_providers") or [])
+    collectors = set(desc.get("external_collectors") or [])
+    arms = []
+    for engine in engines:
+        provider = engine_map.get(engine, engine)
+        if (provider in vendor_providers or provider in collectors) and provider not in arms:
+            arms.append(provider)
+    profile = req.get("profile")
+    profile_threads = run.get("profile_threads")
+    threads = None
+    if isinstance(profile_threads, dict) and profile in profile_threads:
+        threads = [int(t) for t in profile_threads[profile]]
+    elif isinstance(run.get("threads"), list):
+        threads = [int(t) for t in run["threads"]]
+    extra = set()
+    for pop in run.get("populations") or []:
+        if not isinstance(pop, dict) or not isinstance(pop.get("threads"), list):
+            continue
+        if pop.get("profiles") is not None and profile not in pop.get("profiles"):
+            continue
+        extra.update(int(t) for t in pop["threads"])
+    if threads is None:
+        return {"arms": arms}
+    if extra:
+        threads = sorted(set(threads) | extra)
+    return {"arms": arms, "threads": sorted(set(threads))}
+
+out = {"records": records,
+       "declared": {sid: declared_for(sid) for sid in (req.get("suites") or [])}}
 if req.get("record_path") and not records:
     out["error"] = f"no rehearsal record at {req.get('record_path')}"
 print(json.dumps(out))
@@ -1901,19 +1953,34 @@ def format_dry_run_report(
     return "\n".join(lines)
 
 
-def _rehearsal_job_spec(spec: JobSpec) -> JobSpec:
-    """The short `record_run --rehearse-only` job submitted before a single job."""
+def _rehearsal_job_specs(spec: JobSpec) -> list[JobSpec]:
+    """One short `record_run --rehearse-only` job per requested suite and arm."""
     if not spec.profile or not spec.suites:
         raise SubmitError("--rehearsal-job requires --profile and --suite", exit_code=2)
-    argv = [spec.profile, spec.suites[0]]
-    if spec.vendor:
-        argv += ["--vendor", spec.vendor]
-    wrap = "exec " + shlex.join([spec.python, "-m", "campaign_toolkit.record_run", *argv, "--rehearse-only"])
-    return dataclasses.replace(
-        spec, dependency=None, wrap=wrap, script=None, script_args=(), parsable=True,
-        time="00:15:00", job_name=(f"{spec.job_name}-rehearsal" if spec.job_name else "rehearsal"),
-        cells=(), threads=(), rehearsal_job=False,
-    )
+    arms = list(dict.fromkeys([
+        *spec.arms,
+        *([spec.vendor] if spec.vendor else []),
+    ])) or [None]
+    specs = []
+    suites = list(dict.fromkeys(spec.suites))
+    for suite in suites:
+        for arm in arms:
+            argv = [spec.profile, suite]
+            if arm:
+                argv += ["--vendor", arm]
+            wrap = "exec " + shlex.join([spec.python, "-m", "campaign_toolkit.record_run", *argv,
+                                         "--rehearse-only"])
+            name = spec.job_name or ""
+            if len(suites) > 1:
+                name = f"{name or 'job'}-{suite}"
+            if len(arms) > 1 and arm:
+                name = f"{name or 'job'}-{arm}"
+            specs.append(dataclasses.replace(
+                spec, dependency=None, wrap=wrap, script=None, script_args=(), parsable=True,
+                time="00:15:00", job_name=(f"{name}-rehearsal" if name else "rehearsal"),
+                rehearsal_job=False, rehearsal_override=None,
+            ))
+    return specs
 
 
 def run_submit(
@@ -1944,30 +2011,8 @@ def run_submit(
         raise SubmitError("either a batch script (--script / positional script) or --wrap is required", exit_code=2)
     if spec.script and spec.wrap:
         raise SubmitError("--script and --wrap are mutually exclusive", exit_code=2)
-
-    pending_rehearsal_line = None
-    if spec.rehearsal_job and require_rehearsal:
-        if is_submit:
-            rehearsal_spec = _rehearsal_job_spec(spec)
-            rehearsal_result = run_submit(
-                rehearsal_spec, submit=True, ssh_runner=ssh_runner, sbatch_runner=sbatch_runner,
-                wait=False, require_rehearsal=False,
-            )
-            rehearsal_job_id = rehearsal_result.get("job_id") or ""
-            if not re.fullmatch(r"[1-9][0-9]*", rehearsal_job_id):
-                raise SubmitError(f"rehearsal job submission returned no job id: {rehearsal_job_id!r}")
-            dependency = f"afterok:{rehearsal_job_id}"
-            spec = dataclasses.replace(
-                spec, dependency=f"{spec.dependency},{dependency}" if spec.dependency else dependency,
-                rehearsal_job=False,
-            )
-            pending_rehearsal_line = (
-                f"[rehearsal] job {rehearsal_job_id} submitted; this job depends afterok:{rehearsal_job_id}"
-            )
-            require_rehearsal = False
-        else:
-            pending_rehearsal_line = "[rehearsal] a rehearsal job will be submitted first (--rehearsal-job)"
-            require_rehearsal = False
+    if spec.rehearsal_override is not None and not spec.rehearsal_override.strip():
+        raise SubmitError("a rehearsal override requires a written reason", exit_code=2)
 
     # Production submission only proceeds after the full dry-run preflight passes.
     resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
@@ -1977,20 +2022,73 @@ def run_submit(
     protocol_result = verify_boundary_protocol(
         spec, resolved, ssh_runner=ssh_runner, defer_state=not is_submit,
     )
-    saved_lines = check_saved_runs(spec, resolved, ssh_runner=ssh_runner)
+    saved_details: dict[str, Any] = {}
+    saved_lines = check_saved_runs(spec, resolved, ssh_runner=ssh_runner, details=saved_details)
+    if spec.rehearsal_job and spec.rev:
+        head = saved_details.get("head")
+        if not head:
+            raise SubmitError(
+                f"--rehearsal-job cannot rehearse --rev {spec.rev}: cannot read HEAD of the target "
+                "library checkout", exit_code=1)
+        if not rehearsal.same_commit(spec.rev, head):
+            raise SubmitError(
+                f"--rehearsal-job cannot rehearse --rev {spec.rev}: the target library checkout is at "
+                f"{head}; record_run rehearses the checkout's HEAD", exit_code=1)
     rehearsal_result = None
-    if require_rehearsal:
+    if require_rehearsal and not spec.rehearsal_job:
         rehearsal_result = check_rehearsal(spec, resolved, ssh_runner=ssh_runner)
         resolved["rehearsal"] = rehearsal_result
+    elif (spec.rehearsal_override or "").strip():
+        resolved["rehearsal"] = {"override_reason": spec.rehearsal_override.strip(),
+                                  "record": None, "record_path": None}
+    verify_binary_dependencies(spec, resolved, ssh_runner=ssh_runner)
+    link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
+    pending_rehearsal_line = None
+    if spec.rehearsal_job:
+        if is_submit:
+            rehearsal_ids = []
+            for rehearsal_spec in _rehearsal_job_specs(spec):
+                submitted = run_submit(
+                    rehearsal_spec, submit=True, ssh_runner=ssh_runner, sbatch_runner=sbatch_runner,
+                    wait=False, require_rehearsal=False,
+                )
+                rehearsal_job_id = submitted.get("job_id") or ""
+                if not re.fullmatch(r"[1-9][0-9]*", rehearsal_job_id):
+                    raise SubmitError(f"rehearsal job submission returned no job id: {rehearsal_job_id!r}")
+                rehearsal_ids.append(rehearsal_job_id)
+            dependency = "afterok:" + ":".join(rehearsal_ids)
+            spec = dataclasses.replace(
+                spec, dependency=f"{spec.dependency},{dependency}" if spec.dependency else dependency,
+                rehearsal_job=False,
+            )
+            if len(rehearsal_ids) == 1:
+                pending_rehearsal_line = (
+                    f"[rehearsal] job {rehearsal_ids[0]} submitted; "
+                    f"this job depends afterok:{rehearsal_ids[0]}"
+                )
+            else:
+                pending_rehearsal_line = (
+                    f"[rehearsal] jobs {', '.join(rehearsal_ids)} submitted; "
+                    f"this job depends {dependency}"
+                )
+            require_rehearsal = False
+        else:
+            pending_rehearsal_line = "[rehearsal] a rehearsal job will be submitted first (--rehearsal-job)"
+            require_rehearsal = False
     rehearsal_lines = list((rehearsal_result or {}).get("lines") or [])
     if pending_rehearsal_line:
         rehearsal_lines.insert(0, pending_rehearsal_line)
-    verify_binary_dependencies(spec, resolved, ssh_runner=ssh_runner)
-    link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
     export_kv = _job_export_env(spec, resolved)
     sbatch_argv = build_sbatch_argv(spec, resolved=resolved)
     if wait:
         sbatch_argv[1:1] = ["--wait", "--kill-on-invalid-dep=yes"]
+    elif spec.dependency:
+        for index, arg in enumerate(sbatch_argv):
+            if arg.startswith("--time="):
+                sbatch_argv.insert(index + 1, "--kill-on-invalid-dep=yes")
+                break
+        else:
+            sbatch_argv.insert(1, "--kill-on-invalid-dep=yes")
     sbatch_exec_argv = _sbatch_exec_argv(sbatch_argv, export_kv)
     sbatch_line = format_sbatch_line(sbatch_exec_argv)
     report = format_dry_run_report(

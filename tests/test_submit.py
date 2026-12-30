@@ -97,12 +97,15 @@ def make_rehearsal_payload(*, profile="evo2-zen5-16c", revision="a" * 40,
         "revisions": dict(record["revisions"]),
         "host": {"hostname": hostname, "profile": profile},
     }
+    revision = record["revisions"].get("library") or "no-revision"
     return {
         "records": [{
-            "path": f"/target/work/campaign-152/target/rehearsals/{profile}/{suite_id}/{arms[0] if arms else 'none'}.json",
+            "path": (f"/target/work/campaign-152/target/rehearsals/{profile}/{suite_id}/"
+                     f"{arms[0] if arms else 'none'}/{revision}.json"),
             "record": record,
             "current": current,
-        }]
+        }],
+        "declared": {suite_id: {"arms": list(arms), "threads": list(threads)}},
     }
 
 
@@ -262,6 +265,7 @@ def base_cli_args(*extra: str) -> list[str]:
         "--profile", "evo2-zen5-16c",
         "--record-dir", "data/results",
         "--arm", "mkl",
+        "--suite", "fixture-kernels",
         "--time", "00:30:00",
         "--job-name", "gemm-152",
         "--dependency", "after:141",
@@ -420,7 +424,7 @@ class SubmitDryRunTest(unittest.TestCase):
         )
         expected = "\n".join([
             "[rehearsal] passed on fixture-host at 2026-12-30T00:00:00+00:00 "
-            "(/target/work/campaign-152/target/rehearsals/evo2-zen5-16c/fixture-kernels/mkl.json)",
+            f"(/target/work/campaign-152/target/rehearsals/evo2-zen5-16c/fixture-kernels/mkl/{'a' * 40}.json)",
             f"[resolve] {'python':<9} {SYNTHETIC_PATHS['python']:<{width}}  ok",
             f"[resolve] {'mkl':<9} {SYNTHETIC_PATHS['mkl']:<{width}}  ok",
             f"[resolve] {'binary':<9} {SYNTHETIC_PATHS['binary']:<{width}}  ok",
@@ -440,7 +444,7 @@ class SubmitDryRunTest(unittest.TestCase):
                 f"MKLROOT={SYNTHETIC_PATHS['mkl']} "
                 f"LD_LIBRARY_PATH={SYNTHETIC_PATHS['ld_dir']} "
                 "CARGO_BUILD_JOBS=4 "
-                "sbatch --time=00:30:00 --job-name=gemm-152 --dependency=after:141 "
+                "sbatch --time=00:30:00 --kill-on-invalid-dep=yes --job-name=gemm-152 --dependency=after:141 "
                 f"--chdir={SYNTHETIC_PATHS['workdir']} "
                 f"--export=ALL,PYTHONPATH={SYNTHETIC_PATHS['toolkit_root']},"
                 f"MKLROOT={SYNTHETIC_PATHS['mkl']},"
@@ -725,6 +729,7 @@ class SubmitDryRunTest(unittest.TestCase):
             "ld_library_path": ["$MKLROOT/lib"],
             "profile": "evo2-zen5-16c",
             "arms": ["mkl"],
+            "suite": "fixture-kernels",
             "time": "02:00:00",
             "partition": "bench",
             "script": "measure-152.sbatch",
@@ -890,6 +895,8 @@ class SubmitDryRunTest(unittest.TestCase):
                 "--no-mkl",
                 "--binary", "bin/bench",
                 "--profile", "profile.toml",
+                "--suite", "fixture-kernels",
+                "--threads", "1",
                 "--time", "00:30:00",
                 "--script", "job.sbatch",
                 "--dry-run",
@@ -1261,17 +1268,23 @@ class SubmitDryRunTest(unittest.TestCase):
             recorded_sbatch_cmds.append(list(cmd))
             return local_ssh_emulator(cmd)
 
+        profiles = req_toolkit / "campaign_toolkit" / "profiles"
+        profiles.mkdir(parents=True, exist_ok=True)
+        (profiles / "fixture.yaml").write_text("name: fixture\n")
         install_local_rehearsal(workdir, profile="fixture")
         spec = submit.JobSpec(
             host="synthetic-target",
             workdir=str(workdir),
             toolkit_root=str(req_toolkit),
             python=sys.executable,
+            profile="fixture",
             mkl_root=str(req_mkl),
             binary="bin/bench",
             ld_library_path=("$MKLROOT/lib", str(req_lib)),
             inherit_ld_library_path=False,
             env=(("CARGO_BUILD_JOBS", "4"),),
+            suites=("fixture-kernels",),
+            threads=(1,),
             time="00:15:00",
             sbatch_bin=str(fake_sbatch),
             script="job.sbatch",
@@ -1344,17 +1357,23 @@ class SubmitDryRunTest(unittest.TestCase):
             recorded_sbatch_cmds.append(list(cmd))
             return local_runner(cmd)
 
+        profiles = req_toolkit / "campaign_toolkit" / "profiles"
+        profiles.mkdir(parents=True, exist_ok=True)
+        (profiles / "fixture.yaml").write_text("name: fixture\n")
         install_local_rehearsal(workdir, profile="fixture")
         spec = submit.JobSpec(
             host=None,
             workdir=str(workdir),
             toolkit_root=str(req_toolkit),
             python=sys.executable,
+            profile="fixture",
             mkl_root=str(req_mkl),
             binary="bin/bench",
             ld_library_path=(str(req_lib),),
             inherit_ld_library_path=False,
             env=(("PYTHONPATH", str(tmp / "required" / "extra_py")),),
+            suites=("fixture-kernels",),
+            threads=(1,),
             time="00:15:00",
             sbatch_bin=str(fake_sbatch),
             script="job.sbatch",

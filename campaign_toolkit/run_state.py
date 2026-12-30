@@ -195,8 +195,8 @@ def accept_artifacts(run_dir, root, *, publish, pre_release=False, problems=(), 
         if not rehearsal:
             raw_override = os.environ.get("CAMPAIGN_REHEARSAL_OVERRIDE")
             if raw_override:
-                from . import rehearsal
-                info = rehearsal.decode_override(raw_override)
+                from . import rehearsal as rehearsal_mod
+                info = rehearsal_mod.decode_override(raw_override)
                 if isinstance(info, dict) and str(info.get("reason") or "").strip():
                     step = "rehearsal_override"
                     (run_dir / "rehearsal-override.json").write_text(
@@ -230,9 +230,9 @@ def accept_artifacts(run_dir, root, *, publish, pre_release=False, problems=(), 
             if result.returncode != 0:
                 raise NotAccepted(step, output.strip() or f"exit {result.returncode}")
         if rehearsal:
-            from . import rehearsal
+            from . import rehearsal as rehearsal_mod
             step = "rehearsal_record"
-            rehearsal.record_passed(root, run_dir)
+            rehearsal_mod.record_passed(root, run_dir)
     except NotAccepted:
         raise
     except (Exception, SystemExit) as exc:

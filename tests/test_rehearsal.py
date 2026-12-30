@@ -581,7 +581,12 @@ class RehearsalTest(unittest.TestCase):
             return submit.CommandResult(done.returncode, done.stdout, done.stderr)
 
         out, err = io.StringIO(), io.StringIO()
-        args = test_submit.base_cli_args(*extra)
+        args = test_submit.base_cli_args()
+        for option in ("--suite", "--threads", "--rev"):
+            if option in extra and option in args:
+                i = args.index(option)
+                del args[i:i + 2]
+        args.extend(extra)
         args[args.index("--profile") + 1] = "fixture-cpu"
         args[args.index("--arm") + 1] = "openblas"
         code = submit.main(["--dry-run", *args], ssh_runner=ssh, sbatch_runner=cluster.sbatch_runner,
@@ -617,7 +622,8 @@ class RehearsalTest(unittest.TestCase):
         self.assertIn(str(run), text)
         self.assertNotIn("[would submit]", text)
         for other in (("--suite", "another-suite"), ("--threads", "64")):
-            self.assertEqual(self.dry_run(*other)[0], 0, other)
+            self.assertEqual(self.dry_run(*other, "--rehearsal-override", "saved-run check fixture")[0], 0,
+                             other)
         code, text = self.dry_run("--suite", "fixture-kernels", "--remeasure", "the host was recalibrated")
         self.assertEqual(code, 0, text)
         self.assertIn("measuring again: the host was recalibrated", text)
@@ -660,7 +666,7 @@ class RehearsalTest(unittest.TestCase):
         for unmeasured in (("--suite", "another-suite"), ("--cell", "small/mul/16/f64/-/1"),
                            ("--threads", "64"), ("--rev", "0123456789")):
             suite = () if unmeasured[0] == "--suite" else ("--suite", "fixture-kernels")
-            code, text = self.dry_run(*suite, *unmeasured)
+            code, text = self.dry_run(*suite, *unmeasured, "--rehearsal-override", "saved-run check fixture")
             self.assertEqual(code, 0, (unmeasured, text))
             self.assertNotIn("already measured", text)
         self.assertEqual(self.dry_run(*measured, "--rev", rev[:9])[0], 1)

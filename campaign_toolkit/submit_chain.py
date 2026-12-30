@@ -137,12 +137,14 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
     if args.rehearsal_job and args.run_pilot:
         rehearsal_wrap = "exec " + shlex.join(
             [python, "-m", "campaign_toolkit.record_run", *base, "--rehearse-only"])
+        pilot_selector = json.dumps([{**fixed, **pilot}], sort_keys=True)
         rehearsal_job = replace(
             spec, parsable=True, dependency=None, error=str(attempt / "rehearsal.err"),
             profile=base[0], suites=(base[1],), vendor=vendor or spec.vendor,
-            threads=(), cells=(), wrap=rehearsal_wrap, time="00:15:00",
+            threads=(int(pilot["threads"]),), cells=(pilot_selector,),
+            wrap=rehearsal_wrap, time="00:15:00",
             job_name=(f"{spec.job_name}-rehearsal" if spec.job_name else "rehearsal"),
-            rehearsal_job=False)
+            rehearsal_job=False, rehearsal_override=None)
         result = run_submit(rehearsal_job, submit=args.submit, wait=False,
                             ssh_runner=ssh_runner, sbatch_runner=sbatch_runner,
                             require_rehearsal=False)
