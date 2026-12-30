@@ -1508,7 +1508,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
               file=sys.stderr)
         args.suite_id = d.canonical_suite(args.suite_id)
     verify_arm_overrides = parse_verify_arm_overrides(args.verify_arm)
-    static_problems = declarations.check_descriptor(d)
+    static_problems = declarations.check_descriptor(d, active_collectors=())
     if static_problems:
         sys.exit("ERROR: " + "\n".join(static_problems))
     profiles = d.profiles()
@@ -1517,11 +1517,9 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         suite = yaml.safe_load(suite_path.read_text())
     except (OSError, yaml.YAMLError) as exc:
         sys.exit(f"ERROR: {suite_path}: cannot read suite: {exc}")
-    static_problems = declarations.check_suite(d, suite_path, suite, profiles=profiles,
-                                              verify_overrides=verify_arm_overrides,
-                                              strict_declarations=False)
-    if static_problems:
-        sys.exit("ERROR: " + "\n".join(static_problems))
+    schema_problems = declarations.suite_schema_problems(suite_path, suite)
+    if schema_problems:
+        sys.exit("ERROR: " + "\n".join(schema_problems))
     spec = suite["runs"][0]
     arms = vendor_engines(spec["engines"])
     collectors = collector_engines(spec["engines"])
@@ -1571,6 +1569,21 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             sys.exit(f"ERROR: --vendor {arm!r} is not one of the arms this suite declares ({arms})")
         if arm is not None and arm not in d.vendor_providers:
             sys.exit(f"ERROR: unknown vendor arm {arm!r}; this campaign knows {list(d.vendor_providers)}")
+    selected_threads = None
+    if args.threads:
+        selected_threads = [int(t) for t in args.threads.split(",")]
+    static_problems = declarations.check_collector_paths(
+        d, [collector_name] if collector_name is not None else [])
+    static_problems += declarations.check_suite(
+        d, suite_path, suite, profiles=profiles, verify_overrides=verify_arm_overrides,
+        strict_declarations=False, recorded_profile=args.profile,
+        recorded_arm=collector_name or arm, selected_threads=selected_threads)
+    if static_problems:
+        sys.exit("ERROR: " + "\n".join(static_problems))
+    if (collector_name is None and arm is None
+            and any("{vendor}" in token for token in d.measured.get("build_argv") or [])):
+        sys.exit(f"ERROR: suite {args.suite_id!r}: measured.build_argv requires a vendor, but "
+                 "runs[0].engines has no vendor entry")
     declared_arms = list(dict.fromkeys([*arms, *collectors]))
     # A collector arm never builds the measured binary, so by default it preflights only collectors.
     default_arms = list(collectors) if collector_name is not None else declared_arms

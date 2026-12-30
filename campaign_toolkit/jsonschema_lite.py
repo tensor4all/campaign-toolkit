@@ -107,11 +107,17 @@ def _check(instance, schema, path, errors):
                 _check(value, extra, _path(path, key), errors)
 
 
+def errors(instance, schema):
+    """All violations as `[(json_path, message), ...]` in traversal order."""
+    check_schema(schema)
+    found = []
+    _check(instance, schema, "$", found)
+    return found
+
+
 def validate(instance, schema):
     """Raise `ValidationError` for the first violation, or return None."""
-    check_schema(schema)
-    errors = []
-    _check(instance, schema, "$", errors)
-    if errors:
-        path, message = errors[0]
+    found = errors(instance, schema)
+    if found:
+        path, message = found[0]
         raise ValidationError(message, json_path=path)

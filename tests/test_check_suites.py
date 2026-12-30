@@ -1,5 +1,6 @@
 """The static suite check (`check-suites`) and the functions `record_run` shares with it."""
 import contextlib
+import copy
 import io
 import pathlib
 import shutil
@@ -46,6 +47,15 @@ class CheckSuitesTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             code = check_suites.main([str(p) for p in (paths or [self.root])])
         return code, out.getvalue()
+
+    def run_record(self, profile, suite_id, *extra):
+        """Run record_run up to the point after its static checks, without a build."""
+        with mock.patch.object(record_run, "build") as build, \
+                mock.patch.object(record_run, "measuring_toolkit_commit", return_value=None):
+            with self.assertRaises(SystemExit) as raised:
+                record_run.main([profile, suite_id, "--label", "static",
+                                 "--no-publish", "--allow-local-commits", *extra], root=self.root)
+        return str(raised.exception.code), build
 
     def test_the_2026_12_30_suite_is_found_without_a_build(self):
         # A suite whose engines name no vendor, under a build template that requires one.
@@ -161,12 +171,15 @@ class CheckSuitesTest(unittest.TestCase):
         (self.root / "pins/fixture-rs.rev").unlink()
         descriptor = self.descriptor()
         descriptor["measured"]["protocol"] = "campaign"
+        descriptor["engines"]["pyfake"] = "pyfake"
         descriptor["external_providers"].append("pyfake")
         descriptor["external_collectors"] = {
             "pyfake": {"command": ["{python}", "scripts/missing.py"]},
         }
         self.write(self.descriptor_path, descriptor)
         suite = self.suite()
+        suite["runs"][0]["engines"].append("pyfake")
+        suite["engines_doc"]["pyfake"] = {"provider": "pyfake", "summary": "fake", "identity": "fake"}
         suite["verify"] = {"arms": [{"name": "a"}, {"name": "b", "verify_dir": "missing-ref"}]}
         self.write(self.suite_path, suite)
 
@@ -229,6 +242,242 @@ class CheckSuitesTest(unittest.TestCase):
                         record_run.main(["fixture-cpu", "fixture-kernels", "--label", "static",
                                          "--no-publish", "--allow-local-commits"], root=self.root)
                 build.assert_not_called()
+
+    def test_b1_suite_threads_are_checked_against_the_profile_rows(self):
+        profiles_path = self.root / "benchmarks/profiles.yaml"
+        profiles = self.load(profiles_path)
+        profiles["profiles"].append("minisforum-p-core")
+        self.write(profiles_path, profiles)
+        suite = self.suite()
+        spec = suite["runs"][0]
+        suite["optional_profiles"] = ["minisforum-p-core"]
+        spec["threads"] = [1, 4, 8]
+        spec["cpu_sets"] = {"fixture-cpu": ["0", "0-3", "0-7"]}
+        self.write(self.suite_path, suite)
+
+        code, text = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("runs[0].threads", text)
+        self.assertIn("minisforum-p-core", text)
+        self.assertIn("declare CPUs for [4]", text)
+
+        # The recorder refuses the full grid on that profile, but keeps --threads 1,8 recordable.
+        code, _ = self.run_record("minisforum-p-core", "fixture-kernels")
+        self.assertIn("declare CPUs for [4]", code)
+        code, _ = self.run_record("minisforum-p-core", "fixture-kernels", "--threads", "1,8")
+        self.assertIn("requires campaign-toolkit", code)
+        self.assertNotIn("declare CPUs for", code)
+
+    def test_b2_vendor_rule_ignores_collector_records_and_collector_only_suites(self):
+        descriptor = self.descriptor()
+        descriptor["measured"]["build_argv"] = ["{build_script}", "--vendor", "{vendor}"]
+        descriptor["engines"]["pyfake"] = "pyfake"
+        descriptor["external_providers"].append("pyfake")
+        descriptor["external_collectors"] = {
+            "pyfake": {"command": ["{python}", "scripts/build_fixture_rev.sh"]},
+        }
+        self.write(self.descriptor_path, descriptor)
+        for engines in (["algo-lane", "pyfake"], ["pyfake"]):
+            with self.subTest(engines=engines):
+                suite = self.suite()
+                suite["runs"][0]["engines"] = list(engines)
+                suite["engines_doc"]["pyfake"] = {
+                    "provider": "pyfake", "summary": "fake", "identity": "fake"}
+                self.write(self.suite_path, suite)
+                code, text = self.run_check(self.suite_path)
+                self.assertEqual(code, 0, text)
+                code, _ = self.run_record("fixture-cpu", "fixture-kernels", "--collector", "pyfake")
+                self.assertIn("requires campaign-toolkit", code)
+                self.assertNotIn("no vendor entry", code)
+                if engines == ["pyfake"]:
+                    # A collector-only suite auto-selects its collector without --collector.
+                    code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+                    self.assertIn("requires campaign-toolkit", code)
+                else:
+                    # A default non-collector run of a vendorless suite is still refused.
+                    code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+                    self.assertIn("requires a vendor", code)
+                    self.assertIn("no vendor entry", code)
+
+    def test_b3_collector_command_dirs_absolute_paths_and_unused_collectors(self):
+        descriptor = self.descriptor()
+        descriptor["engines"]["pyfake"] = "pyfake"
+        descriptor["external_providers"].append("pyfake")
+        descriptor["external_collectors"] = {
+            "pyfake": {
+                "command": ["{python}", "/other-host/bin/python", "./scripts",
+                            "scripts/build_fixture_rev.sh"],
+            },
+        }
+        self.write(self.descriptor_path, descriptor)
+        suite = self.suite()
+        suite["runs"][0]["engines"].append("pyfake")
+        suite["engines_doc"]["pyfake"] = {"provider": "pyfake", "summary": "fake", "identity": "fake"}
+        self.write(self.suite_path, suite)
+        code, text = self.run_check()
+        self.assertEqual(code, 0, text)
+        code, _ = self.run_record("fixture-cpu", "fixture-kernels", "--collector", "pyfake")
+        self.assertIn("requires campaign-toolkit", code)
+
+        # An unused collector with a missing relative path or another host's absolute path does
+        # not fail check-suites or an unrelated record.
+        self.write(self.suite_path, self.load(FIXTURE / SUITE_REL))
+        descriptor = self.descriptor()
+        descriptor["engines"].pop("pyfake", None)
+        descriptor["external_providers"] = ["tblis", "unused"]
+        descriptor["external_collectors"] = {
+            "unused": {"command": ["/other-host/bin/collector", "scripts/missing.py"]},
+        }
+        self.write(self.descriptor_path, descriptor)
+        code, text = self.run_check()
+        self.assertEqual(code, 0, text)
+        code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+        self.assertIn("requires campaign-toolkit", code)
+
+    def test_b4_unrecorded_arms_and_profiles_may_be_empty_or_narrow_verify_n(self):
+        original_suite = self.suite()
+        # A profile that no population names is a legal narrowing.
+        suite = copy.deepcopy(original_suite)
+        spec = suite["runs"][0]
+        suite["optional_profiles"] = ["fixture-cpu-whole"]
+        spec["cpu_sets"] = {"fixture-cpu": ["0"], "fixture-cpu-whole": ["0"]}
+        spec["populations"] = [
+            {"regime": "small", "groups": ["core"], "n": ["4"], "batch": [1],
+             "profiles": ["fixture-cpu"]},
+        ]
+        self.write(self.suite_path, suite)
+        code, text = self.run_check()
+        self.assertEqual(code, 0, text)
+        code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+        self.assertIn("requires campaign-toolkit", code)
+        code, _ = self.run_record("fixture-cpu-whole", "fixture-kernels")
+        self.assertIn("leaves no population", code)
+
+        # verify.n only has to be covered by the arm/profile being recorded.
+        suite["verify"] = {"n": ["4"]}
+        spec["populations"] = [
+            {"regime": "small", "groups": ["core"], "n": ["8"], "batch": [1],
+             "profiles": ["fixture-cpu"]},
+            {"regime": "whole", "groups": ["core"], "n": ["4"], "batch": [1],
+             "profiles": ["fixture-cpu-whole"]},
+        ]
+        self.write(self.suite_path, suite)
+        code, text = self.run_check()
+        self.assertEqual(code, 0, text)
+        code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+        self.assertIn("verify.n", code)
+        self.assertIn("4", code)
+        code, _ = self.run_record("fixture-cpu-whole", "fixture-kernels")
+        self.assertIn("requires campaign-toolkit", code)
+
+        # A collector arm narrowed to no population is legal until that arm is recorded.
+        descriptor = self.descriptor()
+        descriptor["engines"]["pyfake"] = "pyfake"
+        descriptor["external_providers"].append("pyfake")
+        descriptor["external_collectors"] = {
+            "pyfake": {"command": ["{python}", "scripts/build_fixture_rev.sh"]},
+        }
+        self.write(self.descriptor_path, descriptor)
+        suite = copy.deepcopy(original_suite)
+        spec = suite["runs"][0]
+        suite["family_groups"]["spare"] = ["extra"]
+        spec["engines"] = ["algo-lane", "pyfake"]
+        suite["engines_doc"]["pyfake"] = {
+            "provider": "pyfake", "summary": "fake", "identity": "fake"}
+        spec["collector_families"] = {"pyfake": ["extra"]}
+        self.write(self.suite_path, suite)
+        code, text = self.run_check()
+        self.assertEqual(code, 0, text)
+        code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+        self.assertIn("requires campaign-toolkit", code)
+        code, _ = self.run_record("fixture-cpu", "fixture-kernels", "--collector", "pyfake")
+        self.assertIn("leaves no population", code)
+
+    def test_b5_all_schema_errors_and_invalid_profiles_do_not_abort(self):
+        original_suite = self.suite()
+        profiles_path = self.root / "benchmarks/profiles.yaml"
+        original_profiles = self.load(profiles_path)
+        other_path = self.root / "benchmarks/suites/fixture-external.yaml"
+        original_other = self.load(other_path)
+
+        # Every schema error of a suite is reported, not only the first.
+        suite = copy.deepcopy(original_suite)
+        del suite["engines_doc"]
+        del suite["workloads"]
+        self.write(self.suite_path, suite)
+        code, text = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("engines_doc", text)
+        self.assertIn("workloads", text)
+        code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+        self.assertIn("engines_doc", code)
+        self.assertIn("workloads", code)
+
+        # An unknown shared profile reports the profile error and still checks every suite.
+        self.write(self.suite_path, copy.deepcopy(original_suite))
+        profiles = copy.deepcopy(original_profiles)
+        profiles["profiles"].append("no-such-profile")
+        self.write(profiles_path, profiles)
+        suite = copy.deepcopy(original_suite)
+        suite["runs"][0]["dtypes"] = ["f64", "f64"]
+        self.write(self.suite_path, suite)
+        other = copy.deepcopy(original_other)
+        other["runs"][0]["engines"] = ["ghost"]
+        self.write(other_path, other)
+        code, text = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("no shared profile", text)
+        self.assertIn("fixture-kernels.yaml", text)
+        self.assertIn("duplicate value(s) ['f64']", text)
+        self.assertIn("fixture-external.yaml", text)
+        self.assertIn("ghost", text)
+        self.assertNotIn("Traceback", text)
+        code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+        self.assertIn("no shared profile", code)
+        self.assertNotIn("Traceback", code)
+
+        # A profile without a name is a schema error, not a KeyError aborting the check.
+        profiles = copy.deepcopy(original_profiles)
+        profiles["profiles"].append({"cpu": "No Name", "logical_cpus": 8})
+        self.write(profiles_path, profiles)
+        code, text = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("profiles.yaml", text)
+        self.assertIn("name", text)
+        self.assertIn("fixture-kernels.yaml", text)
+        self.assertIn("fixture-external.yaml", text)
+        self.assertIn("ghost", text)
+        self.assertNotIn("Traceback", text)
+        self.assertNotIn("KeyError", text)
+        code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+        self.assertIn("profiles.yaml", code)
+        self.assertNotIn("Traceback", code)
+
+    def test_b6_unknown_population_group_does_not_abort_other_suites(self):
+        suite = self.suite()
+        suite["runs"][0]["populations"][0]["groups"] = ["no-such-group"]
+        suite["runs"][0]["populations"][0]["profiles"] = ["fixture-cpu"]
+        suite["runs"][0]["dtypes"] = ["f64", "f64"]
+        suite["verify"] = {"n": ["0"]}
+        self.write(self.suite_path, suite)
+        other_path = self.root / "benchmarks/suites/fixture-external.yaml"
+        other = self.load(other_path)
+        other["runs"][0]["engines"] = ["ghost"]
+        self.write(other_path, other)
+
+        code, text = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("unknown groups ['no-such-group']", text)
+        self.assertIn("duplicate value(s) ['f64']", text)
+        self.assertIn("verify.n", text)
+        self.assertIn("shape '0'", text)
+        self.assertIn("fixture-external.yaml", text)
+        self.assertIn("ghost", text)
+        self.assertNotIn("Traceback", text)
+        self.assertNotIn("KeyError", text)
+        code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+        self.assertIn("unknown groups ['no-such-group']", code)
+        self.assertNotIn("Traceback", code)
 
     def test_shared_helpers_live_in_declarations(self):
         self.assertIs(record_run.resolve_verify_arm_plan, declarations.resolve_verify_arm_plan)

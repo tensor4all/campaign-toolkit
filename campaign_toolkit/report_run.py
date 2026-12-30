@@ -31,7 +31,8 @@ import sys
 import yaml
 
 from . import allocation, descriptor, quiet_cell, timing_evidence
-from .campaign import below_timing_baseline, case_dims, load, page_relative, provider_of, same_name
+from .campaign import (below_timing_baseline, case_dims, load, page_relative, provider_of,
+                       relative_or_self, same_name)
 
 
 def columns():
@@ -1064,8 +1065,8 @@ def render(manifest, suite, rows, run_dir, *, source_runs=None):
         ] if source_runs is not None else [f"- command: `{manifest['command']}`"]),
         *harness_env_line(manifest),
         *(["- raw data (joined runs): " + ", ".join(
-            f"`{src_dir.relative_to(d.root)}/`" for src_dir, _ in source_runs)]
-          if source_runs is not None else [f"- raw data: `{run_dir.relative_to(d.root)}/`"]),
+            f"`{relative_or_self(src_dir, d.root)}/`" for src_dir, _ in source_runs)]
+          if source_runs is not None else [f"- raw data: `{relative_or_self(run_dir, d.root)}/`"]),
         "",
         "**What was measured**",
         "",

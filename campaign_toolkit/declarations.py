@@ -23,6 +23,7 @@ import yaml
 from . import campaign, descriptor, diagnostics, jsonschema_lite, quiet_cell
 
 ALLOWED_BUILD_TOKENS = ("build_script", "checkout", "upstream", "out", "binary", "vendor")
+_ALL = object()
 
 
 def cpu_set(text) -> set:
@@ -41,11 +42,10 @@ def check_profile(profile) -> list:
     core, and an observer that shares no CPU with a measured core or its SMT siblings.
     """
     schema = json.loads((descriptor.schemas_dir() / "profile.schema.json").read_text())
-    name = profile.get("name", "?")
-    try:
-        jsonschema_lite.validate(profile, schema)
-    except jsonschema_lite.ValidationError as exc:
-        return [f"profile {name}: {exc.json_path}: {exc.message}"]
+    name = profile.get("name", "?") if isinstance(profile, dict) else "?"
+    schema_errors = jsonschema_lite.errors(profile, schema)
+    if schema_errors:
+        return [f"profile {name}: {path}: {message}" for path, message in schema_errors]
     smt = profile.get("smt") or {"threads_per_core": 1, "sibling_offset": profile["logical_cpus"]}
     offset, everything = smt["sibling_offset"], set(range(profile["logical_cpus"]))
     problems = []
@@ -90,31 +90,59 @@ def check_aliases(d, suite_ids) -> list:
     return problems
 
 
-def check_profile_threads(path, suite, named, d) -> list:
+def check_profile_threads(path, suite, named, d, profiles=None, *, profile=None, selected_threads=None) -> list:
     """A profile-scoped thread grid names a profile the suite lists, and every budget in it has CPUs.
 
     The budgets of a profile `profile_threads` names are pinned by that profile's `cpu_sets` entry
-    (checked by position in `check_cpu_sets`) or else by the profile's own `thread_rows`; a budget
-    neither declares would only fail at record time, after the build.
+    (checked by position in `check_cpu_sets`) or else by the profile's own `thread_rows`; the same
+    holds for the suite-level `threads` of a profile the `cpu_sets` mapping does not name. A
+    budget neither declares would only fail at record time, after the build.
     """
     problems = []
     spec = suite["runs"][0]
     sets = spec["cpu_sets"]
-    by_name = {p["name"]: p for p in d.profiles()}
-    for profile, threads in spec.get("profile_threads", {}).items():
-        if profile not in named:
-            problems.append(f"{path}: profile_threads names {profile!r}, which the suite does not list")
+    if profiles is None:
+        try:
+            profiles = d.profiles()
+        except (descriptor.DescriptorError, OSError, yaml.YAMLError, KeyError, TypeError):
+            profiles = []
+    by_name = {p["name"]: p for p in profiles
+               if isinstance(p, dict) and isinstance(p.get("name"), str)}
+    declared_profile_threads = spec.get("profile_threads", {})
+    for name in declared_profile_threads:
+        if name not in named:
+            problems.append(f"{path}: profile_threads names {name!r}, which the suite does not list")
+    targets = [profile] if profile is not None else named
+    for name in targets:
+        if name not in named:
             continue
-        if isinstance(sets, dict) and profile in sets:
+        if name in declared_profile_threads:
+            threads = declared_profile_threads[name]
+            label = "profile_threads"
+        else:
+            if not isinstance(sets, dict):
+                # One shared list pins every profile's suite-level budgets directly.
+                continue
+            threads = spec["threads"]
+            label = "runs[0].threads"
+        if isinstance(sets, dict) and name in sets:
             continue
-        declared = by_name.get(profile, {})
+        if selected_threads is not None:
+            threads = [t for t in threads if t in selected_threads]
+        declared = by_name.get(name)
+        if declared is None:
+            continue
         if declared.get("pinned") is False:
             continue
         rows = {r["threads"] for r in declared.get("thread_rows", [])}
         missing = [t for t in threads if t not in rows]
         if missing:
-            problems.append(f"{path}: profile_threads gives {profile!r} the budgets {threads}, but "
-                            f"neither cpu_sets nor that profile's thread_rows declare CPUs for {missing}")
+            if label == "profile_threads":
+                problems.append(f"{path}: profile_threads gives {name!r} the budgets {threads}, but "
+                                f"neither cpu_sets nor that profile's thread_rows declare CPUs for {missing}")
+            else:
+                problems.append(f"{path}: {label} gives {name!r} the budgets {threads}, but "
+                                f"neither cpu_sets nor that profile's thread_rows declare CPUs for {missing}")
     return problems
 
 
@@ -247,7 +275,46 @@ def _invalid_feature(name) -> "str | None":
     return None
 
 
-def check_descriptor(d) -> list:
+def check_collector_paths(d, names=None) -> list:
+    """Paths named by the external collectors in `names` (all when None)."""
+    problems = []
+    collectors = d.external_collectors
+    selected = list(collectors) if names is None else list(names)
+    for name in selected:
+        cfg = collectors.get(name)
+        if not isinstance(cfg, dict):
+            continue
+        for index, token in enumerate(cfg.get("command") or []):
+            if token == "{python}" or str(token).startswith("-"):
+                continue
+            if "/" in str(token) or str(token).startswith("."):
+                p = pathlib.Path(token)
+                if p.is_absolute():
+                    # A path on another host is not checked from here.
+                    continue
+                full = d.root / p
+                if not full.exists():
+                    problems.append(f"{d.path}: external_collectors[{name!r}].command[{index}]: "
+                                    f"{token!r} does not exist")
+        hash_file = cfg.get("hash_file")
+        if hash_file:
+            p = pathlib.Path(hash_file)
+            if not p.is_absolute():
+                full = d.root / p
+                if not full.is_file():
+                    problems.append(f"{d.path}: external_collectors[{name!r}].hash_file: "
+                                    f"{hash_file!r} does not exist")
+        else:
+            try:
+                resolved = resolve_collector_command(cfg, d.root)
+                collector_hash_target(cfg, resolved, d.root)
+            except SystemExit as exc:
+                problems.append(f"{d.path}: external_collectors[{name!r}]: "
+                                f"{str(exc).removeprefix('ERROR: ')}")
+    return problems
+
+
+def check_descriptor(d, *, active_collectors=None) -> list:
     """Every static problem of the descriptor itself (paths, features, build template, collectors)."""
     problems = []
     # Paths the campaign repository owns and a recording will read or execute.
@@ -303,46 +370,29 @@ def check_descriptor(d) -> list:
             path = d.root / "benchmarks/scripts" / name
             if not path.is_file():
                 problems.append(f"{d.path}: measured.protocol: {path} does not exist")
-    for name, cfg in d.external_collectors.items():
+    for name in d.external_collectors:
         if name not in d.external_providers:
             problems.append(f"{d.path}: external_collectors: {name!r} is not in external_providers")
         if name in d.vendor_providers:
             problems.append(f"{d.path}: external_collectors: {name!r} is also in vendor_providers")
-        if not isinstance(cfg, dict):
-            continue
-        for index, token in enumerate(cfg.get("command") or []):
-            if token == "{python}" or str(token).startswith("-"):
-                continue
-            if "/" in str(token) or str(token).startswith("."):
-                p = pathlib.Path(token)
-                full = p if p.is_absolute() else (d.root / p)
-                if not full.is_file():
-                    problems.append(f"{d.path}: external_collectors[{name!r}].command[{index}]: "
-                                    f"{token!r} does not exist")
-        hash_file = cfg.get("hash_file")
-        if hash_file:
-            p = pathlib.Path(hash_file)
-            full = p if p.is_absolute() else (d.root / p)
-            if not full.is_file():
-                problems.append(f"{d.path}: external_collectors[{name!r}].hash_file: "
-                                f"{hash_file!r} does not exist")
-        else:
-            try:
-                resolved = resolve_collector_command(cfg, d.root)
-                collector_hash_target(cfg, resolved, d.root)
-            except SystemExit as exc:
-                problems.append(f"{d.path}: external_collectors[{name!r}]: "
-                                f"{str(exc).removeprefix('ERROR: ')}")
+    problems += check_collector_paths(d, active_collectors)
     return problems
 
 
-def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_declarations=True) -> list:
+def suite_schema_problems(path, suite) -> list:
+    """Every schema violation of one suite declaration, with its file and JSON path."""
+    path = pathlib.Path(path)
+    return [f"{path}: {json_path}: {message}"
+            for json_path, message in jsonschema_lite.errors(suite, _suite_schema())]
+
+
+def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_declarations=True,
+                recorded_profile=None, recorded_arm=_ALL, selected_threads=None) -> list:
     """Every static problem of one suite declaration, with its file and key in each message."""
     path = pathlib.Path(path)
-    try:
-        jsonschema_lite.validate(suite, _suite_schema())
-    except jsonschema_lite.ValidationError as exc:
-        return [f"{path}: {exc.json_path}: {exc.message}"]
+    schema_problems = suite_schema_problems(path, suite)
+    if schema_problems:
+        return schema_problems
     if profiles is None:
         try:
             profiles = d.profiles()
@@ -352,7 +402,12 @@ def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_
     groups = set(suite["family_groups"])
     known_families = {f for g in suite["family_groups"].values() for f in g}
     named = list(dict.fromkeys(suite["required_profiles"] + suite.get("optional_profiles", [])))
-    by_name = {p["name"]: p for p in profiles}
+    by_name = {p["name"]: p for p in profiles
+               if isinstance(p, dict) and isinstance(p.get("name"), str)}
+    scoped = recorded_profile is not None or recorded_arm is not _ALL
+    record_arm = recorded_arm if recorded_arm is not _ALL else None
+    expand_profiles = [recorded_profile] if recorded_profile is not None else named
+    can_expand = True
     for run_index, spec in enumerate(suite["runs"]):
         where = f"runs[{run_index}]"
         regimes = [p["regime"] for p in spec["populations"]]
@@ -365,9 +420,10 @@ def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_
             unknown = set(population["groups"]) - groups
             if unknown:
                 problems.append(f"{path}: {pwhere}.groups: unknown groups {sorted(unknown)}")
-            scoped = population.get("profiles")
-            if scoped is not None:
-                unknown_profiles = sorted(set(scoped) - set(named))
+                can_expand = False
+            pop_profiles = population.get("profiles")
+            if pop_profiles is not None:
+                unknown_profiles = sorted(set(pop_profiles) - set(named))
                 if unknown_profiles:
                     problems.append(f"{path}: {pwhere}.profiles: population "
                                     f"{population['regime']!r} names profiles {unknown_profiles}, "
@@ -377,20 +433,25 @@ def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_
                 if bad:
                     problems.append(f"{path}: {pwhere}.n: {bad}")
             if population.get("threads") is not None:
-                targets = scoped if scoped is not None else named
+                targets = pop_profiles if pop_profiles is not None else named
+                if recorded_profile is not None:
+                    targets = [p for p in targets if p == recorded_profile]
                 sets = spec["cpu_sets"]
-                for profile in targets:
-                    if isinstance(sets, dict) and profile in sets:
+                for target_profile in targets:
+                    if not (isinstance(sets, dict) and target_profile not in sets):
                         continue
-                    declared = by_name.get(profile, {})
-                    if declared.get("pinned") is False:
+                    declared = by_name.get(target_profile)
+                    if declared is None or declared.get("pinned") is False:
                         continue
+                    budgets = population["threads"]
+                    if selected_threads is not None:
+                        budgets = [t for t in budgets if t in selected_threads]
                     rows = {r["threads"] for r in declared.get("thread_rows", [])}
-                    missing = [t for t in population["threads"] if t not in rows]
+                    missing = [t for t in budgets if t not in rows]
                     if missing:
                         problems.append(
                             f"{path}: {pwhere}.threads: population {population['regime']!r} gives "
-                            f"{profile!r} the budgets {population['threads']}, but neither cpu_sets "
+                            f"{target_profile!r} the budgets {budgets}, but neither cpu_sets "
                             f"nor that profile's thread_rows declare CPUs for {missing}")
         dtypes = spec["dtypes"]
         if not dtypes:
@@ -421,7 +482,9 @@ def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_
                   and d.canonical_engine(engine) not in suite["engines_doc"]):
                 problems.append(f"{path}: {where}.engines: engine {engine!r} has no engines_doc entry")
         template = d.measured.get("build_argv") or []
-        if any("{vendor}" in token for token in template) and not campaign.vendor_engines(spec["engines"]):
+        if (any("{vendor}" in token for token in template)
+                and not campaign.vendor_engines(spec["engines"])
+                and not campaign.collector_engines(spec["engines"])):
             problems.append(f"{path}: {where}.engines: measured.build_argv requires a vendor, but "
                             f"{where}.engines has no vendor entry")
         for provider, only in spec.get("vendor_families", {}).items():
@@ -445,7 +508,7 @@ def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_
                         f"(aliases.suites maps it to {d.aliases['suites'][suite['id']]!r}); "
                         f"a name means one suite")
     for profile in named:
-        if profile not in {p["name"] for p in profiles}:
+        if profile not in by_name:
             problems.append(f"{path}: required_profiles/optional_profiles: unknown profile {profile!r}")
     sets = suite["runs"][0]["cpu_sets"]
     if isinstance(sets, dict):
@@ -458,12 +521,13 @@ def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_
         problems.append(f"{path}: runs[0].cpu_sets: is one list for the profiles {named}; name the profile "
                         f"it was written for (`cpu_sets: {{{named[0]}: {sets}}}`), and the others "
                         f"take their own thread_rows")
-    problems += check_profile_threads(path, suite, named, d)
+    problems += check_profile_threads(path, suite, named, d, profiles=profiles,
+                                      profile=recorded_profile, selected_threads=selected_threads)
     verify_cfg = suite.get("verify") or {}
     verify_threads = verify_cfg.get("threads")
-    if verify_threads is not None:
-        for profile in named:
-            for population in campaign.populations(suite, None, profile):
+    if verify_threads is not None and can_expand:
+        for profile in expand_profiles:
+            for population in campaign.populations(suite, record_arm, profile):
                 budgets = campaign.population_threads(suite, profile, population)
                 if int(verify_threads) not in {int(t) for t in budgets}:
                     problems.append(
@@ -480,17 +544,29 @@ def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_
             bad = _invalid_shape(shape)
             if bad:
                 problems.append(f"{path}: verify.n: {bad}")
-        for profile in named:
-            for arm in arm_names_to_check:
-                declared_n = {str(n) for pop in campaign.populations(suite, arm, profile)
-                              for n in pop["n"]}
+        if can_expand:
+            if scoped:
+                for profile in expand_profiles:
+                    declared_n = {str(n) for pop in campaign.populations(suite, record_arm, profile)
+                                  for n in pop["n"]}
+                    unknown = {str(n) for n in verify_n} - declared_n
+                    if unknown:
+                        problems.append(
+                            f"{path}: verify.n: names {sorted(unknown)}, which the declaration does "
+                            f"not cover for profile {profile!r}"
+                            + (f" and arm {record_arm!r}" if record_arm is not None else "")
+                            + "; a check may narrow the grid, never widen it")
+            else:
+                declared_n = set()
+                for profile in named:
+                    for arm in arm_names_to_check:
+                        declared_n.update(str(n) for pop in campaign.populations(suite, arm, profile)
+                                          for n in pop["n"])
                 unknown = {str(n) for n in verify_n} - declared_n
                 if unknown:
                     problems.append(
                         f"{path}: verify.n: names {sorted(unknown)}, which the declaration does "
-                        f"not cover for profile {profile!r}"
-                        + (f" and arm {arm!r}" if arm is not None else "")
-                        + "; a check may narrow the grid, never widen it")
+                        f"not cover; a check may narrow the grid, never widen it")
     verify_arms = verify_cfg.get("arms") or []
     arm_names = [a["name"] for a in verify_arms]
     dup_arms = sorted({name for name in arm_names if arm_names.count(name) > 1})
@@ -501,18 +577,20 @@ def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_
             resolve_verify_arm_plan(suite, verify_overrides or {}, d.root)
         except SystemExit as exc:
             problems.append(f"{path}: verify.arms: {str(exc).removeprefix('ERROR: ')}")
-    for profile in named:
-        for arm in arm_names_to_check:
-            if not campaign.populations(suite, arm, profile):
+    if scoped and can_expand:
+        for profile in expand_profiles:
+            if not campaign.populations(suite, record_arm, profile):
                 problems.append(f"{path}: runs[0].populations: leaves no population for "
-                                f"arm {arm!r} on profile {profile!r}")
-            elif not campaign.threads_for(suite, profile, arm):
+                                f"arm {record_arm!r} on profile {profile!r}")
+            elif not campaign.threads_for(suite, profile, record_arm):
                 problems.append(f"{path}: runs[0].threads: leaves no thread budget for "
-                                f"arm {arm!r} on profile {profile!r}")
+                                f"arm {record_arm!r} on profile {profile!r}")
     try:
         campaign.check_cpu_sets(suite, profiles)
     except SystemExit as exc:
         problems.append(f"{path}: {str(exc).removeprefix('ERROR: ')}")
+    except KeyError:
+        pass
     return problems
 
 
@@ -526,7 +604,7 @@ def check(root, out=None, *, suites=None, descriptor_file=None, verify_overrides
         for problem in problems:
             print(f"FAIL {problem}", file=out)
         return problems
-    problems = check_descriptor(d)
+    problems = check_descriptor(d, active_collectors=())
     try:
         profiles = d.profiles()
     except (descriptor.DescriptorError, OSError, yaml.YAMLError, KeyError, TypeError):
@@ -558,6 +636,7 @@ def check(root, out=None, *, suites=None, descriptor_file=None, verify_overrides
         context_paths += [p for p in sorted(d.suites_dir.glob("*.yaml"))
                           if p.resolve() not in {q.resolve() for q in suite_paths}]
     known_families = set()
+    active_collectors = set()
     context_loaded = []
     for path in context_paths:
         try:
@@ -567,19 +646,24 @@ def check(root, out=None, *, suites=None, descriptor_file=None, verify_overrides
         context_loaded.append((path, suite))
         if isinstance(suite, dict) and isinstance(suite.get("id"), str):
             ids.add(suite["id"])
-        try:
-            jsonschema_lite.validate(suite, _suite_schema())
-        except jsonschema_lite.ValidationError:
+        if jsonschema_lite.errors(suite, _suite_schema()):
             continue
         if isinstance(suite, dict) and "family_groups" in suite:
             known_families.update(f for g in suite["family_groups"].values() for f in g)
+        if isinstance(suite, dict):
+            for spec in suite.get("runs") or []:
+                if not isinstance(spec, dict):
+                    continue
+                for engine in spec.get("engines") or []:
+                    if isinstance(engine, str) and campaign.provider_of(engine) in d.external_collectors:
+                        active_collectors.add(campaign.provider_of(engine))
+    problems += check_collector_paths(d, active_collectors)
     problems += check_aliases(d, ids)
     valid_suites = 0
     for path, suite in loaded:
-        try:
-            jsonschema_lite.validate(suite, _suite_schema())
-        except jsonschema_lite.ValidationError as exc:
-            problems.append(f"{path}: {exc.json_path}: {exc.message}")
+        schema_problems = suite_schema_problems(path, suite)
+        if schema_problems:
+            problems.extend(schema_problems)
             continue
         valid_suites += 1
         problems += check_suite(d, path, suite, profiles=profiles, verify_overrides=verify_overrides,

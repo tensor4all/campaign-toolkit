@@ -554,6 +554,15 @@ def page_relative(profile: str, suite_id: str, manifest: dict) -> str:
     return f"{desc().data['result_dir']}/{profile}/{suite_id}/{name}.md"
 
 
+def relative_or_self(path, root) -> pathlib.Path:
+    """`path` relative to `root`, or `path` as it is when it is not below `root`."""
+    path = pathlib.Path(path)
+    try:
+        return path.relative_to(root)
+    except ValueError:
+        return path
+
+
 # Generated files under a result directory that are not record pages, and the chart directories
 # (committed throughput charts, deploy-time figures) whose Markdown tables belong to their charts.
 GENERATED_PAGES = ("INDEX.md", "HISTORY.md", "README.md")

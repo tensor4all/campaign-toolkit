@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -1138,6 +1139,31 @@ class PublishJoinTest(unittest.TestCase):
             self.assertEqual(
                 check_generated.main(["--root", str(self.root), "--base", "HEAD~1", "--no-index"], root=self.root), 1
             )
+
+    def test_run_outside_root_is_written_as_is_without_relative_to_error(self):
+        r1 = self._create_run(1)
+        outside = pathlib.Path(self.tmp.name) / "outside-run"
+        shutil.copytree(r1, outside)
+        manifest = campaign.load(outside / "run.yaml")
+        rows = report_run.read_rows([outside / f for f in manifest["result_files"]])
+        suite = campaign.load(self.root / SUITE_REL)
+        report = report_run.render(manifest, suite, rows, outside)
+        self.assertIn(f"- raw data: `{outside}/`", report)
+        (outside / "report.md").write_text(report)
+
+        # The joined-runs raw-data line uses the same fallback for each source directory.
+        joined = report_run.render(manifest, suite, rows, outside,
+                                   source_runs=[(outside, manifest)])
+        self.assertIn(f"`{outside}/`", joined)
+
+        # Publishing writes the path as it is instead of raising relative_to's ValueError.
+        self.assertEqual(campaign.relative_or_self(outside, self.root), outside)
+        with mock.patch.object(publish_report, "_write_published_page", return_value=0) as write:
+            self.assertEqual(publish_report.publish(outside), 0)
+        content = write.call_args.args[4]
+        source_label = write.call_args.args[5]
+        self.assertTrue(content.startswith(publish_report.page_header(outside)))
+        self.assertEqual(source_label, str(outside))
 
     def test_b3_all_fail_closed_rejections_table_driven(self):
         self._enable_v2_descriptor()
