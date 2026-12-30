@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -162,13 +163,50 @@ def _uid(root: Path, pid: int) -> int | None:
     return None
 
 
+CMDLINE_LIMIT = 200
+
+
+def _sanitize_cmdline(text: str) -> str:
+    """One line: whitespace and control characters collapsed, capped with a truncation mark."""
+    cleaned = re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", text).strip()
+    if len(cleaned) > CMDLINE_LIMIT:
+        cleaned = cleaned[:CMDLINE_LIMIT - 3].rstrip() + "..."
+    return cleaned
+
+
 def _cmdline(root: Path, pid: int, comm: str) -> str:
     try:
         raw = (root / f"proc/{pid}/cmdline").read_bytes()
     except OSError:
-        return comm
+        return _sanitize_cmdline(comm)
     args = [part.decode(errors="replace") for part in raw.split(b"\0") if part]
-    return " ".join(args) if args else comm
+    return _sanitize_cmdline(" ".join(args) if args else comm)
+
+
+def _attribution(root: Path, busy_cpus, before_rows, after_rows, own=()):
+    own = set(own)
+    busy_cpus = set(busy_cpus)
+    ppids = parent_map(after_rows)
+    before = {tid: (cpu, ticks) for _, tid, _, _, _, cpu, ticks in before_rows}
+    usage: dict[int, int] = {}
+    comms: dict[int, str] = {}
+    attributed_cpus: set[int] = set()
+    for pid, tid, comm, _state, _ppid, cpu, ticks in after_rows:
+        prev = before.get(tid)
+        used = ticks - (prev[1] if prev else 0)
+        if used <= 0 or (cpu not in busy_cpus and not (prev and prev[0] in busy_cpus)):
+            continue
+        if cpu in busy_cpus:
+            attributed_cpus.add(cpu)
+        if prev and prev[0] in busy_cpus:
+            attributed_cpus.add(prev[0])
+        usage[pid] = usage.get(pid, 0) + used
+        comms[pid] = comm
+    mine, foreign = [], []
+    for pid, _used in sorted(usage.items(), key=lambda kv: -kv[1]):
+        entry = f"{pid} {_user_name(root, _uid(root, pid))}: {_cmdline(root, pid, comms[pid])}"
+        (mine if is_own(pid, own, ppids) else foreign).append(entry)
+    return mine, foreign, sorted(busy_cpus - attributed_cpus)
 
 
 def busy_processes(root: Path, busy_cpus, before_rows, after_rows, own=()):
@@ -176,32 +214,29 @@ def busy_processes(root: Path, busy_cpus, before_rows, after_rows, own=()):
 
     A thread is charged to the CPU it last ran on, or to the CPU it was on before the window
     when it migrated; a thread born during the window spent all of its ticks in it. Both the
-    own tree and foreign processes are named, so a busy CPU never fails the gate anonymously.
+    own tree and foreign processes are named; a busy CPU whose process vanished between the
+    two snapshots is marked `not attributed`.
     """
-    own = set(own)
-    busy_cpus = set(busy_cpus)
-    ppids = parent_map(after_rows)
-    before = {tid: (cpu, ticks) for _, tid, _, _, _, cpu, ticks in before_rows}
-    usage: dict[int, int] = {}
-    comms: dict[int, str] = {}
-    for pid, tid, comm, _state, _ppid, cpu, ticks in after_rows:
-        prev = before.get(tid)
-        used = ticks - (prev[1] if prev else 0)
-        if used <= 0 or (cpu not in busy_cpus and not (prev and prev[0] in busy_cpus)):
-            continue
-        usage[pid] = usage.get(pid, 0) + used
-        comms[pid] = comm
-    mine, foreign = [], []
-    for pid, _used in sorted(usage.items(), key=lambda kv: -kv[1]):
-        entry = f"{pid} {_user_name(root, _uid(root, pid))}: {_cmdline(root, pid, comms[pid])}"
-        (mine if is_own(pid, own, ppids) else foreign).append(entry)
+    mine, foreign, _unattributed = _attribution(root, busy_cpus, before_rows, after_rows, own)
     return mine, foreign
 
 
 def attribution_line(root: Path, busy_cpus, before_rows, after_rows, own=()) -> str:
-    mine, foreign = busy_processes(root, busy_cpus, before_rows, after_rows, own)
-    return (f"idle_cpus: running on cpus {format_cpu_list(busy_cpus)}: own tree ({len(mine)}) "
-            f"[{'; '.join(mine)}]; foreign ({len(foreign)}) [{'; '.join(foreign)}]")
+    mine, foreign, unattributed = _attribution(root, busy_cpus, before_rows, after_rows, own)
+    detail = (f"idle_cpus: running on cpus {format_cpu_list(busy_cpus)}: own tree ({len(mine)}) "
+              f"[{'; '.join(mine)}]; foreign ({len(foreign)}) [{'; '.join(foreign)}]")
+    summary = []
+    for label, entries in (("own", mine), ("foreign", foreign)):
+        for entry in entries:
+            summary.append(f"{label} {entry.partition(':')[0]}")
+    if summary:
+        line = "idle_cpus: busy cpus held by " + "; ".join(summary)
+        if unattributed:
+            line += f"; not attributed on cpus {format_cpu_list(unattributed)}"
+    else:
+        line = (f"idle_cpus: busy cpus {format_cpu_list(unattributed or busy_cpus)} "
+                "not attributed (no process observed between the two snapshots)")
+    return detail + "\n" + line
 
 
 def l3_domains(root: Path, cpus: list[int]) -> list[list[int]]:

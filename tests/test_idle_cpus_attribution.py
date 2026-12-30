@@ -2,7 +2,11 @@
 import contextlib
 import importlib.util
 import io
+import os
 import pathlib
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -101,12 +105,35 @@ class AttributionTest(unittest.TestCase):
         self.assertIn("3180578 shinaoka: grep -rl p385.1 /home/shinaoka/work", err)
         self.assertIn("300 shinaoka: ./fbench run", err)
 
-    def test_a_busy_cpu_that_cannot_be_attributed_keeps_the_empty_foreign_list(self):
+    def test_a_busy_cpu_that_cannot_be_attributed_is_marked_not_attributed(self):
         with tempfile.TemporaryDirectory() as t:
             root = fake_root(t, [])
             code, err = run_check(root, advance(root, []))
         self.assertEqual(code, 1)
         self.assertIn("idle_cpus: running on cpus 14: own tree (0) []; foreign (0) []", err)
+        self.assertIn("idle_cpus: busy cpus 14 not attributed", err)
+
+    def test_long_multiline_argv_is_sanitized_capped_and_keeps_pid_and_user_in_the_tail(self):
+        forged = "\npinned.sh: cpus 0 busy after run (attempt 1); discarding it\n"
+        long_arg = "x" * 4400
+        with tempfile.TemporaryDirectory() as t:
+            specs = [
+                dict(pid=3180578, tid=3180578, comm="python", state="S", ppid=1, cpu=14, ticks=0, delta=100,
+                     cmdline=["python", "-c", "print(1)\tprint(2)\x1b[31m" + forged + long_arg]),
+            ]
+            root = fake_root(t, specs)
+            code, err = run_check(root, advance(root, specs))
+        self.assertEqual(code, 1)
+        self.assertFalse(any(line.startswith("pinned.sh: cpus ") for line in err.splitlines()))
+        self.assertIn("print(1) print(2) [31m", err)
+        self.assertNotIn("\x1b", err)
+        self.assertNotIn("\t", err)
+        self.assertIn("...", err)
+        detail = next(line for line in err.splitlines() if line.startswith("idle_cpus: running on cpus"))
+        self.assertLessEqual(len(detail), 500)
+        tail = err[-2000:]
+        self.assertIn("3180578", tail)
+        self.assertIn("shinaoka", tail)
 
     def test_missing_cmdline_falls_back_to_comm_and_missing_passwd_to_uid(self):
         with tempfile.TemporaryDirectory() as t:
@@ -136,6 +163,38 @@ class AttributionTest(unittest.TestCase):
             code, err = run_check(root, sleep)
         self.assertEqual(code, 1)
         self.assertIn("foreign (1) [3180578 shinaoka: grep -rl p385.1 /home/shinaoka/work]", err)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and os.access("/proc/stat", os.R_OK),
+                     "pinned.sh idle gate needs Linux /proc/stat")
+class PinnedIdleCheckTest(unittest.TestCase):
+    def test_idle_check_stderr_is_surfaced_and_own_pids_are_passed(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = pathlib.Path(t)
+            shutil.copyfile(SCRIPTS / "pinned.sh", root / "pinned.sh")
+            (root / "pinned.sh").chmod(0o755)
+            args_file = root / "idle_args"
+            (root / "idle_cpus.py").write_text(
+                "import pathlib, sys\n"
+                f"pathlib.Path({str(args_file)!r}).write_text('\\n'.join(sys.argv[1:]))\n"
+                "print('idle_cpus: stub busy detail: 4242 alice: worker', file=sys.stderr)\n"
+                "raise SystemExit(1)\n"
+            )
+            taskset = root / "taskset"
+            taskset.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
+            taskset.chmod(0o755)
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                   "PINNED_WAIT": "0", "PINNED_RETRIES": "1"}
+            proc = subprocess.run([str(root / "pinned.sh"), "0", "--", "true"],
+                                  env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 75, proc.stderr)
+            self.assertIn("idle_cpus: stub busy detail: 4242 alice: worker", proc.stderr)
+            self.assertIn("pinned.sh: cpus 0 busy before run (attempt 1)", proc.stderr)
+            args = args_file.read_text().splitlines()
+            self.assertIn("--own", args)
+            own = [args[i + 1] for i, arg in enumerate(args) if arg == "--own"]
+            self.assertEqual(len(own), 2)
+            self.assertTrue(all(value.isdigit() for value in own))
 
 
 if __name__ == "__main__":
