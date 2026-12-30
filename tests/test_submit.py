@@ -24,7 +24,7 @@ import yaml
 TOOLKIT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOLKIT))
 
-from campaign_toolkit import submit  # noqa: E402
+from campaign_toolkit import rehearsal, run_state, submit  # noqa: E402
 
 
 SYNTHETIC_PATHS = {
@@ -69,6 +69,72 @@ def make_resolve_payload(overrides: dict | None = None, *, extra_resolved: list[
     }
 
 
+def make_rehearsal_payload(*, profile="evo2-zen5-16c", revision="a" * 40,
+                            suite_id="fixture-kernels", arms=("mkl",), threads=(1, 4),
+                            toolkit_commit=None, hostname="fixture-host"):
+    commit = toolkit_commit if toolkit_commit is not None else run_state.toolkit_commit()
+    record = {
+        "schema_version": 1,
+        "suite_id": suite_id,
+        "profile": profile,
+        "suite_file": f"benchmarks/suites/{suite_id}.yaml",
+        "suite_sha256": "1" * 64,
+        "descriptor_sha256": "2" * 64,
+        "scripts_sha256": {"scripts/job.sbatch": "3" * 64},
+        "toolkit_commit": commit,
+        "revisions": {"library": revision},
+        "arms": list(arms),
+        "threads": list(threads),
+        "host": {"hostname": hostname, "cpu": "Fixture CPU", "profile": profile},
+        "recorded_at": "2026-12-30T00:00:00+00:00",
+    }
+    current = {
+        "suite_file": record["suite_file"],
+        "suite_sha256": record["suite_sha256"],
+        "descriptor_sha256": record["descriptor_sha256"],
+        "scripts_sha256": dict(record["scripts_sha256"]),
+        "toolkit_commit": commit,
+        "revisions": dict(record["revisions"]),
+        "host": {"hostname": hostname, "profile": profile},
+    }
+    return {
+        "records": [{
+            "path": f"/target/work/campaign-152/target/rehearsals/{profile}/{suite_id}/{arms[0] if arms else 'none'}.json",
+            "record": record,
+            "current": current,
+        }]
+    }
+
+
+def _rehearsal_request(cmd):
+    """Decode the base64 request our remote rehearsal script was given, when present."""
+    joined = " ".join(cmd)
+    if "ctk-rehearsal" not in joined:
+        return None
+    try:
+        script = shlex.split(cmd[-1])[-1]
+        token = script.rsplit(" ", 1)[-1]
+        return json.loads(base64.b64decode(token).decode("utf-8"))
+    except Exception:
+        return None
+
+
+def install_local_rehearsal(root, *, profile, arm=None, suite_id="fixture-kernels"):
+    """Write a valid record for a local temp campaign that has no measured revision."""
+    root = pathlib.Path(root)
+    descriptor = root / "benchmarks" / "campaign.yaml"
+    if not descriptor.exists():
+        descriptor.parent.mkdir(parents=True, exist_ok=True)
+        descriptor.write_text(yaml.safe_dump({"measured": {"protocol": "campaign"}}))
+    suite = root / "benchmarks" / "suites" / f"{suite_id}.yaml"
+    suite.parent.mkdir(parents=True, exist_ok=True)
+    suite.write_text(yaml.safe_dump({"schema_version": 1, "id": suite_id}))
+    return rehearsal.make_record(
+        root, profile=profile, suite_id=suite_id, arm=arm, threads=[1], revisions={},
+        toolkit_commit=run_state.toolkit_commit(),
+    )
+
+
 class FakeCluster:
     """Deterministic fake ssh + sbatch harness recording every invocation."""
 
@@ -95,6 +161,7 @@ class FakeCluster:
         sbatch_stdout: str = "424242\n",
         sbatch_stderr: str = "",
         saved_runs: dict | None = None,
+        rehearsal_payload: dict | None = None,
     ):
         self.resolve_payload = resolve_payload if resolve_payload is not None else make_resolve_payload()
         self.missing_paths = set(missing_paths or ())
@@ -112,6 +179,7 @@ class FakeCluster:
         self.sbatch_stdout = sbatch_stdout
         self.sbatch_stderr = sbatch_stderr
         self.saved_runs = saved_runs or {"states": [], "runs": [], "head": None}
+        self.rehearsal_payload = rehearsal_payload
         self.ssh_calls: list[list[str]] = []
         self.test_e_paths: list[str] = []
         self.pinned_script_calls: list[list[str]] = []
@@ -145,6 +213,24 @@ class FakeCluster:
                 stderr=self.script_stderr,
             )
         joined = " ".join(cmd)
+        if "ctk-rehearsal" in joined:
+            request = _rehearsal_request(cmd) or {}
+            payload = self.rehearsal_payload
+            if payload is None:
+                arms = list(request.get("arms") or ())
+                if request.get("vendor") and request["vendor"] not in arms:
+                    arms.append(request["vendor"])
+                if not arms:
+                    arms = ["mkl"]
+                suites = list(request.get("suites") or ())
+                payload = make_rehearsal_payload(
+                    profile=request.get("profile") or "evo2-zen5-16c",
+                    revision=request.get("rev") or "a" * 40,
+                    suite_id=suites[0] if suites else "fixture-kernels",
+                    arms=arms,
+                    threads=list(request.get("threads") or (1, 4)),
+                )
+            return submit.CommandResult(returncode=0, stdout=json.dumps(payload) + "\n")
         if "ctk-saved-runs" in joined:
             return submit.CommandResult(returncode=0, stdout=json.dumps(self.saved_runs) + "\n")
         if "links=$(LC_ALL=C ldd " in joined:
@@ -333,6 +419,8 @@ class SubmitDryRunTest(unittest.TestCase):
             for k in ("python", "mkl", "binary", "ld_dir", "profile", "record_dir", "script")
         )
         expected = "\n".join([
+            "[rehearsal] passed on fixture-host at 2026-12-30T00:00:00+00:00 "
+            "(/target/work/campaign-152/target/rehearsals/evo2-zen5-16c/fixture-kernels/mkl.json)",
             f"[resolve] {'python':<9} {SYNTHETIC_PATHS['python']:<{width}}  ok",
             f"[resolve] {'mkl':<9} {SYNTHETIC_PATHS['mkl']:<{width}}  ok",
             f"[resolve] {'binary':<9} {SYNTHETIC_PATHS['binary']:<{width}}  ok",
@@ -790,6 +878,7 @@ class SubmitDryRunTest(unittest.TestCase):
         shutil.copy2("/bin/true", tmp / "bin" / "bench")
         (tmp / "profile.toml").write_text("name = 'fixture'\n")
         (tmp / "job.sbatch").write_text("#!/bin/sh\n")
+        install_local_rehearsal(tmp, profile="profile.toml")
 
         proc = subprocess.run(
             [
@@ -1172,6 +1261,7 @@ class SubmitDryRunTest(unittest.TestCase):
             recorded_sbatch_cmds.append(list(cmd))
             return local_ssh_emulator(cmd)
 
+        install_local_rehearsal(workdir, profile="fixture")
         spec = submit.JobSpec(
             host="synthetic-target",
             workdir=str(workdir),
@@ -1254,6 +1344,7 @@ class SubmitDryRunTest(unittest.TestCase):
             recorded_sbatch_cmds.append(list(cmd))
             return local_runner(cmd)
 
+        install_local_rehearsal(workdir, profile="fixture")
         spec = submit.JobSpec(
             host=None,
             workdir=str(workdir),

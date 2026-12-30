@@ -28,6 +28,12 @@ class SubmitChainTests(unittest.TestCase):
         self.enterContext(patch.object(submit, 'resolve_target_paths', return_value={'entries': []}))
         for name in ('verify_target_paths', 'check_saved_runs'):
             self.enterContext(patch.object(submit, name, return_value=[]))
+        self.enterContext(patch.object(submit, 'check_rehearsal', return_value={
+            'ok': True, 'record': {'host': {'hostname': 'fixture-host'}, 'recorded_at': '2026-12-30T00:00:00+00:00'},
+            'record_path': '/fixture/target/rehearsals/p/s/a.json', 'diffs': [], 'lines': [
+                '[rehearsal] passed on fixture-host at 2026-12-30T00:00:00+00:00'],
+            'override_reason': None,
+        }))
         for name in ('verify_boundary_protocol', 'verify_binary_dependencies', 'run_remote_link_preflight'):
             self.enterContext(patch.object(submit, name, return_value=None if name != 'run_remote_link_preflight' else {}))
         self.config('mkl')

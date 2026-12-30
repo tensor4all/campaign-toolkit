@@ -708,6 +708,13 @@ class RehearsalTest(unittest.TestCase):
         (self.root / "job.sbatch").write_text("#!/bin/sh\n")
 
     def _local_submit_dry_run(self, *extra, cwd):
+        from campaign_toolkit import rehearsal
+        rehearsal.make_record(
+            self.root, profile="fixture-cpu", suite_id="fixture-kernels", arm="openblas",
+            threads=[1, 2, 4, 8, 16, 64],
+            revisions={"library": self.original["library"]["commit"]},
+            toolkit_commit=run_state.toolkit_commit(),
+        )
         env = dict(os.environ)
         env["PATH"] = f"{self.root / 'bin'}{os.pathsep}{env.get('PATH', '')}"
 
