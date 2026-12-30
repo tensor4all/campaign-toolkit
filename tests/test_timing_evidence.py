@@ -3,7 +3,10 @@ import csv
 import json
 import pathlib
 import shutil
+import statistics
 import subprocess
+import io
+import contextlib
 import tempfile
 import unittest
 
@@ -292,10 +295,122 @@ class TimingEvidenceTest(unittest.TestCase):
         manifest['result_files'] = self.manifest['result_files'][:2]
         self.validate(manifest)
 
-    def test_legacy_revision_comparison_refuses_v2(self):
-        (self.root / 'run.yaml').write_text(yaml.safe_dump(self.manifest))
-        with self.assertRaisesRegex(SystemExit, 'not yet supported'):
-            compare_runs.read(self.root)
+    def _compare_fixture(self):
+        fixture = pathlib.Path(__file__).parent / 'fixture'
+        if not (self.root / 'benchmarks').exists():
+            shutil.copytree(fixture / 'benchmarks', self.root / 'benchmarks')
+        descriptor.set_root(self.root)
+
+    def _make_compare_run(self, name, *, version=2, offset=0.0):
+        directory = self.root / name
+        directory.mkdir()
+        manifest = copy.deepcopy(self.manifest)
+        manifest['timing_policy']['version'] = version
+        if version == 1:
+            manifest['timing_policy']['statistic'] = 'best'
+        (directory / 'run.yaml').write_text(yaml.safe_dump(manifest))
+        for filename in self.manifest['verification_files'] + self.manifest['result_files']:
+            rows = self.rows(filename)
+            out = []
+            for row in rows:
+                new = dict(row)
+                if filename.startswith('run') and row['status'] == 'ok':
+                    if version == 2:
+                        values = [v + offset for v in json.loads(row['samples_ms'])]
+                        median = statistics.median(values)
+                        new.update(samples_ms=json.dumps(values), total_ms=str(median),
+                                   per_item_us=str(median * 1000))
+                    else:
+                        new['total_ms'] = str(float(row['total_ms']) + offset)
+                out.append(new)
+            with (directory / filename).open('w', newline='') as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(out[0]))
+                writer.writeheader()
+                writer.writerows(out)
+        return directory
+
+    def test_v2_revision_comparison_uses_process_medians_and_variants(self):
+        self._compare_fixture()
+        before = self._make_compare_run('before')
+        after = self._make_compare_run('after', offset=10)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = compare_runs.main([str(before), str(after)], root=self.root)
+        self.assertEqual(rc, 0)
+        text = buffer.getvalue()
+        self.assertIn('## Per cell', text)
+        self.assertIn('## Per family', text)
+        self.assertIn('timing policy: v2', text)
+        # Before process medians are 2, 3, 4 (median 3); after are 12, 13, 14 (median 13).
+        # The v2 ratio is 13/3 = 4.333, not the legacy-minimum 12/2 = 6.
+        self.assertIn('4.333', text)
+        self.assertNotIn('6.000', text)
+        self.assertIn('[block]', text)
+        self.assertIn('[sequence]', text)
+        # The --families / --threads filters still work on the v2 (cell, note) keys.
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = compare_runs.main([str(before), str(after), '--families', 'mul', '--threads', '1'],
+                                   root=self.root)
+        self.assertEqual(rc, 0)
+        self.assertIn('`mul`', buffer.getvalue())
+
+    def test_legacy_v1_revision_comparison_still_works(self):
+        self._compare_fixture()
+        before = self._make_compare_run('v1-before', version=1)
+        after = self._make_compare_run('v1-after', version=1, offset=10)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = compare_runs.main([str(before), str(after)], root=self.root)
+        self.assertEqual(rc, 0)
+        text = buffer.getvalue()
+        self.assertIn('## Per cell', text)
+        self.assertNotIn('timing policy: v2', text)
+        self.assertIn('6.000', text)
+
+    def test_v2_harness_commit_difference_is_allowed_when_harness_is_measured(self):
+        self._compare_fixture()
+        before = self._make_compare_run('proto-before')
+        after = self._make_compare_run('proto-after', offset=10)
+        manifest_path = after / 'run.yaml'
+        manifest = yaml.safe_load(manifest_path.read_text())
+        manifest['harness']['commit'] = 'different-harness'
+        manifest_path.write_text(yaml.safe_dump(manifest))
+        with self.assertRaisesRegex(SystemExit, 'different harness revisions'):
+            compare_runs.main([str(before), str(after)], root=self.root)
+        campaign_path = self.root / 'benchmarks/campaign.yaml'
+        data = yaml.safe_load(campaign_path.read_text())
+        data['measured']['protocol'] = 'measured'
+        campaign_path.write_text(yaml.safe_dump(data, sort_keys=False))
+        descriptor.set_root(self.root)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = compare_runs.main([str(before), str(after)], root=self.root)
+        self.assertEqual(rc, 0)
+        self.assertIn('## Per cell', buffer.getvalue())
+
+    def test_mixed_timing_policy_versions_are_refused_clearly(self):
+        self._compare_fixture()
+        before = self._make_compare_run('v2-before')
+        after = self._make_compare_run('v1-after', version=1)
+        with self.assertRaisesRegex(SystemExit, 'different timing policies'):
+            compare_runs.main([str(before), str(after)], root=self.root)
+
+    def test_malformed_manifest_is_refused(self):
+        self._compare_fixture()
+        cases = {
+            'not-a-mapping': '- not a mapping\n',
+            'no-policy': 'result_files: [run0-small-1t.csv]\n',
+            'bad-version': 'timing_policy: {version: 9}\nresult_files: [run0-small-1t.csv]\n',
+            'missing-version': 'timing_policy: {}\nresult_files: [run0-small-1t.csv]\n',
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                directory = self.root / name
+                directory.mkdir()
+                (directory / 'run.yaml').write_text(text)
+                with self.assertRaises(SystemExit):
+                    compare_runs.read(directory)
 
     def test_missing_repeat_and_missing_cell_are_rejected(self):
         manifest = copy.deepcopy(self.manifest)

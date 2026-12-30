@@ -7,8 +7,10 @@ Both directories are raw run directories, and both must have been produced by th
 harness over overlapping cells **of the same vendor arm**: one binary links one
 vendor library, so a run of one arm shares no engine row with a run of another,
 and the two are compared by reading their pages side by side rather than here.
-For every cell the table reports the ratio `after / before` of the best wall time,
-so a value below 1 means the change made that cell faster.
+For every cell the table reports the ratio `after / before`, so a value below 1 means the
+change made that cell faster. Legacy v1 runs use the best wall time; v2 runs use the median
+of the process medians read from the raw chronological samples in each process set, with
+the operation variant (CSV `note`) kept as part of the cell identity.
 
 What this is and is not:
 
@@ -36,27 +38,52 @@ def columns():
     return descriptor.current().csv_columns
 
 
+def _load_manifest(manifest_path: pathlib.Path):
+    import yaml
+    try:
+        manifest = yaml.safe_load(manifest_path.read_text())
+    except (OSError, yaml.YAMLError) as exc:
+        sys.exit(f"ERROR: {manifest_path}: cannot read manifest: {exc}")
+    if not isinstance(manifest, dict):
+        sys.exit(f"ERROR: {manifest_path}: manifest is not a mapping")
+    policy = manifest.get("timing_policy")
+    if not isinstance(policy, dict):
+        sys.exit(f"ERROR: {manifest_path}: missing or malformed timing_policy")
+    version = policy.get("version")
+    if type(version) is not int or version not in (1, 2):
+        sys.exit(f"ERROR: {manifest_path}: unsupported or missing timing_policy.version "
+                 f"{version!r} (expected 1 or 2)")
+    return manifest, version
+
+
 def read(run_dir: pathlib.Path):
     """(cell -> [ms per repeat]), the repeat count, and the manifest.
 
     Only the files the manifest names: that is what the validator checked, and a ratio built from
-    anything else would compare numbers nothing gated.
+    anything else would compare numbers nothing gated. Legacy v1 rows contribute their recorded
+    best wall time; v2 rows contribute the median of their chronological process samples (the
+    process median the v2 report uses), not a legacy minimum.
     """
-    import yaml
     manifest_path = run_dir / "run.yaml"
     if not manifest_path.exists():
         sys.exit(f"{run_dir} has no run.yaml: a comparison needs to know what was measured")
-    manifest = yaml.safe_load(manifest_path.read_text())
-    if manifest['timing_policy']['version'] != 1:
-        sys.exit('ERROR: revision comparison is not yet supported for timing policy v2; '
-                 'use the v2 reports and raw process distributions, not legacy minima')
+    manifest, version = _load_manifest(manifest_path)
     cols = columns()
-    listed = manifest.get("result_files") or []
-    if not listed:
+    listed = manifest.get("result_files")
+    if not isinstance(listed, list) or not listed:
         sys.exit(f"{manifest_path} names no result files")
+    if any(not isinstance(f, str) or not f for f in listed):
+        sys.exit(f"ERROR: {manifest_path}: result_files must be filenames")
     absent = [f for f in listed if not (run_dir / f).exists()]
     if absent:
         sys.exit(f"{run_dir}: result files named by the manifest are absent: {absent}")
+    repetitions = None
+    if version == 2:
+        repetitions = manifest["timing_policy"].get("repetitions")
+        if type(repetitions) is not int or repetitions < 1:
+            sys.exit(f"ERROR: {manifest_path}: timing policy v2 needs a positive integer "
+                     f"repetitions, got {repetitions!r}")
+        from .timing_evidence import samples
     cells: dict[tuple, list[float]] = {}
     repeats = set()
     for path in [run_dir / f for f in listed]:
@@ -68,25 +95,43 @@ def read(run_dir: pathlib.Path):
                     sys.exit(f"{path}: missing columns {missing}")
                 if row["status"] != "ok":
                     continue
-                cells.setdefault(cell_of(row), []).append(float(row["total_ms"]))
+                key = cell_of(row)
+                if version == 2:
+                    key = (key, row.get("note") or "")
+                    try:
+                        values = samples(row, repetitions)
+                    except (ValueError, TypeError) as exc:
+                        sys.exit(f"ERROR: {path}: {shape(key)}: {exc}")
+                    cells.setdefault(key, []).append(statistics.median(values))
+                else:
+                    cells.setdefault(key, []).append(float(row["total_ms"]))
     return cells, len(repeats), manifest
 
 
+def cell_key(key):
+    return key[0] if type(key) is tuple else key
+
+
 def shape(key) -> str:
+    if type(key) is tuple:
+        cell, note = key
+        label = case_label(cell)
+        return label + (f" [{note}]" if note else "")
     return case_label(key)
 
 
-def cell_mark(before_times, after_times) -> str:
+def cell_mark(before_times, after_times, central=min) -> str:
     """` **faster**` / ` slower` only when both runs have repeats and the move clears the spread.
 
     Sibling of `report_run.comparison_verdict` (#87): a bare ±5% ratio without a spread gate
     labels noise as a change. A single-repeat scan carries no A/A spread, and when both sides have
-    at least two repeats the difference between their minima must exceed ±5%, the sum of the two
-    sides' between-repeat SDs, and each side's between-repeat range (`max - min`).
+    at least two repeats the difference between their central values must exceed ±5%, the sum of
+    the two sides' between-repeat SDs, and each side's between-repeat range (`max - min`). v1
+    compares the minima (the legacy best time); v2 passes `statistics.median`.
     """
     if len(before_times) < 2 or len(after_times) < 2:
         return ""
-    b, a = min(before_times), min(after_times)
+    b, a = central(before_times), central(after_times)
     if b <= 0 or a <= 0 or 0.95 <= a / b <= 1.05:
         return ""
     diff = abs(a - b)
@@ -106,7 +151,8 @@ def aggregate(pairs):
     """
     groups: dict[tuple, list[float]] = {}
     for key, ratio in pairs:
-        groups.setdefault((key.family, key.row, key.threads, key.dtype), []).append(ratio)
+        cell = cell_key(key)
+        groups.setdefault((cell.family, cell.row, cell.threads, cell.dtype), []).append(ratio)
     return groups
 
 
@@ -124,6 +170,14 @@ def main(argv=None, root=None) -> int:
     before_dir, after_dir = pathlib.Path(args.before), pathlib.Path(args.after)
     before, before_repeats, before_manifest = read(before_dir)
     after, after_repeats, after_manifest = read(after_dir)
+    before_version = before_manifest['timing_policy']['version']
+    after_version = after_manifest['timing_policy']['version']
+    if before_version != after_version:
+        sys.exit(f"ERROR: cannot compare runs recorded under different timing policies "
+                 f"(before is timing policy v{before_version}, after is v{after_version}); "
+                 f"a revision comparison needs both runs under the same timing policy")
+    v2 = before_version == 2
+    central = statistics.median if v2 else min
 
     # One binary links one vendor library, so two runs of different arms have no engine row in
     # common except the measured provider's rows, which are the same code on both sides and say
@@ -148,6 +202,13 @@ def main(argv=None, root=None) -> int:
     # different baselines, or by different harnesses, the change measured is a different one
     # and the table would silently attribute it to the measured library.
     for what in ("upstream", "harness"):
+        if (what == "harness" and v2
+                and descriptor.current().measured.get("protocol") == "measured"):
+            # The harness lives in the measured checkout, so harness code changes are already
+            # in the measured library revision; `harness.commit` is the campaign repository's
+            # HEAD (which moves with committed result/docs updates) and is not the harness
+            # revision being varied. The measured library is expected to differ.
+            continue
         b = (before_manifest.get(what) or {}).get("commit")
         a = (after_manifest.get(what) or {}).get("commit")
         if b != a:
@@ -158,13 +219,15 @@ def main(argv=None, root=None) -> int:
     wanted = set(args.families.split(",")) if args.families else None
     keys = sorted(set(before) & set(after))
     if wanted:
-        keys = [k for k in keys if k.family in wanted]
+        keys = [k for k in keys if cell_key(k).family in wanted]
     if args.threads:
-        keys = [k for k in keys if k.threads == int(args.threads)]
+        keys = [k for k in keys if cell_key(k).threads == int(args.threads)]
 
     print(f"# {args.before} -> {args.after}")
     print()
     print(f"- vendor arm: `{before_arm}` on both sides")
+    if v2:
+        print("- timing policy: v2 (median of process medians from raw samples)")
     print(f"- complete-set repeats: before {before_repeats}, after {after_repeats}")
     only_before = len(set(before) - set(after))
     only_after = len(set(after) - set(before))
@@ -180,9 +243,9 @@ def main(argv=None, root=None) -> int:
     print("| cell | before (ms) | after (ms) | after/before |")
     print("|---|---|---|---|")
     for key in keys:
-        b, a = min(before[key]), min(after[key])
+        b, a = central(before[key]), central(after[key])
         pairs.append((key, a / b))
-        mark = cell_mark(before[key], after[key])
+        mark = cell_mark(before[key], after[key], central=central)
         print(f"| {shape(key)} | {b:.6g} | {a:.6g} | {a / b:.3f}{mark} |")
 
     print()
