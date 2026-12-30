@@ -14,12 +14,15 @@ fraction over a few seconds. This script implements that observation on
 Linux with the standard library only.
 
     idle_cpus.py pick N [--seconds S] [--max-busy F]   # prints e.g. 8,9,10,11
-    idle_cpus.py check CPUS [--seconds S] [--max-busy F] [--profile P] [--dry-run]
+    idle_cpus.py check CPUS [--seconds S] [--max-busy F] [--profile P] [--own PID ...] [--dry-run]
     idle_cpus.py resolve (CPUS | --profile P --threads N) [--json]
 
 `pick` exits 2 when no L3 domain has N idle CPUs; `check` exits 1 when a CPU
 or one of its siblings is busy. Both exit 3 off Linux (CPU affinity is
-Linux-only): record that pinning was unavailable instead.
+Linux-only): record that pinning was unavailable instead. A busy `check` also
+names the processes that used CPU on the busy cores (pid, user, command line),
+split into this run's own tree and foreign processes, so a failed idle gate
+says who held the CPU rather than only which CPU was busy.
 
 SMT siblings and the observer's CPUs are never hard-coded. They come from the
 hardware profile when one is given (`--profile NAME`, resolved from the toolkit's
@@ -38,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -84,6 +88,155 @@ def busy_fractions(root: Path, seconds: float, sleep=time.sleep) -> dict[int, fl
         dt = tot1 - tot0
         frac[cpu] = (busy1 - busy0) / dt if dt > 0 else 0.0
     return frac
+
+
+def parse_stat(text: str) -> tuple[str, str, int, int, int]:
+    """`/proc/.../stat` -> (comm, state, ppid, last cpu, utime+stime)."""
+    head, _, tail = text.rpartition(")")
+    f = tail.split()
+    return head.partition("(")[2], f[0], int(f[1]), int(f[36]), int(f[11]) + int(f[12])
+
+
+def threads(root: Path) -> list[tuple[int, int, str, str, int, int, int]]:
+    """(pid, tid, comm, state, ppid, last cpu, utime+stime) of every readable thread."""
+    proc = root / "proc"
+    if not proc.is_dir():
+        return []
+    out = []
+    for pdir in proc.iterdir():
+        if not pdir.name.isdigit():
+            continue
+        pid = int(pdir.name)
+        try:
+            ppid = parse_stat((pdir / "stat").read_text())[2]
+        except (OSError, IndexError, ValueError):
+            ppid = None
+        try:
+            tasks = list((pdir / "task").iterdir())
+        except OSError:
+            continue
+        for t in tasks:
+            try:
+                comm, state, parent, cpu, ticks = parse_stat((t / "stat").read_text())
+            except (OSError, IndexError, ValueError):
+                continue
+            out.append((pid, int(t.name), comm, state, ppid if ppid is not None else parent,
+                        cpu, ticks))
+    return out
+
+
+def parent_map(rows) -> dict[int, int]:
+    """pid -> parent pid from one `threads()` scan."""
+    return {pid: ppid for pid, _, _, _, ppid, _, _ in rows if ppid is not None}
+
+
+def is_own(pid: int, own, ppids: dict[int, int]) -> bool:
+    """Is `pid` one of `own`, or a process below one of them (its subtree)?"""
+    seen = 0
+    while pid > 1 and seen < 64:
+        if pid in own:
+            return True
+        pid, seen = ppids.get(pid, 0), seen + 1
+    return False
+
+
+def _user_name(root: Path, uid: int | None) -> str:
+    if uid is None:
+        return "?"
+    try:
+        for line in (root / "etc/passwd").read_text().splitlines():
+            parts = line.split(":")
+            if len(parts) >= 3 and parts[2] == str(uid):
+                return parts[0]
+    except OSError:
+        pass
+    return str(uid)
+
+
+def _uid(root: Path, pid: int) -> int | None:
+    try:
+        for line in (root / f"proc/{pid}/status").read_text().splitlines():
+            if line.startswith("Uid:"):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+CMDLINE_LIMIT = 200
+
+
+def _sanitize_cmdline(text: str) -> str:
+    """One line: whitespace and control characters collapsed, capped with a truncation mark."""
+    cleaned = re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", text).strip()
+    if len(cleaned) > CMDLINE_LIMIT:
+        cleaned = cleaned[:CMDLINE_LIMIT - 3].rstrip() + "..."
+    return cleaned
+
+
+def _cmdline(root: Path, pid: int, comm: str) -> str:
+    try:
+        raw = (root / f"proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return _sanitize_cmdline(comm)
+    args = [part.decode(errors="replace") for part in raw.split(b"\0") if part]
+    return _sanitize_cmdline(" ".join(args) if args else comm)
+
+
+def _attribution(root: Path, busy_cpus, before_rows, after_rows, own=()):
+    own = set(own)
+    busy_cpus = set(busy_cpus)
+    ppids = parent_map(after_rows)
+    before = {tid: (cpu, ticks) for _, tid, _, _, _, cpu, ticks in before_rows}
+    usage: dict[int, int] = {}
+    comms: dict[int, str] = {}
+    attributed_cpus: set[int] = set()
+    for pid, tid, comm, _state, _ppid, cpu, ticks in after_rows:
+        prev = before.get(tid)
+        used = ticks - (prev[1] if prev else 0)
+        if used <= 0 or (cpu not in busy_cpus and not (prev and prev[0] in busy_cpus)):
+            continue
+        if cpu in busy_cpus:
+            attributed_cpus.add(cpu)
+        if prev and prev[0] in busy_cpus:
+            attributed_cpus.add(prev[0])
+        usage[pid] = usage.get(pid, 0) + used
+        comms[pid] = comm
+    mine, foreign = [], []
+    for pid, _used in sorted(usage.items(), key=lambda kv: -kv[1]):
+        entry = f"{pid} {_user_name(root, _uid(root, pid))}: {_cmdline(root, pid, comms[pid])}"
+        (mine if is_own(pid, own, ppids) else foreign).append(entry)
+    return mine, foreign, sorted(busy_cpus - attributed_cpus)
+
+
+def busy_processes(root: Path, busy_cpus, before_rows, after_rows, own=()):
+    """Processes that used CPU on `busy_cpus` over the window, split into own and foreign.
+
+    A thread is charged to the CPU it last ran on, or to the CPU it was on before the window
+    when it migrated; a thread born during the window spent all of its ticks in it. Both the
+    own tree and foreign processes are named; a busy CPU whose process vanished between the
+    two snapshots is marked `not attributed`.
+    """
+    mine, foreign, _unattributed = _attribution(root, busy_cpus, before_rows, after_rows, own)
+    return mine, foreign
+
+
+def attribution_line(root: Path, busy_cpus, before_rows, after_rows, own=()) -> str:
+    mine, foreign, unattributed = _attribution(root, busy_cpus, before_rows, after_rows, own)
+    detail = (f"idle_cpus: running on cpus {format_cpu_list(busy_cpus)}: own tree ({len(mine)}) "
+              f"[{'; '.join(mine)}]; foreign ({len(foreign)}) [{'; '.join(foreign)}]")
+    summary = []
+    for label, entries in (("own", mine), ("foreign", foreign)):
+        for entry in entries:
+            summary.append(f"{label} {entry.partition(':')[0]}")
+    if summary:
+        line = "idle_cpus: busy cpus held by " + "; ".join(summary)
+        if unattributed:
+            line += f"; not attributed on cpus {format_cpu_list(unattributed)}"
+    else:
+        line = (f"idle_cpus: busy cpus {format_cpu_list(unattributed or busy_cpus)} "
+                "not attributed (no process observed between the two snapshots)")
+    return detail + "\n" + line
 
 
 def l3_domains(root: Path, cpus: list[int]) -> list[list[int]]:
@@ -246,6 +399,8 @@ def main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep
         p.add_argument("--max-busy", type=float, default=DEFAULT_MAX_BUSY)
         if name == "check":
             p.add_argument("--profile", help="take SMT siblings from this hardware profile, not the live topology")
+            p.add_argument("--own", type=int, action="append", default=[],
+                           help="a pid whose subtree is this run's own, not foreign load")
             p.add_argument("--dry-run", action="store_true", help="only print what would be checked")
     p = sub.add_parser("resolve", help="print the measured, checked and observer CPU sets without measuring")
     p.add_argument("arg", nargs="?", help="a CPU list (live topology, or the profile's siblings with --profile)")
@@ -270,7 +425,9 @@ def main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep
     if not (root / "proc/stat").exists() or (root == Path("/") and not sys.platform.startswith("linux")):
         print("idle_cpus: not Linux; CPU pinning is unavailable on this host", file=sys.stderr)
         return 3
+    before_rows = threads(root) if a.cmd == "check" else []
     frac = busy_fractions(root, a.seconds, sleep)
+    after_rows = threads(root) if a.cmd == "check" else []
     if a.cmd == "pick":
         got = pick(root, int(a.arg), frac, a.max_busy)
         if got is None:
@@ -293,6 +450,7 @@ def main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep
         print(f"cpu{c} busy={frac.get(c, 1.0):.3f}{mark}", file=sys.stderr)
     if busy:
         print(f"idle_cpus: busy CPUs {sorted(busy)}", file=sys.stderr)
+        print(attribution_line(root, sorted(busy), before_rows, after_rows, a.own), file=sys.stderr)
         return 1
     return 0
 
