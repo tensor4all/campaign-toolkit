@@ -198,6 +198,28 @@ class RehearsalTest(unittest.TestCase):
         self.assertEqual(self.calls, [("verify", 1, ["4"]), ("run", True, 1, ["4"])])
         self.assertEqual(self.runs(), [])
 
+    def test_rehearse_only_writes_the_rehearsal_record(self):
+        import json as _json
+        script = self.root / "scripts" / "build_fixture_rev.sh"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/bin/sh\n")
+        code, err = self.record("--rehearse-only")
+        self.assertEqual(code, 0, err)
+        records = sorted((self.root / "target" / "rehearsals").rglob("*.json"))
+        self.assertEqual(len(records), 1, records)
+        record = _json.loads(records[0].read_text())
+        self.assertEqual(record["suite_id"], "fixture-kernels")
+        self.assertEqual(record["profile"], "fixture-cpu")
+        self.assertEqual(record["suite_sha256"], self.original["suite_sha256"])
+        self.assertEqual(record["revisions"], {"library": self.original["library"]["commit"]})
+        self.assertEqual(record["arms"], ["openblas"])
+        self.assertEqual(record["threads"], [1])
+        self.assertEqual(record["toolkit_commit"], run_state.toolkit_commit())
+        self.assertIn("scripts/build_fixture_rev.sh", record["scripts_sha256"])
+        self.assertEqual(record["host"]["hostname"], self.original["host"]["hostname"])
+        self.assertTrue(record["descriptor_sha256"])
+        self.assertTrue(record["recorded_at"])
+
     def test_an_exact_selection_is_rehearsed_on_its_own_smallest_shape(self):
         seen_families = []
 

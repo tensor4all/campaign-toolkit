@@ -141,7 +141,8 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
             spec, parsable=True, dependency=None, error=str(attempt / "rehearsal.err"),
             profile=base[0], suites=(base[1],), vendor=vendor or spec.vendor,
             threads=(), cells=(), wrap=rehearsal_wrap, time="00:15:00",
-            job_name=(f"{spec.job_name}-rehearsal" if spec.job_name else "rehearsal"))
+            job_name=(f"{spec.job_name}-rehearsal" if spec.job_name else "rehearsal"),
+            rehearsal_job=False)
         result = run_submit(rehearsal_job, submit=args.submit, wait=False,
                             ssh_runner=ssh_runner, sbatch_runner=sbatch_runner,
                             require_rehearsal=False)
@@ -165,6 +166,7 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
         else:
             dependency = f"{'afterok' if n == 1 else 'afterany'}:{previous}"
         job = replace(spec, parsable=True, dependency=dependency, error=str(errors),
+                      rehearsal_job=False,
                       profile=base[0], suites=(base[1],),
                       vendor=vendor or spec.vendor, threads=(int(cell["threads"]),), cells=(selector,),
                       wrap="exec " + shlex.join([python, "-m", "campaign_toolkit.submit_chain",

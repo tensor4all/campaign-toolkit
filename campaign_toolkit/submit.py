@@ -1901,6 +1901,21 @@ def format_dry_run_report(
     return "\n".join(lines)
 
 
+def _rehearsal_job_spec(spec: JobSpec) -> JobSpec:
+    """The short `record_run --rehearse-only` job submitted before a single job."""
+    if not spec.profile or not spec.suites:
+        raise SubmitError("--rehearsal-job requires --profile and --suite", exit_code=2)
+    argv = [spec.profile, spec.suites[0]]
+    if spec.vendor:
+        argv += ["--vendor", spec.vendor]
+    wrap = "exec " + shlex.join([spec.python, "-m", "campaign_toolkit.record_run", *argv, "--rehearse-only"])
+    return dataclasses.replace(
+        spec, dependency=None, wrap=wrap, script=None, script_args=(), parsable=True,
+        time="00:15:00", job_name=(f"{spec.job_name}-rehearsal" if spec.job_name else "rehearsal"),
+        cells=(), threads=(), rehearsal_job=False,
+    )
+
+
 def run_submit(
     spec: JobSpec,
     *,
@@ -1930,6 +1945,30 @@ def run_submit(
     if spec.script and spec.wrap:
         raise SubmitError("--script and --wrap are mutually exclusive", exit_code=2)
 
+    pending_rehearsal_line = None
+    if spec.rehearsal_job and require_rehearsal:
+        if is_submit:
+            rehearsal_spec = _rehearsal_job_spec(spec)
+            rehearsal_result = run_submit(
+                rehearsal_spec, submit=True, ssh_runner=ssh_runner, sbatch_runner=sbatch_runner,
+                wait=False, require_rehearsal=False,
+            )
+            rehearsal_job_id = rehearsal_result.get("job_id") or ""
+            if not re.fullmatch(r"[1-9][0-9]*", rehearsal_job_id):
+                raise SubmitError(f"rehearsal job submission returned no job id: {rehearsal_job_id!r}")
+            dependency = f"afterok:{rehearsal_job_id}"
+            spec = dataclasses.replace(
+                spec, dependency=f"{spec.dependency},{dependency}" if spec.dependency else dependency,
+                rehearsal_job=False,
+            )
+            pending_rehearsal_line = (
+                f"[rehearsal] job {rehearsal_job_id} submitted; this job depends afterok:{rehearsal_job_id}"
+            )
+            require_rehearsal = False
+        else:
+            pending_rehearsal_line = "[rehearsal] a rehearsal job will be submitted first (--rehearsal-job)"
+            require_rehearsal = False
+
     # Production submission only proceeds after the full dry-run preflight passes.
     resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
     entries: list[ResolvedPath] = resolved["entries"]
@@ -1943,7 +1982,9 @@ def run_submit(
     if require_rehearsal:
         rehearsal_result = check_rehearsal(spec, resolved, ssh_runner=ssh_runner)
         resolved["rehearsal"] = rehearsal_result
-    rehearsal_lines = (rehearsal_result or {}).get("lines") or []
+    rehearsal_lines = list((rehearsal_result or {}).get("lines") or [])
+    if pending_rehearsal_line:
+        rehearsal_lines.insert(0, pending_rehearsal_line)
     verify_binary_dependencies(spec, resolved, ssh_runner=ssh_runner)
     link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
     export_kv = _job_export_env(spec, resolved)
@@ -2142,8 +2183,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="library revision the job measures (default: HEAD of the target's library checkout)")
     ap.add_argument("--rehearsal-record", "--rehearsal", dest="rehearsal_record", default=None, metavar="PATH",
                     help="rehearsal record on the target host (default: search target/rehearsals/)")
-    ap.add_argument("--rehearsal-override", "--override-rehearsal", dest="rehearsal_override",
-                    default=None, metavar="REASON",
+    ap.add_argument("--rehearsal-override", "--override-rehearsal",
+                    "--rehearsal-override-reason", "--override-rehearsal-reason",
+                    dest="rehearsal_override", default=None, metavar="REASON",
                     help="submit despite a missing or stale rehearsal record, storing REASON with the run")
     ap.add_argument("--rehearsal-job", "--rehearse-job", dest="rehearsal_job", action="store_true",
                     help="submit a short record_run --rehearse-only job first; the first real job depends afterok on it")
@@ -2283,7 +2325,7 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         rehearsal_record=pick(args.rehearsal_record, "rehearsal_record"),
         rehearsal_override=(
             args.rehearsal_override if args.rehearsal_override is not None
-            else cfg.get("rehearsal_override")
+            else cfg.get("rehearsal_override", cfg.get("override_rehearsal"))
         ),
         rehearsal_job=bool(args.rehearsal_job or cfg.get("rehearsal_job", False)),
     )

@@ -48,11 +48,13 @@ class SubmitChainTests(unittest.TestCase):
 
     def sbatch(self, argv):
         self.calls.append(argv)
-        self.assertIn('--wait', argv)
         self.assertIn('--parsable', argv)
-        rc, measured, error = self.outcomes.pop(0)
         job = str(100 + len(self.calls))
         wrap = next(arg for arg in argv if arg.startswith('--wrap='))
+        if '--rehearse-only' in wrap:
+            return submit.CommandResult(0, job + '\n', '')
+        self.assertIn('--wait', argv)
+        rc, measured, error = self.outcomes.pop(0)
         _, _, _, _, receipt, *record_args = shlex.split(wrap.removeprefix('--wrap='))
         self.assertIn('--vendor', record_args)
         self.assertTrue(record_args[-1].startswith('--cell='))
@@ -81,6 +83,28 @@ class SubmitChainTests(unittest.TestCase):
     def pilot(self, outcome=(0, True, '')):
         self.outcomes.append(outcome)
         return self.cli('--run-pilot')
+
+    def test_chain_requires_a_rehearsal_record(self):
+        with patch.object(submit, 'check_rehearsal', side_effect=submit.SubmitError(
+                'no passed rehearsal record', exit_code=1)):
+            rc, text = self.cli('--run-pilot')
+        self.assertEqual(rc, 1)
+        self.assertIn('no passed rehearsal record', text)
+        self.assertEqual(self.calls, [])
+
+    def test_rehearsal_job_is_short_and_pilot_depends_on_it_afterok(self):
+        self.outcomes.append((0, True, ''))
+        rc, text = self.cli('--run-pilot', '--rehearsal-job')
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(len(self.calls), 2)
+        rehearsal_call, pilot_call = self.calls
+        self.assertNotIn('--wait', rehearsal_call)
+        self.assertIn('--time=00:15:00', rehearsal_call)
+        wrap = next(arg for arg in rehearsal_call if arg.startswith('--wrap='))
+        self.assertIn('campaign_toolkit.record_run', wrap)
+        self.assertIn('--rehearse-only', wrap)
+        self.assertIn('--dependency=afterok:101', pilot_call)
+        self.assertIn('[pilot] use --pilot-job-id 102', text)
 
     def test_refuses_another_vendor_and_prints_pilot_command(self):
         self.assertEqual(self.pilot()[0], 0)
