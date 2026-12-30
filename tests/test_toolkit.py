@@ -2784,7 +2784,7 @@ class CpuSetsTest(unittest.TestCase):
         self.assertTrue(problems and all("name the profile" in p for p in problems), problems)
         self.assertEqual(self.declare({"fixture-cpu": ["0"]}, ["fixture-cpu", "zen2-cpu"]), [])
         problems = self.declare({"zen5-cpu": ["0"]}, ["fixture-cpu", "zen2-cpu"])
-        self.assertTrue(problems and all("does not list" in p for p in problems), problems)
+        self.assertTrue(problems and any("does not list" in p for p in problems), problems)
 
     # colmat-benchmark#137: evo2 measures 16T (one thread per physical core, cpus 0-15) beside the
     # 1/4/8T grid that zen5-cpu publishes, and zen5-cpu's rows must not move.

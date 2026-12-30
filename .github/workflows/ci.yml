@@ -16,6 +16,8 @@ jobs:
         run: python3 -m pip install --quiet -e .
       - name: Descriptor and suite declarations are well formed
         run: python3 -m campaign_toolkit.declarations --root tests/fixture
+      - name: The static suite check accepts the fixture
+        run: python3 -m campaign_toolkit.check_suites tests/fixture
       - name: The stack pins are well formed (root copy and packaged copy)
         run: |
           python3 -m campaign_toolkit.stack stack/stack-pins.yaml

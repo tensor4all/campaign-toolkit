@@ -30,6 +30,7 @@ campaign-check-pin-recorded = "campaign_toolkit.pin_recorded:main"
 campaign-link-preflight = "campaign_toolkit.link_preflight:main"
 campaign-quiet-cell = "campaign_toolkit.quiet_cell:main"
 campaign-submit = "campaign_toolkit.submit:main"
+campaign-check-suites = "campaign_toolkit.check_suites:main"
 
 [tool.setuptools]
 packages = ["campaign_toolkit"]

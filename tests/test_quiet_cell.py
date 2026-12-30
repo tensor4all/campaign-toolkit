@@ -2787,9 +2787,13 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
             "schema_version": 1,
             "id": "tiny",
             "description": "tiny 16T suite",
+            "invalidated_by": ["src/**"],
+            "stale_after": 10,
             "required_profiles": ["evo2-fake-16c"],
             "family_groups": {"gemm": ["gemm"]},
             "workloads": {"name": "tiny", "description": "tiny", "source": "fake"},
+            "engines_doc": {"fork": {"provider": "fork", "summary": "fake fork",
+                                     "identity": "the measured revision"}},
             "runs": [{
                 "threads": [16],
                 "cpu_sets": {"evo2-fake-16c": ["0-15"]},
@@ -3281,13 +3285,6 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
             },
         )
         prof_yaml = self.root / "outer-pub-profile.yaml"
-        suite_path = camp / "benchmarks/suites/tiny.yaml"
-        suite_doc = yaml.safe_load(suite_path.read_text())
-        suite_doc["invalidated_by"] = ["src/**"]
-        suite_doc["stale_after"] = 10
-        suite_path.write_text(yaml.safe_dump(suite_doc, sort_keys=False))
-        subprocess.run(["git", "-C", str(camp), "add", "benchmarks/suites/tiny.yaml"], check=True)
-        subprocess.run(["git", "-C", str(camp), "commit", "-q", "-m", "add invalidated_by"], check=True)
         prof_yaml.write_text(yaml.safe_dump({
             "name": "evo2-fake-16c",
             "cpu": "Fake Zen5 16C",
@@ -3358,13 +3355,6 @@ class QuietCellSchemaAndIntegrationTest(unittest.TestCase):
             },
         )
         prof_yaml = self.root / "outer-pub-report-fail.yaml"
-        suite_path = camp / "benchmarks/suites/tiny.yaml"
-        suite_doc = yaml.safe_load(suite_path.read_text())
-        suite_doc["invalidated_by"] = ["src/**"]
-        suite_doc["stale_after"] = 10
-        suite_path.write_text(yaml.safe_dump(suite_doc, sort_keys=False))
-        subprocess.run(["git", "-C", str(camp), "add", "benchmarks/suites/tiny.yaml"], check=True)
-        subprocess.run(["git", "-C", str(camp), "commit", "-q", "-m", "add invalidated_by"], check=True)
         prof_yaml.write_text(yaml.safe_dump({
             "name": "evo2-fake-16c",
             "cpu": "Fake Zen5 16C",

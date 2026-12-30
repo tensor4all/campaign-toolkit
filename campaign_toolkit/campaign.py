@@ -386,6 +386,23 @@ def engines_for_arm(suite: dict, vendor: "str | None" = None,
     return engines_for_vendor(suite, vendor)
 
 
+def build_features(suite: dict, arm: "str | None", d=None) -> list:
+    """The cargo feature list the build is invoked with.
+
+    A suite's `features` is the campaign's own declaration of the features the harness is built
+    with, so it is exported verbatim. A descriptor's `measured.features` names one feature per
+    vendor arm; the selected arm's entry is appended, because a vendor-selected build needs it.
+    When neither is declared the list is empty, which the recorder exports as an empty
+    `BENCH_FEATURES`.
+    """
+    d = d or desc()
+    features = list(suite.get("features", []))
+    per_arm = (d.measured.get("features") or {}).get(arm) if arm else None
+    if per_arm and per_arm not in features:
+        features.append(per_arm)
+    return features
+
+
 def cell_of(row: dict) -> Cell:
     """One CSV row as a cell key.
 
@@ -535,6 +552,15 @@ def page_relative(profile: str, suite_id: str, manifest: dict) -> str:
     for token, value in page_name_values(manifest).items():
         name = name.replace("{" + token + "}", value)
     return f"{desc().data['result_dir']}/{profile}/{suite_id}/{name}.md"
+
+
+def relative_or_self(path, root) -> pathlib.Path:
+    """`path` relative to `root`, or `path` as it is when it is not below `root`."""
+    path = pathlib.Path(path)
+    try:
+        return path.relative_to(root)
+    except ValueError:
+        return path
 
 
 # Generated files under a result directory that are not record pages, and the chart directories

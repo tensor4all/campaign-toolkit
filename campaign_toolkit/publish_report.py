@@ -31,7 +31,7 @@ import sys
 
 from . import cells, descriptor, hostinfo, quiet_cell, report_run, validate_run
 from .campaign import (collector_of_engines, coverage_of, find_suite, load, page_relative,
-                       page_sources, threads_for, vendor_of_engines)
+                       page_sources, relative_or_self, threads_for, vendor_of_engines)
 
 
 def page_header(run_rel):
@@ -815,10 +815,10 @@ def render_joined_page(run_dirs, *, exact_declaration=True, check_coverage=True)
     ordered, joined, rows = join_runs(run_dirs, check_coverage=check_coverage)
     rel_dirs = []
     for src_dir, _ in ordered:
-        try:
-            rel_dirs.append(src_dir.relative_to(d.root))
-        except ValueError:
+        rel = relative_or_self(src_dir, d.root)
+        if rel.is_absolute():
             sys.exit(f"ERROR: {src_dir} is outside the campaign root {d.root}; nothing published")
+        rel_dirs.append(rel)
     suite = report_run.declaration_for(joined, exact=exact_declaration)
     body = report_run.render(joined, suite, rows, ordered[0][0], source_runs=ordered)
     header = joined_page_header(rel_dirs)
@@ -855,9 +855,10 @@ def publish(run_dir):
     run_dir = pathlib.Path(run_dir).resolve()
     manifest, suite = _validate_single_run(run_dir, d)
     report = page_path(manifest)
-    header = page_header(run_dir.relative_to(d.root))
+    run_rel = relative_or_self(run_dir, d.root)
+    header = page_header(run_rel)
     content = header + (run_dir / "report.md").read_text()
-    return _write_published_page(d, report, suite, manifest, content, str(run_dir.relative_to(d.root)))
+    return _write_published_page(d, report, suite, manifest, content, str(run_rel))
 
 
 def publish_joined(run_dirs):
@@ -872,7 +873,7 @@ def publish_joined(run_dirs):
         _validate_single_run(run_dir, d)
     ordered, joined, suite, content = render_joined_page(resolved, exact_declaration=True, check_coverage=True)
     report = page_path(joined)
-    source_label = ", ".join(str(src_dir.relative_to(d.root)) for src_dir, _ in ordered)
+    source_label = ", ".join(str(relative_or_self(src_dir, d.root)) for src_dir, _ in ordered)
     return _write_published_page(d, report, suite, joined, content, f"joined runs ({source_label})")
 
 
