@@ -20,9 +20,10 @@ Linux with the standard library only.
 `pick` exits 2 when no L3 domain has N idle CPUs; `check` exits 1 when a CPU
 or one of its siblings is busy. Both exit 3 off Linux (CPU affinity is
 Linux-only): record that pinning was unavailable instead. A busy `check` also
-names the processes that used CPU on the busy cores (pid, user, command line),
-split into this run's own tree and foreign processes, so a failed idle gate
-says who held the CPU rather than only which CPU was busy.
+names the processes that used CPU on the busy cores by pid and comm only (the
+program name, no user, no command line, no path), split into this run's own
+tree and foreign processes, so a failed idle gate says who held the CPU rather
+than only which CPU was busy.
 
 SMT siblings and the observer's CPUs are never hard-coded. They come from the
 hardware profile when one is given (`--profile NAME`, resolved from the toolkit's
@@ -140,48 +141,21 @@ def is_own(pid: int, own, ppids: dict[int, int]) -> bool:
     return False
 
 
-def _user_name(root: Path, uid: int | None) -> str:
-    if uid is None:
-        return "?"
-    try:
-        for line in (root / "etc/passwd").read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = line.split(":")
-            if len(parts) >= 3 and parts[2] == str(uid):
-                return parts[0]
-    except OSError:
-        pass
-    return str(uid)
-
-
-def _uid(root: Path, pid: int) -> int | None:
-    try:
-        for line in (root / f"proc/{pid}/status").read_text().splitlines():
-            if line.startswith("Uid:"):
-                return int(line.split()[1])
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
-
-
-CMDLINE_LIMIT = 200
 SUMMARY_LIMIT = 5  # processes named per group (own, foreign) in the final summary line
 
 
-def _sanitize_cmdline(text: str) -> str:
-    """One line: whitespace and control characters collapsed, capped with a truncation mark."""
-    cleaned = re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", text).strip()
-    if len(cleaned) > CMDLINE_LIMIT:
-        cleaned = cleaned[:CMDLINE_LIMIT - 3].rstrip() + "..."
-    return cleaned
+def _sanitize_comm(text: str) -> str:
+    """One line: whitespace and control characters collapsed."""
+    return re.sub(r"[\s\x00-\x1f\x7f-\x9f]+", " ", text).strip()
 
 
-def _cmdline(root: Path, pid: int, comm: str) -> str:
+def _comm(root: Path, pid: int, fallback: str) -> str:
+    """The process's program name from `/proc/<pid>/comm`, never its command line."""
     try:
-        raw = (root / f"proc/{pid}/cmdline").read_bytes()
+        text = (root / f"proc/{pid}/comm").read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return _sanitize_cmdline(comm)
-    args = [part.decode(errors="replace") for part in raw.split(b"\0") if part]
-    return _sanitize_cmdline(" ".join(args) if args else comm)
+        text = fallback
+    return _sanitize_comm(text) or "?"
 
 
 def _attribution(root: Path, busy_cpus, before_rows, after_rows, own=()):
@@ -205,7 +179,7 @@ def _attribution(root: Path, busy_cpus, before_rows, after_rows, own=()):
         comms[pid] = comm
     mine, foreign = [], []
     for pid, _used in sorted(usage.items(), key=lambda kv: -kv[1]):
-        entry = f"{pid} {_user_name(root, _uid(root, pid))}: {_cmdline(root, pid, comms[pid])}"
+        entry = f"{pid} {_comm(root, pid, comms[pid])}"
         (mine if is_own(pid, own, ppids) else foreign).append(entry)
     return mine, foreign, sorted(busy_cpus - attributed_cpus)
 
@@ -230,7 +204,7 @@ def attribution_line(root: Path, busy_cpus, before_rows, after_rows, own=()) -> 
     for label, entries in (("own", mine), ("foreign", foreign)):
         # Busiest first. Each group has its own limit, so a busy own tree cannot hide a foreign process.
         for entry in entries[:SUMMARY_LIMIT]:
-            summary.append(f"{label} {entry.partition(':')[0]}")
+            summary.append(f"{label} {entry}")
         if len(entries) > SUMMARY_LIMIT:
             summary.append(f"{len(entries) - SUMMARY_LIMIT} more {label}")
     if summary:
