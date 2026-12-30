@@ -56,6 +56,28 @@ if (( dry )); then
     echo "taskset:         taskset -c $cpus ${*:-COMMAND}"
     exit 0
 fi
+# Check the command before taskset: otherwise taskset prints the full path it
+# failed to execute, which would reach .guard and the failed-cell archive.
+command_problem() {
+    (( $# )) || return 0
+    local cmd=$1 resolved shebang rest interp
+    if [[ $cmd == */* ]]; then resolved=$cmd; else resolved=$(type -P -- "$cmd" || true); fi
+    if [[ -z $resolved || ! -f $resolved || ! -x $resolved ]]; then
+        echo "pinned.sh: cannot execute ${cmd##*/}: not found or not executable" >&2
+        return 1
+    fi
+    shebang=""
+    IFS= read -r shebang < "$resolved" || true
+    if [[ $shebang == '#!'* ]]; then
+        rest=${shebang#\#!}
+        read -r interp _ <<< "$rest" || true
+        if [[ -z $interp || ! -f $interp || ! -x $interp ]]; then
+            echo "pinned.sh: cannot execute ${cmd##*/}: not found or not executable" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
 seconds=${PINNED_IDLE_SECONDS:-3}
 max_busy=${PINNED_MAX_BUSY:-0.05}
 retries=${PINNED_RETRIES:-3}
@@ -65,8 +87,9 @@ check() (
         exec {PINNED_BOUNDARY_FD}>&-
         unset PINNED_BOUNDARY_FD
     fi
-    # idle_cpus names a process by pid and comm only; this script adds no user,
-    # command line or path, so the .guard file records the same redacted output.
+    # idle_cpus names a process by pid and comm only and reports an unexpected
+    # failure as one exception type, so this check adds no user, uid, command
+    # line or path to the .guard file.
     python3 "$here/idle_cpus.py" check "$cpus" ${profile:+--profile "$profile"} \
         --own "$$" --own "$PPID" --seconds "$seconds" --max-busy "$max_busy" 2>&1
 )
@@ -85,6 +108,9 @@ if [[ $(uname -s) != Linux ]] || [[ ! -r /proc/stat ]] || ! command -v taskset >
         echo "pinned.sh: boundary protocol b1 requires CPU pinning; nothing measured" >&2
         exit 74
     fi
+    if ! command_problem "$@"; then
+        exit 127
+    fi
     echo "pinned.sh: CPU pinning unavailable on this host (Linux only); running unpinned" >&2
     exec "$@"
 fi
@@ -97,6 +123,11 @@ for attempt in $(seq 1 "$retries"); do
         sleep "$wait"; continue
     fi
     boundary start
+    if ! command_problem "$@"; then
+        boundary stop
+        boundary discard
+        exit 127
+    fi
     status=0
     # Never expose the guard channel to the measured command.
     if (

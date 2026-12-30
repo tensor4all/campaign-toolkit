@@ -367,7 +367,7 @@ def pick(root: Path, n: int, frac: dict[int, float], max_busy: float) -> list[in
     return None if best is None else best[:n]
 
 
-def main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep) -> int:
+def _main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("pick", "check"):
@@ -431,6 +431,15 @@ def main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep
         print(attribution_line(root, sorted(busy), before_rows, after_rows, a.own), file=sys.stderr)
         return 1
     return 0
+
+
+def main(argv: list[str] | None = None, root: Path = Path("/"), sleep=time.sleep) -> int:
+    try:
+        return _main(argv, root, sleep)
+    except Exception as exc:
+        # One line with the exception type only: no traceback, path or user.
+        print(f"idle_cpus: internal error: {type(exc).__name__}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

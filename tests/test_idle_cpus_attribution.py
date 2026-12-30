@@ -226,6 +226,17 @@ class AttributionTest(unittest.TestCase):
         for leaked in (TOKEN, "shinaoka", "/home/shinaoka", "p385.1"):
             self.assertNotIn(leaked, err)
 
+    def test_unexpected_exception_prints_only_its_type(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = fake_root(t, [])
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = idle_cpus.main(["check", "14", "--seconds", "-1"], root=root)
+        self.assertEqual(code, 1)
+        self.assertEqual(err.getvalue(), "idle_cpus: internal error: ValueError\n")
+        for leaked in ("Traceback", 'File "', "/", "shinaoka"):
+            self.assertNotIn(leaked, err.getvalue())
+
 
 @unittest.skipUnless(sys.platform.startswith("linux") and os.access("/proc/stat", os.R_OK),
                      "pinned.sh idle gate needs Linux /proc/stat")
@@ -338,6 +349,47 @@ class PinnedIdleCheckTest(unittest.TestCase):
         for text in (guard, excerpt):
             for leaked in (TOKEN, "shinaoka", "/home/shinaoka", "private"):
                 self.assertNotIn(leaked, text)
+
+    def test_a_crashing_idle_check_prints_one_line_without_paths_or_users(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = pathlib.Path(t)
+            shutil.copyfile(SCRIPTS / "pinned.sh", root / "pinned.sh")
+            (root / "pinned.sh").chmod(0o755)
+            shutil.copyfile(SCRIPTS / "idle_cpus.py", root / "idle_cpus.py")
+            env = {**os.environ, "PINNED_IDLE_SECONDS": "-1",
+                   "PINNED_WAIT": "0", "PINNED_RETRIES": "1"}
+            proc = subprocess.run([str(root / "pinned.sh"), "0", "--", "true"],
+                                  env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 75, proc.stderr)
+        self.assertIn("idle_cpus: internal error: ValueError", proc.stderr)
+        self.assertIn("pinned.sh: cpus 0 busy before run (attempt 1)", proc.stderr)
+        for leaked in ("Traceback", 'File "', "/home", "shinaoka", "idle_cpus.py",
+                       str(root)):
+            self.assertNotIn(leaked, proc.stderr)
+
+    def test_a_command_that_cannot_start_is_named_by_base_name_only(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = pathlib.Path(t)
+            shutil.copyfile(SCRIPTS / "pinned.sh", root / "pinned.sh")
+            (root / "pinned.sh").chmod(0o755)
+            (root / "idle_cpus.py").write_text("raise SystemExit(0)\n")
+            missing = root / "private" / "no-such-bench"
+            not_exec = root / "private" / "not-exec"
+            bad_interp = root / "private" / "bad-interp"
+            not_exec.parent.mkdir()
+            not_exec.write_text("#!/bin/sh\n")
+            not_exec.chmod(0o644)
+            bad_interp.write_text(f"#!{root}/private/venv/bin/python\n")
+            bad_interp.chmod(0o755)
+            env = {**os.environ, "PINNED_WAIT": "0", "PINNED_RETRIES": "1"}
+            for command in (missing, not_exec, bad_interp):
+                proc = subprocess.run([str(root / "pinned.sh"), "0", "--", str(command)],
+                                      env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 127, proc.stderr)
+                self.assertIn(f"pinned.sh: cannot execute {command.name}: "
+                              "not found or not executable", proc.stderr)
+                for leaked in (str(root), "private", "venv", "shinaoka", "taskset"):
+                    self.assertNotIn(leaked, proc.stderr)
 
 
 if __name__ == "__main__":
