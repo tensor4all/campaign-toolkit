@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -197,6 +198,41 @@ class RehearsalTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.calls, [("verify", 1, ["4"]), ("run", True, 1, ["4"])])
         self.assertEqual(self.runs(), [])
+
+    def test_rehearse_only_writes_the_rehearsal_record(self):
+        import json as _json
+        script = self.root / "scripts" / "build_fixture_rev.sh"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/bin/sh\n")
+        code, err = self.record("--rehearse-only")
+        self.assertEqual(code, 0, err)
+        records = sorted((self.root / "target" / "rehearsals").rglob("*.json"))
+        self.assertEqual(len(records), 1, records)
+        record = _json.loads(records[0].read_text())
+        self.assertEqual(record["suite_id"], "fixture-kernels")
+        self.assertEqual(record["profile"], "fixture-cpu")
+        self.assertEqual(record["suite_sha256"], self.original["suite_sha256"])
+        self.assertEqual(record["revisions"], {"library": self.original["library"]["commit"]})
+        self.assertEqual(record["arms"], ["openblas"])
+        self.assertEqual(record["threads"], [1])
+        self.assertEqual(record["toolkit_commit"], run_state.toolkit_commit())
+        self.assertIn("scripts/build_fixture_rev.sh", record["scripts_sha256"])
+        self.assertEqual(record["host"]["hostname"], self.original["host"]["hostname"])
+        self.assertTrue(record["descriptor_sha256"])
+        self.assertTrue(record["recorded_at"])
+
+    def test_a_real_narrower_run_does_not_narrow_the_rehearsal_record(self):
+        self.declare([1, 2], ["0", "0-1"])
+        code, err = self.record("--rehearse-only")
+        self.assertEqual(code, 0, err)
+        records = sorted((self.root / "target" / "rehearsals").rglob("*.json"))
+        self.assertEqual(len(records), 1, records)
+        self.assertEqual(json.loads(records[0].read_text())["threads"], [1, 2])
+        code, err = self.record("--threads", "1", "--no-publish")
+        self.assertEqual(code, 0, err)
+        records = sorted((self.root / "target" / "rehearsals").rglob("*.json"))
+        self.assertEqual(len(records), 1, records)
+        self.assertEqual(json.loads(records[0].read_text())["threads"], [1, 2])
 
     def test_an_exact_selection_is_rehearsed_on_its_own_smallest_shape(self):
         seen_families = []
@@ -467,6 +503,55 @@ class RehearsalTest(unittest.TestCase):
         self.assertEqual(len(by_regime["single"]), 1)
         self.assertEqual(by_regime["single"][0], (["f1"], ["f64", "c64"], ["4"], "4", "c"))
 
+    def test_rehearsal_job_commands_for_unnamed_vendor_arms_pass_the_real_recorder(self):
+        self.declare_two_vendor_arms()
+        spec = submit.JobSpec(profile="fixture-cpu", suites=("fixture-kernels",),
+                              rehearsal_job=True)
+        declared = {"fixture-kernels": {
+            "arms": ["openblas", "mkl"],
+            "arm_kinds": {"openblas": "vendor", "mkl": "vendor"},
+            "arm_threads": {"openblas": [1], "mkl": [1]},
+            "threads": [1],
+        }}
+        specs = submit._rehearsal_job_specs(spec, declared)
+        self.assertEqual(len(specs), 2)
+        commands = [" ".join(shlex.split(item.wrap)) for item in specs]
+        self.assertTrue(any("--vendor openblas --rehearse-only" in cmd for cmd in commands), commands)
+        self.assertTrue(any("--vendor mkl --rehearse-only" in cmd for cmd in commands), commands)
+        for item in specs:
+            argv = shlex.split(item.wrap)
+            args = argv[argv.index("campaign_toolkit.record_run") + 1:]
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = record_run.main(args, root=self.root)
+            self.assertEqual(code, 0, err.getvalue())
+        arms = sorted(path.parent.name for path in
+                      (self.root / "target" / "rehearsals").rglob("*.json"))
+        self.assertEqual(arms, ["mkl", "openblas"])
+
+    def test_rehearsal_job_command_for_fixture_external_passes_the_real_recorder(self):
+        provider_json = self.root / "pins" / "external-providers.json"
+        spec = submit.JobSpec(profile="fixture-cpu", suites=("fixture-external",),
+                              external_provider_json=str(provider_json), rehearsal_job=True)
+        declared = {"fixture-external": {"arms": [], "arm_kinds": {}, "threads": [1]}}
+        specs = submit._rehearsal_job_specs(spec, declared)
+        self.assertEqual(len(specs), 1)
+        command = " ".join(shlex.split(specs[0].wrap))
+        self.assertIn(f"--external-provider-json {provider_json}", command)
+        argv = shlex.split(specs[0].wrap)
+        args = argv[argv.index("campaign_toolkit.record_run") + 1:]
+        err = io.StringIO()
+        with (mock.patch.dict(os.environ, {"FIXTURE_EXT_ROOT": "/opt/fixture-ext"}),
+              contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO())):
+            code = record_run.main(args, root=self.root)
+        self.assertEqual(code, 0, err.getvalue())
+        records = sorted((self.root / "target" / "rehearsals").rglob("*.json"))
+        self.assertEqual(len(records), 1, records)
+        record = json.loads(records[0].read_text())
+        self.assertEqual(record["suite_id"], "fixture-external")
+        self.assertEqual(record["arms"], [])
+        self.assertEqual(record["threads"], [1])
+
     def test_a_later_arm_disagreeing_across_implementations_leaves_no_arm_timed(self):
         reference = self.root / "reference"
         reference.mkdir()
@@ -559,7 +644,12 @@ class RehearsalTest(unittest.TestCase):
             return submit.CommandResult(done.returncode, done.stdout, done.stderr)
 
         out, err = io.StringIO(), io.StringIO()
-        args = test_submit.base_cli_args(*extra)
+        args = test_submit.base_cli_args()
+        for option in ("--suite", "--threads", "--rev"):
+            if option in extra and option in args:
+                i = args.index(option)
+                del args[i:i + 2]
+        args.extend(extra)
         args[args.index("--profile") + 1] = "fixture-cpu"
         args[args.index("--arm") + 1] = "openblas"
         code = submit.main(["--dry-run", *args], ssh_runner=ssh, sbatch_runner=cluster.sbatch_runner,
@@ -595,7 +685,8 @@ class RehearsalTest(unittest.TestCase):
         self.assertIn(str(run), text)
         self.assertNotIn("[would submit]", text)
         for other in (("--suite", "another-suite"), ("--threads", "64")):
-            self.assertEqual(self.dry_run(*other)[0], 0, other)
+            self.assertEqual(self.dry_run(*other, "--rehearsal-override", "saved-run check fixture")[0], 0,
+                             other)
         code, text = self.dry_run("--suite", "fixture-kernels", "--remeasure", "the host was recalibrated")
         self.assertEqual(code, 0, text)
         self.assertIn("measuring again: the host was recalibrated", text)
@@ -638,7 +729,7 @@ class RehearsalTest(unittest.TestCase):
         for unmeasured in (("--suite", "another-suite"), ("--cell", "small/mul/16/f64/-/1"),
                            ("--threads", "64"), ("--rev", "0123456789")):
             suite = () if unmeasured[0] == "--suite" else ("--suite", "fixture-kernels")
-            code, text = self.dry_run(*suite, *unmeasured)
+            code, text = self.dry_run(*suite, *unmeasured, "--rehearsal-override", "saved-run check fixture")
             self.assertEqual(code, 0, (unmeasured, text))
             self.assertNotIn("already measured", text)
         self.assertEqual(self.dry_run(*measured, "--rev", rev[:9])[0], 1)
@@ -708,6 +799,13 @@ class RehearsalTest(unittest.TestCase):
         (self.root / "job.sbatch").write_text("#!/bin/sh\n")
 
     def _local_submit_dry_run(self, *extra, cwd):
+        from campaign_toolkit import rehearsal
+        rehearsal.make_record(
+            self.root, profile="fixture-cpu", suite_id="fixture-kernels", arm="openblas",
+            threads=[1, 2, 4, 8, 16, 64],
+            revisions={"library": self.original["library"]["commit"]},
+            toolkit_commit=run_state.toolkit_commit(),
+        )
         env = dict(os.environ)
         env["PATH"] = f"{self.root / 'bin'}{os.pathsep}{env.get('PATH', '')}"
 

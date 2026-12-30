@@ -65,6 +65,7 @@ from typing import Any, Callable, Sequence
 import yaml
 
 from . import cells as cell_selector
+from . import rehearsal
 
 SHORT_JOB_MAX_SECONDS = 60 * 60  # <= routing cutoff omits --partition (default perf)
 DEFAULT_TIME = "00:30:00"
@@ -144,6 +145,7 @@ class JobSpec:
     link_preflight_config: str | None = None
     arms: tuple[str, ...] = ()
     vendor: str | None = None
+    external_provider_json: str | None = None
     require_link_preflight: bool = False
     time: str = DEFAULT_TIME
     partition: str | None = None
@@ -170,6 +172,9 @@ class JobSpec:
     remeasure: str | None = None
     cells: tuple[str, ...] = ()
     rev: str | None = None
+    rehearsal_record: str | None = None
+    rehearsal_override: str | None = None
+    rehearsal_job: bool = False
 
 
 # Executed on the TARGET host: the `STATE` files of runs that were measured and not accepted, and
@@ -271,7 +276,8 @@ def _saved_runs_dir(spec: JobSpec, resolved: dict[str, Any]) -> str | None:
     )
 
 
-def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner) -> list[str]:
+def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner,
+                     details: dict[str, Any] | None = None) -> list[str]:
     """Report lines for the saved runs this job would repeat; refuses without ``--remeasure``."""
     if spec.rev is not None and not re.fullmatch(r"[0-9a-fA-F]{7,40}", spec.rev):
         raise SubmitError(f"invalid --rev {spec.rev!r}: expected 7 to 40 hex digits", exit_code=2)
@@ -293,6 +299,8 @@ def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Run
         states, runs, head = found["states"], found["runs"], found["head"]
     except (ValueError, IndexError, KeyError, TypeError) as exc:
         raise SubmitError(f"cannot read the saved runs under {scan_dir} on {spec.host or 'local host'}: {exc}") from exc
+    if details is not None:
+        details["head"] = head
     rev = (spec.rev or head or "").lower() or None
     matches = [record for record in states if saved_run_matches(spec, record)]
     if spec.cells:
@@ -321,6 +329,297 @@ def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Run
     message += ("\nTo submit only unmeasured cells, name them with --cell/--threads (and in the job). "
                 "To measure again anyway, pass --remeasure \"<reason>\".")
     raise SubmitError(message, output="\n".join(lines))
+
+
+# Executed on the TARGET host: reads the rehearsal record(s) and hashes the current files the
+# record names, so the comparison rules stay in one place (campaign_toolkit.rehearsal).
+_REMOTE_REHEARSAL_SCRIPT = r"""
+# ctk-rehearsal
+import base64, hashlib, json, os, platform, socket, subprocess, sys
+req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+root = req.get("campaign_root") or req.get("workdir") or os.getcwd()
+
+def sha(path):
+    if not path or not os.path.isfile(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def git(directory):
+    if not directory or not os.path.isdir(directory):
+        return None
+    done = subprocess.run(["git", "-C", directory, "rev-parse", "HEAD"], capture_output=True, text=True)
+    value = done.stdout.strip()
+    return value if done.returncode == 0 and value else None
+
+def script_hashes(record):
+    result = {}
+    declared = record.get("scripts_sha256") if isinstance(record, dict) else {}
+    if isinstance(declared, dict):
+        for key in declared:
+            if "__pycache__" in key.replace("\\", "/").split("/") or key.endswith(".pyc"):
+                continue
+            path = key if os.path.isabs(key) else os.path.join(root, key)
+            value = sha(path)
+            if value is not None:
+                result[key] = value
+    for sub in ("scripts", os.path.join("benchmarks", "scripts")):
+        base = os.path.join(root, sub)
+        if not os.path.isdir(base):
+            continue
+        for top, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            for name in sorted(files):
+                if name.endswith(".pyc"):
+                    continue
+                path = os.path.join(top, name)
+                if not os.path.isfile(path):
+                    continue
+                key = os.path.relpath(path, root).replace(os.sep, "/")
+                if key not in result:
+                    result[key] = sha(path)
+    return {k: result[k] for k in sorted(result)}
+
+def record_paths():
+    explicit = req.get("record_path")
+    if explicit:
+        path = explicit if os.path.isabs(explicit) else os.path.join(root, explicit)
+        return [os.path.normpath(path)]
+    paths = []
+    base = os.path.join(root, "target", "rehearsals")
+    if os.path.isdir(base):
+        for top, dirs, files in os.walk(base):
+            dirs.sort()
+            for name in sorted(files):
+                if name.endswith(".json"):
+                    paths.append(os.path.join(top, name))
+    legacy = os.path.join(root, "target", "rehearsal.json")
+    if os.path.isfile(legacy):
+        paths.append(legacy)
+    return paths
+
+desc_path = req.get("campaign_descriptor") or os.environ.get("CAMPAIGN_DESCRIPTOR") or os.path.join(root, "benchmarks", "campaign.yaml")
+if not os.path.isabs(desc_path):
+    desc_path = os.path.join(root, desc_path)
+desc_hash = sha(desc_path)
+rev = req.get("rev")
+cur_rev = {}
+library_rev = rev if rev else git(req.get("library_dir"))
+if library_rev:
+    cur_rev["library"] = library_rev
+upstream_rev = git(req.get("upstream_dir"))
+if upstream_rev:
+    cur_rev["upstream"] = upstream_rev
+current_host = {
+    "hostname": socket.gethostname() or platform.node(),
+    "profile": req.get("profile"),
+}
+toolkit_commit = git(req.get("toolkit_root"))
+records = []
+paths = [] if req.get("declarations_only") else record_paths()
+for path in paths:
+    entry = {"path": path}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            record = json.load(fh)
+        entry["record"] = record
+        suite_file = record.get("suite_file") if isinstance(record, dict) else None
+        if not suite_file and isinstance(record, dict):
+            suite_file = os.path.join("benchmarks", "suites", str(record.get("suite_id")) + ".yaml")
+        suite_path = suite_file
+        if suite_file and not os.path.isabs(suite_file):
+            suite_path = os.path.join(root, suite_file)
+        entry["current"] = {
+            "suite_file": suite_file,
+            "suite_sha256": sha(suite_path),
+            "descriptor_sha256": desc_hash,
+            "scripts_sha256": script_hashes(record),
+            "toolkit_commit": toolkit_commit,
+            "revisions": cur_rev,
+            "host": current_host,
+        }
+    except Exception as exc:
+        entry["error"] = f"cannot read rehearsal record {path}: {exc}"
+    records.append(entry)
+def declared_for(suite_id):
+    try:
+        import yaml
+        with open(desc_path, encoding="utf-8") as fh:
+            desc = yaml.safe_load(fh) or {}
+        suites_dir = desc.get("suites_dir") or os.path.join("benchmarks", "suites")
+        path = os.path.join(root, suites_dir, str(suite_id) + ".yaml")
+        with open(path, encoding="utf-8") as fh:
+            suite = yaml.safe_load(fh) or {}
+    except Exception:
+        return {}
+    runs = suite.get("runs") or []
+    if not runs or not isinstance(runs[0], dict):
+        return {}
+    run = runs[0]
+    engines = run.get("engines") or []
+    engine_map = desc.get("engines") or {}
+    vendor_providers = set(desc.get("vendor_providers") or [])
+    raw_collectors = desc.get("external_collectors") or {}
+    collectors = set(raw_collectors) if isinstance(raw_collectors, dict) else set(raw_collectors)
+    arms = []
+    arm_kinds = {}
+    for engine in engines:
+        provider = engine_map.get(engine, engine)
+        if provider in vendor_providers or provider in collectors:
+            if provider not in arms:
+                arms.append(provider)
+            arm_kinds[provider] = "collector" if provider in collectors else "vendor"
+    profile = req.get("profile")
+    family_groups = suite.get("family_groups")
+    populations = run.get("populations") or []
+
+    def base_threads():
+        profile_threads = run.get("profile_threads")
+        if isinstance(profile_threads, dict) and profile in profile_threads:
+            return [int(t) for t in profile_threads[profile]]
+        if isinstance(run.get("threads"), list):
+            return [int(t) for t in run["threads"]]
+        return None
+
+    def has_scope():
+        return any(isinstance(pop, dict) and (pop.get("profiles") is not None
+                                              or pop.get("threads") is not None)
+                   for pop in populations)
+
+    def threads_for(arm):
+        base = base_threads()
+        if base is None or "family_groups" not in suite or not has_scope():
+            return base
+        only = None
+        if arm:
+            vendor_families = run.get("vendor_families") or {}
+            collector_families = run.get("collector_families") or {}
+            only = vendor_families.get(arm) or collector_families.get(arm)
+        extra = set()
+        for pop in populations:
+            if not isinstance(pop, dict):
+                continue
+            if profile is not None and pop.get("profiles") is not None and profile not in pop.get("profiles"):
+                continue
+            if only is not None:
+                families = [f for group in (pop.get("groups") or [])
+                            for f in ((family_groups or {}).get(group) or [])]
+                if not [f for f in families if f in only]:
+                    continue
+            pop_threads = pop.get("threads")
+            if isinstance(pop_threads, list) and pop_threads:
+                extra.update(int(t) for t in pop_threads)
+            else:
+                extra.update(base)
+        if extra - set(base):
+            return sorted(set(base) | extra)
+        return base
+
+    threads = threads_for(None)
+    arm_threads = {arm: threads_for(arm) for arm in arms}
+    out = {"arms": arms, "arm_kinds": arm_kinds, "arm_threads": arm_threads}
+    if threads is not None:
+        out["threads"] = sorted(set(threads))
+    return out
+
+out = {"records": records,
+       "declared": {sid: declared_for(sid) for sid in (req.get("suites") or [])}}
+if req.get("record_path") and not records and not req.get("declarations_only"):
+    out["error"] = f"no rehearsal record at {req.get('record_path')}"
+print(json.dumps(out))
+"""
+
+
+def _remote_rehearsal_call(
+    spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner, declarations_only: bool = False,
+) -> tuple[dict[str, Any], str]:
+    entries = {entry.role: entry.path for entry in resolved["entries"]}
+    campaign_root = resolved.get("campaign_root") or resolved.get("workdir") or entries.get("workdir")
+    if not campaign_root:
+        raise SubmitError(
+            f"cannot determine the campaign root on {spec.host or 'local host'} to find the rehearsal record"
+        )
+    request = {
+        "campaign_root": campaign_root,
+        "workdir": resolved.get("workdir"),
+        "campaign_descriptor": resolved.get("campaign_descriptor"),
+        "record_path": spec.rehearsal_record,
+        "profile": spec.profile,
+        "suites": list(spec.suites),
+        "arms": list(spec.arms),
+        "vendor": spec.vendor,
+        "threads": list(spec.threads),
+        "rev": spec.rev,
+        "toolkit_root": resolved.get("toolkit_root") or spec.toolkit_root,
+        "library_dir": resolved.get("library_dir"),
+        "upstream_dir": resolved.get("upstream_dir"),
+    }
+    if declarations_only:
+        request["declarations_only"] = True
+    encoded = base64.b64encode(json.dumps(request).encode("utf-8")).decode("ascii")
+    argv = [entries.get("python", spec.python), "-c", _REMOTE_REHEARSAL_SCRIPT, encoded]
+    result = ssh_runner(_remote_shell_cmd(spec, shlex.join(argv)))
+    try:
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or f"exit {result.returncode}")
+        remote = json.loads(result.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError, TypeError) as exc:
+        raise SubmitError(
+            f"cannot read the rehearsal record under {campaign_root} on "
+            f"{spec.host or 'local host'}: {exc}"
+        ) from exc
+    return remote, campaign_root
+
+
+def rehearsal_declarations(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner) -> dict[str, Any]:
+    """The target campaign's declared arms and thread rows for the requested suites."""
+    remote, campaign_root = _remote_rehearsal_call(
+        spec, resolved, ssh_runner=ssh_runner, declarations_only=True)
+    declared = remote.get("declared")
+    if not isinstance(declared, dict):
+        raise SubmitError(
+            f"cannot read the suite declarations under {campaign_root} on {spec.host or 'local host'}"
+        )
+    return declared
+
+
+def check_rehearsal(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner) -> dict[str, Any]:
+    """Require a passed rehearsal record matching the target host and this job."""
+    reason = (spec.rehearsal_override or "").strip()
+    if spec.rehearsal_override is not None and not reason:
+        raise SubmitError("a rehearsal override requires a written reason", exit_code=2)
+    remote, campaign_root = _remote_rehearsal_call(spec, resolved, ssh_runner=ssh_runner)
+    try:
+        from . import run_state
+        local_commit = run_state.toolkit_commit()
+    except Exception:
+        local_commit = None
+    verdict = rehearsal.evaluate(spec, remote, local_toolkit_commit=local_commit)
+    host = verdict.get("host") or {}
+    host_name = host.get("hostname") or "unknown host"
+    when = verdict.get("recorded_at") or "unknown time"
+    path = verdict.get("record_path") or spec.rehearsal_record or "no record"
+    lines = []
+    if verdict["ok"]:
+        lines.append(f"[rehearsal] passed on {host_name} at {when} ({path})")
+    else:
+        lines.append(f"[rehearsal] not valid (rehearsal on {host_name} at {when}, {path}):")
+        lines.extend(f"[rehearsal]   - {diff}" for diff in verdict["diffs"])
+    if reason:
+        lines.append(f"[rehearsal] override: {reason}")
+    verdict["override_reason"] = reason or None
+    verdict["lines"] = lines
+    if not verdict["ok"] and not reason:
+        message = ("the rehearsal record is not valid for this submission:\n"
+                   + "\n".join(f"  - {diff}" for diff in verdict["diffs"])
+                   + "\nRehearse again on the target host with "
+                     "`record_run <profile> <suite> --rehearse-only`, "
+                     "or pass --rehearsal-override \"<reason>\".")
+        raise SubmitError(message, exit_code=1)
+    return verdict
 
 
 # Executed on the TARGET host (inside `bash -lc`), never on the submit host.
@@ -857,19 +1156,25 @@ pinned_script_path = os.path.normpath(os.path.join(protocol_checkout, "benchmark
 
 # The library checkout whose HEAD is the revision a job measures by default.
 library_dir = None
+upstream_dir = None
 if camp_path and os.path.isfile(camp_path):
     camp_data, camp_err = load_yaml_file(camp_path)
     measured_cfg = camp_data.get("measured") if isinstance(camp_data, dict) else None
     if isinstance(measured_cfg, dict) and measured_cfg.get("extern_dir"):
         library_dir, _ = resolve_path(measured_cfg["extern_dir"], camp_root, env_map)
+    upstream_cfg = camp_data.get("upstream") if isinstance(camp_data, dict) else None
+    if isinstance(upstream_cfg, dict) and upstream_cfg.get("extern_dir"):
+        upstream_dir, _ = resolve_path(upstream_cfg["extern_dir"], camp_root, env_map)
 
 out = {
     "cwd": cwd,
     "workdir": workdir if req.get("workdir") else None,
     "campaign_root": camp_root,
+    "campaign_descriptor": camp_path,
     "data_dir": data_dir,
     "protocol_checkout": protocol_checkout,
     "library_dir": library_dir,
+    "upstream_dir": upstream_dir,
     "pinned_script": pinned_script_path,
     "toolkit_root": toolkit_root,
     "mkl_root": mkl_resolved_path,
@@ -1438,6 +1743,17 @@ def _job_export_env(spec: JobSpec, resolved: dict[str, Any] | None) -> dict[str,
         if k == "PYTHONPATH" and toolkit_root:
             continue
         export_kv[k] = v
+    verdict = (resolved or {}).get("rehearsal") if resolved else None
+    reason = ((verdict or {}).get("override_reason") or "").strip()
+    if reason:
+        record = (verdict or {}).get("record") or {}
+        host = record.get("host") or {}
+        export_kv[rehearsal.OVERRIDE_ENV] = rehearsal.encode_override({
+            "reason": reason,
+            "record_path": (verdict or {}).get("record_path"),
+            "record_host": host.get("hostname"),
+            "record_time": record.get("recorded_at"),
+        })
     return export_kv
 
 
@@ -1696,6 +2012,63 @@ def format_dry_run_report(
     return "\n".join(lines)
 
 
+def _rehearsal_job_specs(spec: JobSpec, declared: dict[str, Any] | None = None) -> list[JobSpec]:
+    """One short `record_run --rehearse-only` job per requested suite and arm."""
+    if not spec.profile or not spec.suites:
+        raise SubmitError("--rehearsal-job requires --profile and --suite", exit_code=2)
+    declared = declared if isinstance(declared, dict) else {}
+    named_arms = list(dict.fromkeys([
+        *spec.arms,
+        *([spec.vendor] if spec.vendor else []),
+    ]))
+    specs = []
+    suites = list(dict.fromkeys(spec.suites))
+    for suite in suites:
+        info = declared.get(suite) if isinstance(declared.get(suite), dict) else {}
+        if named_arms:
+            arms = named_arms
+        elif "arms" in info:
+            declared_arms = info.get("arms")
+            arms = list(declared_arms) if isinstance(declared_arms, list) and declared_arms else [None]
+        else:
+            raise SubmitError(
+                f"--rehearsal-job cannot read the suite declaration for {suite!r}; "
+                "name the arm with --arm or fix the suite on the target host", exit_code=1)
+        arm_kinds = info.get("arm_kinds") if isinstance(info.get("arm_kinds"), dict) else {}
+        for arm in arms:
+            argv = [spec.profile, suite]
+            if arm:
+                kind = arm_kinds.get(arm)
+                if kind == "collector":
+                    if not spec.external_provider_json:
+                        raise SubmitError(
+                            f"--rehearsal-job cannot rehearse collector arm {arm!r} without "
+                            "--external-provider-json (the recorder needs the collector's provider identity)",
+                            exit_code=2)
+                    argv += ["--collector", arm]
+                elif kind == "vendor":
+                    argv += ["--vendor", arm]
+                else:
+                    raise SubmitError(
+                        f"--rehearsal-job cannot determine the kind of arm {arm!r} in suite {suite!r}; "
+                        "refusing to guess between --vendor and --collector", exit_code=2)
+            if spec.external_provider_json:
+                argv += ["--external-provider-json", spec.external_provider_json]
+            wrap = "exec " + shlex.join([spec.python, "-m", "campaign_toolkit.record_run", *argv,
+                                         "--rehearse-only"])
+            name = spec.job_name or ""
+            if len(suites) > 1:
+                name = f"{name or 'job'}-{suite}"
+            if len(arms) > 1 and arm:
+                name = f"{name or 'job'}-{arm}"
+            specs.append(dataclasses.replace(
+                spec, dependency=None, wrap=wrap, script=None, script_args=(), parsable=True,
+                time="00:15:00", job_name=(f"{name}-rehearsal" if name else "rehearsal"),
+                rehearsal_job=False, rehearsal_override=None,
+            ))
+    return specs
+
+
 def run_submit(
     spec: JobSpec,
     *,
@@ -1704,6 +2077,8 @@ def run_submit(
     ssh_runner: Runner = default_runner,
     sbatch_runner: Runner = default_runner,
     wait: bool = False,
+    require_rehearsal: bool = True,
+    check_rehearsal_head: bool = False,
 ) -> dict[str, Any]:
     """Run the mandatory target-host dry-run preflight, and submit only when ``submit=True``.
 
@@ -1723,6 +2098,8 @@ def run_submit(
         raise SubmitError("either a batch script (--script / positional script) or --wrap is required", exit_code=2)
     if spec.script and spec.wrap:
         raise SubmitError("--script and --wrap are mutually exclusive", exit_code=2)
+    if spec.rehearsal_override is not None and not spec.rehearsal_override.strip():
+        raise SubmitError("a rehearsal override requires a written reason", exit_code=2)
 
     # Production submission only proceeds after the full dry-run preflight passes.
     resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
@@ -1732,13 +2109,75 @@ def run_submit(
     protocol_result = verify_boundary_protocol(
         spec, resolved, ssh_runner=ssh_runner, defer_state=not is_submit,
     )
-    saved_lines = check_saved_runs(spec, resolved, ssh_runner=ssh_runner)
+    saved_details: dict[str, Any] = {}
+    saved_lines = check_saved_runs(spec, resolved, ssh_runner=ssh_runner, details=saved_details)
+    if spec.rev and (spec.rehearsal_job or check_rehearsal_head):
+        head = saved_details.get("head")
+        if not head:
+            raise SubmitError(
+                f"--rehearsal-job cannot rehearse --rev {spec.rev}: cannot read HEAD of the target "
+                "library checkout", exit_code=1)
+        if not rehearsal.same_commit(spec.rev, head):
+            raise SubmitError(
+                f"--rehearsal-job cannot rehearse --rev {spec.rev}: the target library checkout is at "
+                f"{head}; record_run rehearses the checkout's HEAD", exit_code=1)
+    rehearsal_result = None
+    if require_rehearsal and not spec.rehearsal_job:
+        rehearsal_result = check_rehearsal(spec, resolved, ssh_runner=ssh_runner)
+        resolved["rehearsal"] = rehearsal_result
+    elif (spec.rehearsal_override or "").strip():
+        resolved["rehearsal"] = {"override_reason": spec.rehearsal_override.strip(),
+                                  "record": None, "record_path": None}
     verify_binary_dependencies(spec, resolved, ssh_runner=ssh_runner)
     link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
+    pending_rehearsal_line = None
+    if spec.rehearsal_job:
+        rehearsal_specs = _rehearsal_job_specs(
+            spec, rehearsal_declarations(spec, resolved, ssh_runner=ssh_runner))
+        if is_submit:
+            rehearsal_ids = []
+            for rehearsal_spec in rehearsal_specs:
+                submitted = run_submit(
+                    rehearsal_spec, submit=True, ssh_runner=ssh_runner, sbatch_runner=sbatch_runner,
+                    wait=False, require_rehearsal=False,
+                )
+                rehearsal_job_id = submitted.get("job_id") or ""
+                if not re.fullmatch(r"[1-9][0-9]*", rehearsal_job_id):
+                    raise SubmitError(f"rehearsal job submission returned no job id: {rehearsal_job_id!r}")
+                rehearsal_ids.append(rehearsal_job_id)
+            dependency = "afterok:" + ":".join(rehearsal_ids)
+            spec = dataclasses.replace(
+                spec, dependency=f"{spec.dependency},{dependency}" if spec.dependency else dependency,
+                rehearsal_job=False,
+            )
+            if len(rehearsal_ids) == 1:
+                pending_rehearsal_line = (
+                    f"[rehearsal] job {rehearsal_ids[0]} submitted; "
+                    f"this job depends afterok:{rehearsal_ids[0]}"
+                )
+            else:
+                pending_rehearsal_line = (
+                    f"[rehearsal] jobs {', '.join(rehearsal_ids)} submitted; "
+                    f"this job depends {dependency}"
+                )
+            require_rehearsal = False
+        else:
+            pending_rehearsal_line = "[rehearsal] a rehearsal job will be submitted first (--rehearsal-job)"
+            require_rehearsal = False
+    rehearsal_lines = list((rehearsal_result or {}).get("lines") or [])
+    if pending_rehearsal_line:
+        rehearsal_lines.insert(0, pending_rehearsal_line)
     export_kv = _job_export_env(spec, resolved)
     sbatch_argv = build_sbatch_argv(spec, resolved=resolved)
     if wait:
         sbatch_argv[1:1] = ["--wait", "--kill-on-invalid-dep=yes"]
+    elif spec.dependency:
+        for index, arg in enumerate(sbatch_argv):
+            if arg.startswith("--time="):
+                sbatch_argv.insert(index + 1, "--kill-on-invalid-dep=yes")
+                break
+        else:
+            sbatch_argv.insert(1, "--kill-on-invalid-dep=yes")
     sbatch_exec_argv = _sbatch_exec_argv(sbatch_argv, export_kv)
     sbatch_line = format_sbatch_line(sbatch_exec_argv)
     report = format_dry_run_report(
@@ -1750,7 +2189,7 @@ def run_submit(
         boundary_protocol=protocol_result,
         include_dry_footer=not is_submit,
     )
-    report = "\n".join([*saved_lines, report])
+    report = "\n".join([*saved_lines, *rehearsal_lines, report])
 
     if not is_submit:
         return {
@@ -1761,6 +2200,7 @@ def run_submit(
             "verified_paths": verified,
             "boundary_protocol": protocol_result,
             "link_preflight": link_result,
+            "rehearsal": rehearsal_result,
             "sbatch_argv": sbatch_argv,
             "sbatch_exec_argv": sbatch_exec_argv,
             "sbatch_line": sbatch_line,
@@ -1790,6 +2230,7 @@ def run_submit(
         "verified_paths": verified,
         "boundary_protocol": protocol_result,
         "link_preflight": link_result,
+        "rehearsal": rehearsal_result,
         "sbatch_argv": sbatch_argv,
         "sbatch_exec_argv": sbatch_exec_argv,
         "sbatch_line": sbatch_line,
@@ -1889,6 +2330,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="link-preflight arm to check (repeatable)")
     ap.add_argument("--vendor", default=None,
                     help="vendor arm (e.g. mkl, aocl) used to select link-preflight arm")
+    ap.add_argument("--external-provider-json", default=None, metavar="PATH",
+                    help="target-host JSON list of external provider identities for any arm that "
+                         "measures an external baseline (required for collector arms)")
     ap.add_argument("--require-link-preflight", action="store_true",
                     help="fail dry-run if no link-preflight.yaml is found on the target host")
     ap.add_argument("-t", "--time", default=None,
@@ -1927,6 +2371,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="exact cell the job records, as in record_run --cells (repeatable); same use")
     ap.add_argument("--rev", default=None,
                     help="library revision the job measures (default: HEAD of the target's library checkout)")
+    ap.add_argument("--rehearsal-record", "--rehearsal", dest="rehearsal_record", default=None, metavar="PATH",
+                    help="rehearsal record on the target host (default: search target/rehearsals/)")
+    ap.add_argument("--rehearsal-override", "--override-rehearsal",
+                    "--rehearsal-override-reason", "--override-rehearsal-reason",
+                    dest="rehearsal_override", default=None, metavar="REASON",
+                    help="submit despite a missing or stale rehearsal record, storing REASON with the run")
+    ap.add_argument("--rehearsal-job", "--rehearse-job", dest="rehearsal_job", action="store_true",
+                    help="submit a short record_run --rehearse-only job first; the first real job depends afterok on it")
     ap.add_argument("--json", action="store_true", help="print structured JSON result")
     ap.add_argument("positional", nargs="*",
                     help="optional batch script and/or arguments passed to the batch script (use -- before script args)")
@@ -2034,6 +2486,7 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         link_preflight_config=pick(args.link_preflight_config, "link_preflight_config"),
         arms=tuple(arms),
         vendor=pick(args.vendor, "vendor"),
+        external_provider_json=pick(args.external_provider_json, "external_provider_json"),
         require_link_preflight=bool(args.require_link_preflight or cfg.get("require_link_preflight", False)),
         time=str(pick(args.time, "time", DEFAULT_TIME)),
         partition=pick(args.partition, "partition"),
@@ -2060,6 +2513,12 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         remeasure=args.remeasure,
         cells=tuple(_as_str_list(cfg.get("cells")) + list(args.cell)),
         rev=pick(args.rev, "rev"),
+        rehearsal_record=pick(args.rehearsal_record, "rehearsal_record"),
+        rehearsal_override=(
+            args.rehearsal_override if args.rehearsal_override is not None
+            else cfg.get("rehearsal_override", cfg.get("override_rehearsal"))
+        ),
+        rehearsal_job=bool(args.rehearsal_job or cfg.get("rehearsal_job", False)),
     )
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import platform
 import shlex
 import shutil
 import subprocess
@@ -20,6 +21,9 @@ import unittest
 import yaml
 
 TOOLKIT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(TOOLKIT))
+
+from campaign_toolkit import rehearsal, run_state  # noqa: E402
 
 
 class RemoteDryRunTest(unittest.TestCase):
@@ -51,8 +55,33 @@ class RemoteDryRunTest(unittest.TestCase):
             "#!/usr/bin/env bash\n# boundary-protocol: b1\n"
         )
         (self.workdir / "run.sbatch").write_text("#!/bin/sh\n")
+        (self.workdir / "scripts").mkdir()
+        (self.workdir / "scripts" / "build.sh").write_text("#!/bin/sh\n")
+        (self.workdir / "benchmarks" / "suites").mkdir()
+        (self.workdir / "benchmarks" / "suites" / "fixture-kernels.yaml").write_text(
+            "schema_version: 1\nid: fixture-kernels\n"
+        )
+        library = self.workdir / "extern" / "fixture-rs"
+        library.mkdir(parents=True)
+        env = dict(os.environ, GIT_AUTHOR_NAME="fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+                   GIT_COMMITTER_NAME="fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
+        subprocess.run(["git", "init", "-q"], cwd=library, env=env, check=True)
+        (library / "README").write_text("fixture\n")
+        subprocess.run(["git", "add", "README"], cwd=library, env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "fixture"], cwd=library, env=env, check=True)
+        library_rev = subprocess.run(["git", "rev-parse", "HEAD"], cwd=library, env=env,
+                                     check=True, capture_output=True, text=True).stdout.strip()
+        (self.workdir / "benchmarks" / "campaign.yaml").write_text(yaml.safe_dump({
+            "measured": {"extern_dir": "extern/fixture-rs", "protocol": "campaign"},
+        }))
         (self.toolkit / "campaign_toolkit" / "profiles" / "evo2-zen5-16c.yaml").write_text(
             "name: evo2-zen5-16c\n"
+        )
+        rehearsal.make_record(
+            self.workdir, profile="evo2-zen5-16c", suite_id="fixture-kernels",
+            threads=[1], revisions={"library": library_rev},
+            toolkit_commit=run_state.toolkit_commit(),
+            host={"hostname": platform.node(), "cpu": "Fixture CPU", "profile": "evo2-zen5-16c"},
         )
         # The repository's own job/route config (no local environment/hostname involved).
         (self.repo / "benchmarks" / "submit.yaml").write_text(yaml.safe_dump({
@@ -62,6 +91,8 @@ class RemoteDryRunTest(unittest.TestCase):
             "python": "python3",
             "binary": "bin/bench",
             "profile": "evo2-zen5-16c",
+            "suite": "fixture-kernels",
+            "threads": [1],
             "check_mkl": False,
             "time": "00:30:00",
             "job_name": "remote-dry-run",
@@ -74,7 +105,9 @@ class RemoteDryRunTest(unittest.TestCase):
             "script": "run.sbatch",
         }))
 
-        (self.target_bin / "python3").symlink_to(sys.executable)
+        target_python = self.target_bin / "python3"
+        target_python.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+        target_python.chmod(0o755)
         self.ssh_log = self.tmp / "ssh.jsonl"
         self.sbatch_log = self.tmp / "sbatch.log"
         self._write_fake_ldd()

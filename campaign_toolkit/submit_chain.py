@@ -133,6 +133,28 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
         attempt = Path(tempfile.mkdtemp(prefix="chain-", dir=state))
     else:
         attempt = state / "dry-run"
+    rehearsal_job_id = None
+    if args.rehearsal_job and args.run_pilot:
+        rehearsal_wrap = "exec " + shlex.join(
+            [python, "-m", "campaign_toolkit.record_run", *base, "--rehearse-only"])
+        pilot_selector = json.dumps([{**fixed, **pilot}], sort_keys=True)
+        rehearsal_job = replace(
+            spec, parsable=True, dependency=None, error=str(attempt / "rehearsal.err"),
+            profile=base[0], suites=(base[1],), vendor=vendor or spec.vendor,
+            threads=(int(pilot["threads"]),), cells=(pilot_selector,),
+            wrap=rehearsal_wrap, time="00:15:00",
+            job_name=(f"{spec.job_name}-rehearsal" if spec.job_name else "rehearsal"),
+            rehearsal_job=False, rehearsal_override=None)
+        result = run_submit(rehearsal_job, submit=args.submit, wait=False,
+                            ssh_runner=ssh_runner, sbatch_runner=sbatch_runner,
+                            require_rehearsal=False, check_rehearsal_head=True)
+        print(result["text"], file=out, flush=True)
+        if not args.submit:
+            return 0
+        rehearsal_job_id = result.get("job_id") or ""
+        if not re.fullmatch(r"[1-9][0-9]*", rehearsal_job_id):
+            raise SubmitError(f"rehearsal job submission returned no job id: {rehearsal_job_id!r}")
+
     streak = 0
     last = None
     selected = [pilot] if args.run_pilot else cells
@@ -141,8 +163,12 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
         errors = attempt / f"cell-{n}.err"
         selector = json.dumps([{**fixed, **cell}], sort_keys=True)
         argv = [*base, f"--cell={selector}"]
-        dependency = None if args.run_pilot else f"{'afterok' if n == 1 else 'afterany'}:{previous}"
+        if args.run_pilot:
+            dependency = f"afterok:{rehearsal_job_id}" if rehearsal_job_id else None
+        else:
+            dependency = f"{'afterok' if n == 1 else 'afterany'}:{previous}"
         job = replace(spec, parsable=True, dependency=dependency, error=str(errors),
+                      rehearsal_job=False,
                       profile=base[0], suites=(base[1],),
                       vendor=vendor or spec.vendor, threads=(int(cell["threads"]),), cells=(selector,),
                       wrap="exec " + shlex.join([python, "-m", "campaign_toolkit.submit_chain",
@@ -158,7 +184,8 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
             return sbatch_runner(command)
 
         result = run_submit(job, submit=args.submit, wait=True,
-                            ssh_runner=ssh_runner, sbatch_runner=checked_submit)
+                            ssh_runner=ssh_runner, sbatch_runner=checked_submit,
+                            require_rehearsal=not bool(rehearsal_job_id))
         print(result["text"], file=out, flush=True)
         if not args.submit:
             # The rest of the commands depend on job IDs not yet allocated.

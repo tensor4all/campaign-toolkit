@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import tempfile
 import textwrap
@@ -15,7 +16,7 @@ from unittest import mock
 import yaml
 
 from campaign_toolkit import (campaign, declarations, descriptor, gen_index, publish_report,
-                              record_run, report_run, timing_evidence, validate_run)
+                              record_run, report_run, submit, timing_evidence, validate_run)
 
 TOOLKIT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE_ROOT = TOOLKIT_ROOT / "tests" / "fixture"
@@ -342,6 +343,44 @@ class ExternalCollectorTest(unittest.TestCase):
                          ["cholesky", "full_piv_lu", "householder_factor"])
         self.assertEqual(campaign.populations(suite, "pyfake")[0]["families"],
                          ["cholesky", "full_piv_lu"])
+
+    def test_rehearsal_job_collector_command_passes_the_real_recorder(self):
+        declared = {"comp": {
+            "arms": ["mkl", "pyfake"],
+            "arm_kinds": {"mkl": "vendor", "pyfake": "collector"},
+            "arm_threads": {"mkl": [2], "pyfake": [2]},
+            "threads": [2],
+        }}
+        spec = submit.JobSpec(profile="test-unpinned", suites=("comp",),
+                              external_provider_json=str(self.provider_json))
+        specs = submit._rehearsal_job_specs(spec, declared)
+        commands = [" ".join(shlex.split(item.wrap)) for item in specs]
+        self.assertEqual(len(commands), 2, commands)
+        self.assertTrue(any(
+            f"--vendor mkl --external-provider-json {self.provider_json} --rehearse-only" in cmd
+            for cmd in commands), commands)
+        collector_command = next(cmd for cmd in commands if "--collector pyfake" in cmd)
+        self.assertIn(f"--external-provider-json {self.provider_json}", collector_command)
+        self.assertNotIn("--vendor pyfake", collector_command)
+        with self.assertRaisesRegex(submit.SubmitError, "--external-provider-json"):
+            submit._rehearsal_job_specs(
+                submit.JobSpec(profile="test-unpinned", suites=("comp",)), declared)
+
+        collector_spec = next(item for item in specs if "--collector pyfake" in item.wrap)
+        argv = shlex.split(collector_spec.wrap)
+        args = argv[argv.index("campaign_toolkit.record_run") + 1:]
+        fake_toolkit = {"commit": "1" * 40, "dirty": False, "measured_path": str(TOOLKIT_ROOT)}
+        with (mock.patch.object(record_run, "toolkit_identity", return_value=fake_toolkit),
+              mock.patch.object(record_run, "source_changed", return_value=False),
+              mock.patch.object(record_run, "require_commits_on_remote", return_value=None),
+              mock.patch.object(record_run, "require_boost_disabled", return_value=None)):
+            rc = record_run.main(args, root=self.root)
+        self.assertEqual(rc, 0)
+        records = sorted((self.root / "target" / "rehearsals").rglob("*.json"))
+        self.assertEqual(len(records), 1)
+        record = json.loads(records[0].read_text())
+        self.assertEqual(record["arms"], ["pyfake"])
+        self.assertEqual(record["threads"], [2])
 
     def _record_scoped(self, dtypes, *, extra=(), label="scoped", mutate=None):
         path = self.root / "benchmarks/suites/comp.yaml"

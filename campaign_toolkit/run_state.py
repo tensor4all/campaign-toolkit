@@ -53,6 +53,41 @@ def _installed_git_commit(root):
     return None
 
 
+def _checkout_head_without_git(root):
+    """Read HEAD of a plain Git checkout when the `git` executable is not on PATH."""
+    root = pathlib.Path(root)
+    git_dir = root / ".git"
+    if git_dir.is_file():
+        text = git_dir.read_text(errors="replace").strip()
+        if not text.startswith("gitdir:"):
+            return None
+        git_dir = (root / text.split(":", 1)[1].strip()).resolve()
+    try:
+        head = (git_dir / "HEAD").read_text().strip()
+    except OSError:
+        return None
+    if re.fullmatch(r"[0-9a-fA-F]{40}", head):
+        return head
+    if not head.startswith("ref: "):
+        return None
+    ref = head.split(" ", 1)[1].strip()
+    for candidate in (git_dir / ref, git_dir / "packed-refs"):
+        try:
+            lines = candidate.read_text().splitlines()
+        except OSError:
+            continue
+        if candidate.name != "packed-refs":
+            value = lines[0].strip() if lines else ""
+            if re.fullmatch(r"[0-9a-fA-F]{40}", value):
+                return value
+        else:
+            for line in lines:
+                parts = line.split()
+                if len(parts) == 2 and parts[1] == ref and re.fullmatch(r"[0-9a-fA-F]{40}", parts[0]):
+                    return parts[0]
+    return None
+
+
 def toolkit_commit():
     """The Git commit of this toolkit (from its own checkout or a pinned Git install), or None."""
     root = pathlib.Path(TOOLKIT_ROOT).resolve()
@@ -65,7 +100,7 @@ def toolkit_commit():
         lines = (top.stdout or "").splitlines()
         if top.returncode == 0 and len(lines) == 2 and pathlib.Path(lines[0]).resolve() == root:
             return lines[1].strip()
-    return _installed_git_commit(root)
+    return _installed_git_commit(root) or _checkout_head_without_git(root)
 
 
 def write_state(run_dir, record):
@@ -157,6 +192,17 @@ def accept_artifacts(run_dir, root, *, publish, pre_release=False, problems=(), 
     run_dir = pathlib.Path(run_dir)
     step = "validate_run"
     try:
+        if not rehearsal:
+            raw_override = os.environ.get("CAMPAIGN_REHEARSAL_OVERRIDE")
+            if raw_override:
+                from . import rehearsal as rehearsal_mod
+                info = rehearsal_mod.decode_override(raw_override)
+                if isinstance(info, dict) and str(info.get("reason") or "").strip():
+                    step = "rehearsal_override"
+                    (run_dir / "rehearsal-override.json").write_text(
+                        json.dumps({**info, "reason": info["reason"].strip(),
+                                    "stored_at": now()}, indent=2, sort_keys=True) + "\n")
+        step = "validate_run"
         args = [str(run_dir / "run.yaml")] + (["--allow-pre-release"] if pre_release else [])
         if rehearsal:
             args.append("--rehearsal")
@@ -183,6 +229,10 @@ def accept_artifacts(run_dir, root, *, publish, pre_release=False, problems=(), 
             print(output, file=sys.stderr)
             if result.returncode != 0:
                 raise NotAccepted(step, output.strip() or f"exit {result.returncode}")
+        if rehearsal:
+            from . import rehearsal as rehearsal_mod
+            step = "rehearsal_record"
+            rehearsal_mod.record_passed(root, run_dir)
     except NotAccepted:
         raise
     except (Exception, SystemExit) as exc:
