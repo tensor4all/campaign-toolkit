@@ -1407,6 +1407,43 @@ def main(argv=None, root=None, *, on_row=None, on_post_measure_discard=None):
             raise
 
 
+def _selected_thread_budgets(suite, arm, profile, args):
+    """The thread budgets the command line selects, for the static check before the selection.
+
+    A run narrowed by --cells/--regimes/--families/--shapes/--threads only has to declare CPUs
+    for the budgets it measures. Returns None when the selection cannot be resolved, leaving the
+    static check to report the declaration problem before the selector does.
+    """
+    try:
+        if args.cells:
+            requested = cell_selector.parse_selector(args.cells)
+            declared = cell_selector.declared_cells(suite, arm, profile)
+            selected = cell_selector.select_cells(requested, declared)
+            return sorted({int(c["threads"]) for c in selected})
+        covered = populations(suite, arm, profile)
+        wanted_threads = ({int(t) for t in args.threads.split(",")}
+                          if args.threads else None)
+        if args.regimes:
+            wanted = set(args.regimes.split(","))
+            covered = [p for p in covered if p["regime"] in wanted]
+        if args.families:
+            wanted = set(args.families.split(","))
+            covered = [dict(p, families=[f for f in p["families"] if f in wanted])
+                       for p in covered]
+            covered = [p for p in covered if p["families"]]
+        if args.shapes:
+            wanted = set(args.shapes.split(","))
+            covered = [dict(p, n=[s for s in p["n"] if s in wanted]) for p in covered]
+            covered = [p for p in covered if p["n"]]
+        budgets = sorted({int(t) for p in covered
+                          for t in population_threads(suite, profile, p)})
+        if wanted_threads is not None:
+            budgets = [t for t in budgets if t in wanted_threads]
+        return budgets
+    except (cell_selector.CellSelectionError, KeyError, TypeError, ValueError):
+        return None
+
+
 def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, preflight=None,
           on_row=None, on_post_measure_discard=None):
     """One recording; with `rehearsal` (see `rehearse`), the same path narrowed and in a scratch dir.
@@ -1569,9 +1606,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             sys.exit(f"ERROR: --vendor {arm!r} is not one of the arms this suite declares ({arms})")
         if arm is not None and arm not in d.vendor_providers:
             sys.exit(f"ERROR: unknown vendor arm {arm!r}; this campaign knows {list(d.vendor_providers)}")
-    selected_threads = None
-    if args.threads:
-        selected_threads = [int(t) for t in args.threads.split(",")]
+    selected_threads = _selected_thread_budgets(suite, collector_name or arm, args.profile, args)
     static_problems = declarations.check_collector_paths(
         d, [collector_name] if collector_name is not None else [])
     static_problems += declarations.check_suite(

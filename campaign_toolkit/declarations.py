@@ -35,13 +35,24 @@ def cpu_set(text) -> set:
     return cpus
 
 
+def _profile_schema():
+    return json.loads((descriptor.schemas_dir() / "profile.schema.json").read_text())
+
+
+def _schema_valid_profiles(profiles) -> list:
+    """The profiles the suite checks can read: mappings that satisfy the profile schema."""
+    schema = _profile_schema()
+    return [p for p in profiles
+            if isinstance(p, dict) and not jsonschema_lite.errors(p, schema)]
+
+
 def check_profile(profile) -> list:
     """Problems with one hardware profile: the schema, then its thread rows against its SMT layout.
 
     A row must name as many measured CPUs as it has threads, never two hardware threads of one
     core, and an observer that shares no CPU with a measured core or its SMT siblings.
     """
-    schema = json.loads((descriptor.schemas_dir() / "profile.schema.json").read_text())
+    schema = _profile_schema()
     name = profile.get("name", "?") if isinstance(profile, dict) else "?"
     schema_errors = jsonschema_lite.errors(profile, schema)
     if schema_errors:
@@ -106,6 +117,7 @@ def check_profile_threads(path, suite, named, d, profiles=None, *, profile=None,
             profiles = d.profiles()
         except (descriptor.DescriptorError, OSError, yaml.YAMLError, KeyError, TypeError):
             profiles = []
+    profiles = _schema_valid_profiles(profiles)
     by_name = {p["name"]: p for p in profiles
                if isinstance(p, dict) and isinstance(p.get("name"), str)}
     declared_profile_threads = spec.get("profile_threads", {})
@@ -116,24 +128,28 @@ def check_profile_threads(path, suite, named, d, profiles=None, *, profile=None,
     for name in targets:
         if name not in named:
             continue
-        if name in declared_profile_threads:
-            threads = declared_profile_threads[name]
-            label = "profile_threads"
-        else:
-            if not isinstance(sets, dict):
-                # One shared list pins every profile's suite-level budgets directly.
-                continue
-            threads = spec["threads"]
-            label = "runs[0].threads"
         if isinstance(sets, dict) and name in sets:
             continue
-        if selected_threads is not None:
-            threads = [t for t in threads if t in selected_threads]
+        if not isinstance(sets, dict) and name not in declared_profile_threads:
+            # One shared list pins every profile's suite-level budgets directly.
+            continue
         declared = by_name.get(name)
         if declared is None:
             continue
         if declared.get("pinned") is False:
             continue
+        # The budgets a profile actually measures are its populations' budgets, not the raw
+        # suite-level list: a population may narrow its threads, and a profile may be measured
+        # by only some populations.
+        try:
+            threads = list(dict.fromkeys(
+                int(t) for pop in campaign.populations(suite, profile=name)
+                for t in campaign.population_threads(suite, name, pop)))
+        except KeyError:
+            continue
+        label = "profile_threads" if name in declared_profile_threads else "runs[0].threads"
+        if selected_threads is not None:
+            threads = [t for t in threads if t in selected_threads]
         rows = {r["threads"] for r in declared.get("thread_rows", [])}
         missing = [t for t in threads if t not in rows]
         if missing:
@@ -398,6 +414,7 @@ def check_suite(d, path, suite, profiles=None, verify_overrides=None, *, strict_
             profiles = d.profiles()
         except (descriptor.DescriptorError, OSError, yaml.YAMLError, KeyError, TypeError):
             profiles = []
+    profiles = _schema_valid_profiles(profiles)
     problems = []
     groups = set(suite["family_groups"])
     known_families = {f for g in suite["family_groups"].values() for f in g}
@@ -609,6 +626,7 @@ def check(root, out=None, *, suites=None, descriptor_file=None, verify_overrides
         profiles = d.profiles()
     except (descriptor.DescriptorError, OSError, yaml.YAMLError, KeyError, TypeError):
         profiles = []
+    profiles = _schema_valid_profiles(profiles)
     if suites is None:
         if d.suites_dir.is_dir():
             suite_paths = sorted(d.suites_dir.glob("*.yaml"))

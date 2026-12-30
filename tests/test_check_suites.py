@@ -479,6 +479,99 @@ class CheckSuitesTest(unittest.TestCase):
         self.assertIn("unknown groups ['no-such-group']", code)
         self.assertNotIn("Traceback", code)
 
+    def test_b7_selected_budgets_only_need_profile_rows(self):
+        profiles_path = self.root / "benchmarks/profiles.yaml"
+        profiles = self.load(profiles_path)
+        profiles["profiles"].append("minisforum-p-core")
+        self.write(profiles_path, profiles)
+
+        # a) --cells selecting only the 1T and 8T cells of a [1,4,8] suite.
+        suite = self.suite()
+        suite["optional_profiles"] = ["minisforum-p-core"]
+        spec = suite["runs"][0]
+        spec["threads"] = [1, 4, 8]
+        spec["cpu_sets"] = {"fixture-cpu": ["0", "0-3", "0-7"]}
+        self.write(self.suite_path, suite)
+        for cell in ("small/mul/4/f64/-/1", "small/mul/4/f64/-/8"):
+            with self.subTest(cells=cell):
+                code, _ = self.run_record("minisforum-p-core", "fixture-kernels",
+                                          "--vendor", "openblas", "--cells", cell)
+                self.assertIn("requires campaign-toolkit", code)
+                self.assertNotIn("declare CPUs for", code)
+        code, _ = self.run_record("minisforum-p-core", "fixture-kernels", "--vendor", "openblas")
+        self.assertIn("declare CPUs for [4]", code)
+
+        # b) --regimes selecting the population that declares [1, 8].
+        suite = self.suite()
+        suite["optional_profiles"] = ["minisforum-p-core"]
+        spec = suite["runs"][0]
+        spec["threads"] = [1, 4, 8]
+        spec["cpu_sets"] = {"fixture-cpu": ["0", "0-3", "0-7"]}
+        spec["populations"] = [
+            {"regime": "narrow", "groups": ["core"], "n": ["4"], "batch": [1], "threads": [1, 8]},
+            {"regime": "wide", "groups": ["core"], "n": ["8"], "batch": [1]},
+        ]
+        self.write(self.suite_path, suite)
+        code, _ = self.run_record("minisforum-p-core", "fixture-kernels",
+                                  "--vendor", "openblas", "--regimes", "narrow")
+        self.assertIn("requires campaign-toolkit", code)
+        self.assertNotIn("declare CPUs for", code)
+        code, _ = self.run_record("minisforum-p-core", "fixture-kernels", "--vendor", "openblas")
+        self.assertIn("declare CPUs for [4]", code)
+
+        # c) no selector, when every population declares [1, 8].
+        suite = self.suite()
+        suite["optional_profiles"] = ["minisforum-p-core"]
+        spec = suite["runs"][0]
+        spec["threads"] = [1, 4, 8]
+        spec["cpu_sets"] = {"fixture-cpu": ["0", "0-3", "0-7"]}
+        spec["populations"] = [
+            {"regime": "small", "groups": ["core"], "n": ["4", "8"], "batch": [1], "threads": [1, 8]},
+        ]
+        self.write(self.suite_path, suite)
+        code, text = self.run_check()
+        self.assertEqual(code, 0, text)
+        code, _ = self.run_record("minisforum-p-core", "fixture-kernels", "--vendor", "openblas")
+        self.assertIn("requires campaign-toolkit", code)
+        self.assertNotIn("declare CPUs for", code)
+
+    def test_b8_schema_invalid_profiles_do_not_abort_other_suites(self):
+        profiles_path = self.root / "benchmarks/profiles.yaml"
+        original_profiles = self.load(profiles_path)
+        other_path = self.root / "benchmarks/suites/fixture-external.yaml"
+        other = self.load(other_path)
+        other["runs"][0]["engines"] = ["ghost"]
+        self.write(other_path, other)
+
+        def row_without_threads(doc):
+            doc["profiles"][0]["thread_rows"] = [{"measured": "0", "observer": "0-7"}]
+
+        def thread_rows_string(doc):
+            doc["profiles"][0]["thread_rows"] = "oops"
+
+        def profile_entry_number(doc):
+            doc["profiles"].append(5)
+
+        for label, mutate in (
+            ("row-without-threads", row_without_threads),
+            ("thread-rows-string", thread_rows_string),
+            ("profile-entry-number", profile_entry_number),
+        ):
+            with self.subTest(label=label):
+                profiles = copy.deepcopy(original_profiles)
+                mutate(profiles)
+                self.write(profiles_path, profiles)
+                code, text = self.run_check()
+                self.assertEqual(code, 1)
+                self.assertIn("profiles.yaml", text)
+                self.assertIn("fixture-external.yaml", text)
+                self.assertIn("ghost", text)
+                for needle in ("Traceback", "KeyError", "TypeError", "AttributeError"):
+                    self.assertNotIn(needle, text)
+                code, _ = self.run_record("fixture-cpu", "fixture-kernels")
+                self.assertIn("profiles.yaml", code)
+                self.assertNotIn("Traceback", code)
+
     def test_shared_helpers_live_in_declarations(self):
         self.assertIs(record_run.resolve_verify_arm_plan, declarations.resolve_verify_arm_plan)
         self.assertIs(record_run.resolve_collector_command, declarations.resolve_collector_command)

@@ -1142,7 +1142,7 @@ class PublishJoinTest(unittest.TestCase):
 
     def test_run_outside_root_is_written_as_is_without_relative_to_error(self):
         r1 = self._create_run(1)
-        outside = pathlib.Path(self.tmp.name) / "outside-run"
+        outside = (pathlib.Path(self.tmp.name) / "outside-run").resolve()
         shutil.copytree(r1, outside)
         manifest = campaign.load(outside / "run.yaml")
         rows = report_run.read_rows([outside / f for f in manifest["result_files"]])
