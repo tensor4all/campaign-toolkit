@@ -268,6 +268,26 @@ sleep 0.2
                 self.assertEqual(result.returncode, exit_code)
                 self.assertEqual(failed.samples, [])
 
+    def test_missing_command_is_one_failed_cell_and_does_not_abort(self):
+        script = self.root / 'pinned.sh'
+        shutil.copyfile(ROOT / 'benchmarks/scripts/pinned.sh', script)
+        script.chmod(0o755)
+        (self.root / 'idle_cpus.py').write_text('raise SystemExit(0)\n')
+        taskset = self.root / 'taskset'
+        taskset.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
+        taskset.chmod(0o755)
+        env = {**os.environ, 'PATH': f'{self.root}:{os.environ["PATH"]}',
+               'PINNED_WAIT': '0', 'PINNED_RETRIES': '1'}
+        missing = self.root / 'private' / 'no-such-bench'
+        sampler = frequency.Sampler({0}, root=self.root, interval=0.01)
+        result = frequency.run_pinned([str(script), '0', '--', str(missing)], sampler=sampler,
+                                      env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 127)
+        self.assertIn('pinned.sh: cannot execute no-such-bench: not found or not executable',
+                      result.stderr)
+        self.assertNotIn(str(self.root), result.stderr)
+        self.assertEqual(sampler.samples, [])
+
     def manifest(self, counts):
         cells = []
         for index, count in enumerate(counts):

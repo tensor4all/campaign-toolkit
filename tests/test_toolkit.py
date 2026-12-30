@@ -2077,6 +2077,7 @@ exit 74
             named = {entry['pid']: entry for entry in bad}
             self.assertIn(away.pid, named, "a process allowed on a measured core was not reported")
             self.assertEqual(named[away.pid]['allowed'], str(measured))
+            self.assertTrue(all('uid' not in entry for entry in bad + foreign))
             self.assertNotIn(home.pid, named, "a process confined to the observing side was reported")
             # A shared host may have another user's busy process on a measured core;
             # what must not happen is our own children being reported as foreign.
@@ -2090,7 +2091,7 @@ exit 74
 
     def test_the_observer_audit_standalone_output_names_no_uid_or_user(self):
         from campaign_toolkit import observer_audit
-        entry = {"pid": 4242, "comm": "worker", "cores": 0.25, "tasks": 1,
+        entry = {"pid": 4242, "comm": "worker", "uid": 12345, "cores": 0.25, "tasks": 1,
                  "allowed": "14", "unknown_tasks": 0}
         err = io.StringIO()
         with (mock.patch.object(observer_audit, "offenders", return_value=([], [entry], 0)),

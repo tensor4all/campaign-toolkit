@@ -58,14 +58,26 @@ if (( dry )); then
 fi
 # Check the command before taskset: otherwise taskset prints the full path it
 # failed to execute, which would reach .guard and the failed-cell archive.
-if (( $# )); then
-    cmd=$1
+command_problem() {
+    (( $# )) || return 0
+    local cmd=$1 resolved shebang rest interp
     if [[ $cmd == */* ]]; then resolved=$cmd; else resolved=$(type -P -- "$cmd" || true); fi
     if [[ -z $resolved || ! -f $resolved || ! -x $resolved ]]; then
         echo "pinned.sh: cannot execute ${cmd##*/}: not found or not executable" >&2
-        exit 127
+        return 1
     fi
-fi
+    shebang=""
+    IFS= read -r shebang < "$resolved" || true
+    if [[ $shebang == '#!'* ]]; then
+        rest=${shebang#\#!}
+        read -r interp _ <<< "$rest" || true
+        if [[ -z $interp || ! -f $interp || ! -x $interp ]]; then
+            echo "pinned.sh: cannot execute ${cmd##*/}: not found or not executable" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
 seconds=${PINNED_IDLE_SECONDS:-3}
 max_busy=${PINNED_MAX_BUSY:-0.05}
 retries=${PINNED_RETRIES:-3}
@@ -96,6 +108,9 @@ if [[ $(uname -s) != Linux ]] || [[ ! -r /proc/stat ]] || ! command -v taskset >
         echo "pinned.sh: boundary protocol b1 requires CPU pinning; nothing measured" >&2
         exit 74
     fi
+    if ! command_problem "$@"; then
+        exit 127
+    fi
     echo "pinned.sh: CPU pinning unavailable on this host (Linux only); running unpinned" >&2
     exec "$@"
 fi
@@ -108,6 +123,11 @@ for attempt in $(seq 1 "$retries"); do
         sleep "$wait"; continue
     fi
     boundary start
+    if ! command_problem "$@"; then
+        boundary stop
+        boundary discard
+        exit 127
+    fi
     status=0
     # Never expose the guard channel to the measured command.
     if (

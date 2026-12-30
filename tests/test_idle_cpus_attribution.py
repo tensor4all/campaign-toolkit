@@ -372,19 +372,23 @@ class PinnedIdleCheckTest(unittest.TestCase):
             root = pathlib.Path(t)
             shutil.copyfile(SCRIPTS / "pinned.sh", root / "pinned.sh")
             (root / "pinned.sh").chmod(0o755)
+            (root / "idle_cpus.py").write_text("raise SystemExit(0)\n")
             missing = root / "private" / "no-such-bench"
             not_exec = root / "private" / "not-exec"
+            bad_interp = root / "private" / "bad-interp"
             not_exec.parent.mkdir()
             not_exec.write_text("#!/bin/sh\n")
             not_exec.chmod(0o644)
+            bad_interp.write_text(f"#!{root}/private/venv/bin/python\n")
+            bad_interp.chmod(0o755)
             env = {**os.environ, "PINNED_WAIT": "0", "PINNED_RETRIES": "1"}
-            for command in (missing, not_exec):
+            for command in (missing, not_exec, bad_interp):
                 proc = subprocess.run([str(root / "pinned.sh"), "0", "--", str(command)],
                                       env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 127, proc.stderr)
                 self.assertIn(f"pinned.sh: cannot execute {command.name}: "
                               "not found or not executable", proc.stderr)
-                for leaked in (str(root), "private", "shinaoka", "taskset"):
+                for leaked in (str(root), "private", "venv", "shinaoka", "taskset"):
                     self.assertNotIn(leaked, proc.stderr)
 
 
