@@ -54,7 +54,7 @@ harness (as `faer-benchmark` does) has them.
 | file here | source | note |
 |---|---|---|
 | `benchmarks/scripts/pinned.sh` | `benchmarks/scripts/pinned.sh` | originally copied verbatim; now adds acknowledged b1 frequency boundaries, retaining its in-file attribution |
-| `benchmarks/scripts/idle_cpus.py` | `benchmarks/scripts/idle_cpus.py` | copied verbatim, including its in-file attribution |
+| `benchmarks/scripts/idle_cpus.py` | `benchmarks/scripts/idle_cpus.py` | originally copied verbatim; now adds hardware-profile siblings, `resolve`/`--dry-run` and the names of the processes holding a busy CPU, retaining its in-file attribution |
 
 Both are themselves adapted from `tensor4all/tprims-rs`
 (`MIT, Copyright (c) 2026 Lukas Devos and tensor4all contributors`), which is
