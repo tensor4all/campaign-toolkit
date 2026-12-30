@@ -2088,6 +2088,20 @@ exit 74
                 child.kill()
                 child.wait()
 
+    def test_the_observer_audit_standalone_output_names_no_uid_or_user(self):
+        from campaign_toolkit import observer_audit
+        entry = {"pid": 4242, "comm": "worker", "cores": 0.25, "tasks": 1,
+                 "allowed": "14", "unknown_tasks": 0}
+        err = io.StringIO()
+        with (mock.patch.object(observer_audit, "offenders", return_value=([], [entry], 0)),
+              mock.patch.object(observer_audit, "namespaced", return_value=False),
+              contextlib.redirect_stderr(err)):
+            code = observer_audit.main(["--observer", "0"])
+        self.assertEqual(code, 0)
+        self.assertIn("pid 4242 25.0% worker 14", err.getvalue())
+        for leaked in ("uid", "12345", "shinaoka"):
+            self.assertNotIn(leaked, err.getvalue())
+
     def test_host_role_defaults_to_development_and_can_be_the_measurement_host(self):
         with (mock.patch.object(record_run.platform, 'node', return_value='x'),
               mock.patch.object(record_run, 'host_info', wraps=record_run.host_info)):

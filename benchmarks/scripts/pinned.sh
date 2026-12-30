@@ -56,6 +56,16 @@ if (( dry )); then
     echo "taskset:         taskset -c $cpus ${*:-COMMAND}"
     exit 0
 fi
+# Check the command before taskset: otherwise taskset prints the full path it
+# failed to execute, which would reach .guard and the failed-cell archive.
+if (( $# )); then
+    cmd=$1
+    if [[ $cmd == */* ]]; then resolved=$cmd; else resolved=$(type -P -- "$cmd" || true); fi
+    if [[ -z $resolved || ! -f $resolved || ! -x $resolved ]]; then
+        echo "pinned.sh: cannot execute ${cmd##*/}: not found or not executable" >&2
+        exit 127
+    fi
+fi
 seconds=${PINNED_IDLE_SECONDS:-3}
 max_busy=${PINNED_MAX_BUSY:-0.05}
 retries=${PINNED_RETRIES:-3}
@@ -65,8 +75,9 @@ check() (
         exec {PINNED_BOUNDARY_FD}>&-
         unset PINNED_BOUNDARY_FD
     fi
-    # idle_cpus names a process by pid and comm only; this script adds no user,
-    # command line or path, so the .guard file records the same redacted output.
+    # idle_cpus names a process by pid and comm only and reports an unexpected
+    # failure as one exception type, so this check adds no user, uid, command
+    # line or path to the .guard file.
     python3 "$here/idle_cpus.py" check "$cpus" ${profile:+--profile "$profile"} \
         --own "$$" --own "$PPID" --seconds "$seconds" --max-busy "$max_busy" 2>&1
 )

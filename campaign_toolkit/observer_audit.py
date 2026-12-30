@@ -142,7 +142,7 @@ def offenders(observer, seconds=2.0, share=0.05, root=pathlib.Path("/proc")):
         if not reaching:
             continue
         uid = _owner(pid, root)
-        entry = {"pid": pid, "comm": comm[pid], "uid": uid,
+        entry = {"pid": pid, "comm": comm[pid],
                  "cores": round(ticks / CLOCK_TICKS / seconds, 2),
                  "tasks": len(threads[pid]),
                  "allowed": reaching[0] if reaching else sorted(masks)[0],
@@ -220,7 +220,7 @@ def report(bad, foreign, unreadable, observer):
               f"property and cannot be confined by this user; the run cannot be shown clean "
               f"while they are:", file=sys.stderr)
         for e in sorted(foreign, key=lambda e: -e["cores"]):
-            print(f"  uid {e['uid']} pid {e['pid']} {e['cores'] * 100:.1f}% {e['comm']} "
+            print(f"  pid {e['pid']} {e['cores'] * 100:.1f}% {e['comm']} "
                   f"{e['allowed']}", file=sys.stderr)
     if unreadable:
         print(f"observer-audit: {unreadable} task(s) could not be inspected at all (hidepid?); "
