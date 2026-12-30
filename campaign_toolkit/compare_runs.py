@@ -38,6 +38,14 @@ def columns():
     return descriptor.current().csv_columns
 
 
+def _mapping(value, what):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        sys.exit(f"ERROR: manifest {what} is not a mapping")
+    return value
+
+
 def _load_manifest(manifest_path: pathlib.Path):
     import yaml
     try:
@@ -84,6 +92,7 @@ def read(run_dir: pathlib.Path):
             sys.exit(f"ERROR: {manifest_path}: timing policy v2 needs a positive integer "
                      f"repetitions, got {repetitions!r}")
         from .timing_evidence import samples
+    axes = descriptor.current().case_axes
     cells: dict[tuple, list[float]] = {}
     repeats = set()
     for path in [run_dir / f for f in listed]:
@@ -97,14 +106,25 @@ def read(run_dir: pathlib.Path):
                     continue
                 key = cell_of(row)
                 if version == 2:
-                    key = (key, row.get("note") or "")
+                    # report_run.report_axes adds `order` to a v2 report even when the descriptor
+                    # omitted it from `case_axes`; the comparison must split those cells too.
+                    order = (row.get("order") or "") if "order" not in axes else ""
+                    key = (key, order, row.get("note") or "")
                     try:
                         values = samples(row, repetitions)
                     except (ValueError, TypeError) as exc:
                         sys.exit(f"ERROR: {path}: {shape(key)}: {exc}")
-                    cells.setdefault(key, []).append(statistics.median(values))
+                    value = statistics.median(values)
+                    if value <= 0:
+                        sys.exit(f"ERROR: {path}: {shape(key)}: non-positive timing value "
+                                 f"{value!r}")
+                    cells.setdefault(key, []).append(value)
                 else:
-                    cells.setdefault(key, []).append(float(row["total_ms"]))
+                    value = float(row["total_ms"])
+                    if value <= 0:
+                        sys.exit(f"ERROR: {path}: {shape(key)}: non-positive timing value "
+                                 f"{value!r}")
+                    cells.setdefault(key, []).append(value)
     return cells, len(repeats), manifest
 
 
@@ -114,8 +134,14 @@ def cell_key(key):
 
 def shape(key) -> str:
     if type(key) is tuple:
-        cell, note = key
+        if len(key) == 3:
+            cell, order, note = key
+        else:
+            cell, note = key
+            order = ""
         label = case_label(cell)
+        if order:
+            label += f" [{order} order]"
         return label + (f" [{note}]" if note else "")
     return case_label(key)
 
@@ -183,8 +209,10 @@ def main(argv=None, root=None) -> int:
     # common except the measured provider's rows, which are the same code on both sides and say
     # nothing about either vendor. Comparing them here would produce a table of those ratios and
     # read as a vendor comparison; the vendor comparison is two pages read side by side.
-    before_arm = (before_manifest.get("vendor") or {}).get("name")
-    after_arm = (after_manifest.get("vendor") or {}).get("name")
+    before_vendor = _mapping(before_manifest.get("vendor"), "vendor")
+    after_vendor = _mapping(after_manifest.get("vendor"), "vendor")
+    before_arm = before_vendor.get("name")
+    after_arm = after_vendor.get("name")
     if before_arm != after_arm:
         sys.exit(f"ERROR: these are two vendor arms ({before_arm} and {after_arm}), which is not a "
                  f"revision comparison: the two binaries share no engine row but the measured "
@@ -192,7 +220,9 @@ def main(argv=None, root=None) -> int:
                  f"with the previous revision recorded for the same arm, and compare the arms by "
                  f"reading their pages side by side.")
 
-    pinned = [(m.get("threads") or {}).get("pinned") is not False for m in (before_manifest, after_manifest)]
+    before_threads = _mapping(before_manifest.get("threads"), "threads")
+    after_threads = _mapping(after_manifest.get("threads"), "threads")
+    pinned = [threads.get("pinned") is not False for threads in (before_threads, after_threads)]
     if pinned[0] != pinned[1]:
         sys.exit("ERROR: one run is pinned and the other is not (threads.pinned); an unpinned "
                  "profile's cells are never compared with a pinned profile's")
@@ -201,20 +231,66 @@ def main(argv=None, root=None) -> int:
     # test. The measured library is expected to differ; if two runs were taken against
     # different baselines, or by different harnesses, the change measured is a different one
     # and the table would silently attribute it to the measured library.
-    for what in ("upstream", "harness"):
-        if (what == "harness" and v2
-                and descriptor.current().measured.get("protocol") == "measured"):
-            # The harness lives in the measured checkout, so harness code changes are already
-            # in the measured library revision; `harness.commit` is the campaign repository's
-            # HEAD (which moves with committed result/docs updates) and is not the harness
-            # revision being varied. The measured library is expected to differ.
-            continue
-        b = (before_manifest.get(what) or {}).get("commit")
-        a = (after_manifest.get(what) or {}).get("commit")
-        if b != a:
-            sys.exit(f"ERROR: the two runs were taken against different {what} revisions "
-                     f"({b!r} and {a!r}); that difference is part of what the ratio would "
-                     f"measure, so it is not a one-variable comparison.")
+    before_upstream = _mapping(before_manifest.get("upstream"), "upstream").get("commit")
+    after_upstream = _mapping(after_manifest.get("upstream"), "upstream").get("commit")
+    if before_upstream != after_upstream:
+        sys.exit(f"ERROR: the two runs were taken against different upstream revisions "
+                 f"({before_upstream!r} and {after_upstream!r}); that difference is part of "
+                 f"what the ratio would measure, so it is not a one-variable comparison.")
+
+    before_harness = _mapping(before_manifest.get("harness"), "harness").get("commit")
+    after_harness = _mapping(after_manifest.get("harness"), "harness").get("commit")
+    # A measured-protocol campaign keeps the timing protocol and harness in the measured
+    # checkout, but the campaign repository still owns its build script, suites and collector
+    # scripts. Only a run without a collector can exempt the campaign-repository commit, and
+    # then only after the recorded measurement inputs are shown to be equal.
+    protocol = descriptor.current().measured.get("protocol", "measured")
+    has_collector = any(m.get("collector") for m in (before_manifest, after_manifest))
+    exempt_harness = v2 and protocol == "measured" and not has_collector
+    if before_harness != after_harness:
+        if not exempt_harness:
+            sys.exit(f"ERROR: the two runs were taken against different harness revisions "
+                     f"({before_harness!r} and {after_harness!r}); that difference is part of "
+                     f"what the ratio would measure, so it is not a one-variable comparison.")
+        if before_manifest.get("target_profile") != after_manifest.get("target_profile"):
+            sys.exit(f"ERROR: the two runs were recorded on different target profiles "
+                     f"({before_manifest.get('target_profile')!r} and "
+                     f"{after_manifest.get('target_profile')!r}); a harness-commit exemption "
+                     f"does not cover a different measurement host profile.")
+        before_env = _mapping(before_manifest.get("harness_env"), "harness_env")
+        after_env = _mapping(after_manifest.get("harness_env"), "harness_env")
+        if before_env != after_env:
+            sys.exit(f"ERROR: the two runs recorded different harness_env "
+                     f"({before_env!r} and {after_env!r}); a harness-commit exemption does not "
+                     f"cover different measurement environment settings.")
+        before_cpu = _mapping(before_threads.get("cpu_sets"), "threads.cpu_sets")
+        after_cpu = _mapping(after_threads.get("cpu_sets"), "threads.cpu_sets")
+        before_counts, after_counts = before_threads.get("counts"), after_threads.get("counts")
+        if isinstance(before_counts, list) and isinstance(after_counts, list):
+            shared = {str(t) for t in before_counts} & {str(t) for t in after_counts}
+        else:
+            shared = set(before_cpu) & set(after_cpu)
+        cpu_diffs = [t for t in sorted(shared) if before_cpu.get(t) != after_cpu.get(t)]
+        if cpu_diffs:
+            sys.exit(f"ERROR: the two runs recorded different threads.cpu_sets for shared "
+                     f"thread budgets {cpu_diffs} ({before_cpu!r} and {after_cpu!r}); a "
+                     f"harness-commit exemption does not cover a different CPU placement.")
+        if before_vendor.get("build_env") != after_vendor.get("build_env"):
+            sys.exit(f"ERROR: the two runs recorded different vendor.build_env "
+                     f"({before_vendor.get('build_env')!r} and "
+                     f"{after_vendor.get('build_env')!r}); a harness-commit exemption does not "
+                     f"cover a different vendor build environment.")
+        def features(manifest):
+            value = _mapping(manifest.get("library"), "library").get("features")
+            if value is None:
+                return []
+            if not isinstance(value, list):
+                sys.exit("ERROR: manifest library.features is not a list")
+            return value
+        if features(before_manifest) != features(after_manifest):
+            sys.exit(f"ERROR: the two runs recorded different library.features "
+                     f"({features(before_manifest)!r} and {features(after_manifest)!r}); a "
+                     f"harness-commit exemption does not cover a different measured build.")
 
     wanted = set(args.families.split(",")) if args.families else None
     keys = sorted(set(before) & set(after))
@@ -228,6 +304,29 @@ def main(argv=None, root=None) -> int:
     print(f"- vendor arm: `{before_arm}` on both sides")
     if v2:
         print("- timing policy: v2 (median of process medians from raw samples)")
+        if before_harness != after_harness:
+            print(f"- harness commits differ: before `{before_harness}`, after `{after_harness}`")
+        before_library = _mapping(before_manifest.get("library"), "library").get("commit")
+        after_library = _mapping(after_manifest.get("library"), "library").get("commit")
+        if before_library == after_library:
+            print(f"- library commit: same on both sides (`{before_library}`)")
+        if before_manifest.get("suite_sha256") != after_manifest.get("suite_sha256"):
+            print(f"- suite_sha256 differs: before `{before_manifest.get('suite_sha256')}`, "
+                  f"after `{after_manifest.get('suite_sha256')}`")
+        before_toolkit = _mapping(before_manifest.get("toolkit"), "toolkit").get("commit")
+        after_toolkit = _mapping(after_manifest.get("toolkit"), "toolkit").get("commit")
+        if before_toolkit != after_toolkit:
+            print(f"- toolkit commit differs: before `{before_toolkit}`, "
+                  f"after `{after_toolkit}`")
+
+        def rustc(manifest):
+            toolchain = _mapping(_mapping(manifest.get("build"), "build").get("toolchain"),
+                                 "build.toolchain")
+            value = toolchain.get("rustc")
+            return " ".join(str(value).split()) if value is not None else None
+        before_rustc, after_rustc = rustc(before_manifest), rustc(after_manifest)
+        if before_rustc != after_rustc:
+            print(f"- rustc differs: before `{before_rustc}`, after `{after_rustc}`")
     print(f"- complete-set repeats: before {before_repeats}, after {after_repeats}")
     only_before = len(set(before) - set(after))
     only_after = len(set(after) - set(before))
