@@ -216,8 +216,9 @@ class RehearsalRecordSubmitTest(unittest.TestCase):
         self.assertEqual(code, 0, out.getvalue() + err.getvalue())
         self.assertEqual(len(calls), 3)
         rehearsal_texts = [" ".join(call) for call in calls[:2]]
-        self.assertTrue(any("--vendor openblas --rehearse-only" in text for text in rehearsal_texts),
-                        rehearsal_texts)
+        self.assertTrue(any(
+            "--vendor openblas --external-provider-json /target/providers.json --rehearse-only" in text
+            for text in rehearsal_texts), rehearsal_texts)
         self.assertTrue(any(
             "--collector torch --external-provider-json /target/providers.json --rehearse-only" in text
             for text in rehearsal_texts), rehearsal_texts)
@@ -550,10 +551,38 @@ class RehearsalCoverageTest(unittest.TestCase):
             profile="p", suites=("narrow",), external_provider_json="/target/providers.json")
         specs = submit._rehearsal_job_specs(with_json, declared)
         commands = [" ".join(shlex.split(item.wrap)) for item in specs]
-        self.assertTrue(any("--vendor openblas --rehearse-only" in cmd for cmd in commands), commands)
+        self.assertTrue(any(
+            "--vendor openblas --external-provider-json /target/providers.json --rehearse-only" in cmd
+            for cmd in commands), commands)
         self.assertTrue(any(
             "--collector torch --external-provider-json /target/providers.json --rehearse-only" in cmd
             for cmd in commands), commands)
+
+    def test_rehearsal_job_passes_external_provider_json_for_non_collector_arms(self):
+        declared = {"fixture-external": {"arms": [], "arm_kinds": {}, "threads": [1]}}
+        spec = self.spec(profile="fixture-cpu", suites=("fixture-external",), arms=(), threads=(),
+                         external_provider_json="/target/providers.json")
+        specs = submit._rehearsal_job_specs(spec, declared)
+        self.assertEqual(len(specs), 1)
+        command = " ".join(shlex.split(specs[0].wrap))
+        self.assertIn("--external-provider-json /target/providers.json --rehearse-only", command)
+        self.assertNotIn("--vendor", command)
+        self.assertNotIn("--collector", command)
+
+        declared_vendor = {"fixture-kernels": {
+            "arms": ["mkl"], "arm_kinds": {"mkl": "vendor"}, "threads": [1]}}
+        vendor_spec = self.spec(
+            profile="fixture-cpu", suites=("fixture-kernels",), arms=("mkl",), threads=(),
+            external_provider_json="/target/providers.json")
+        vendor_specs = submit._rehearsal_job_specs(vendor_spec, declared_vendor)
+        self.assertIn("--vendor mkl --external-provider-json /target/providers.json --rehearse-only",
+                      " ".join(shlex.split(vendor_specs[0].wrap)))
+
+        with self.assertRaisesRegex(submit.SubmitError, "cannot determine the kind"):
+            submit._rehearsal_job_specs(
+                self.spec(profile="fixture-cpu", suites=("fixture-kernels",),
+                          arms=("torch",), threads=()),
+                {"fixture-kernels": {"arms": ["torch"], "arm_kinds": {}}})
 
     def test_rehearsal_job_resolves_unnamed_arms_from_the_declaration(self):
         declared = {"narrow": {

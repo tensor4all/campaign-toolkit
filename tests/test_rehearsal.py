@@ -529,6 +529,29 @@ class RehearsalTest(unittest.TestCase):
                       (self.root / "target" / "rehearsals").rglob("*.json"))
         self.assertEqual(arms, ["mkl", "openblas"])
 
+    def test_rehearsal_job_command_for_fixture_external_passes_the_real_recorder(self):
+        provider_json = self.root / "pins" / "external-providers.json"
+        spec = submit.JobSpec(profile="fixture-cpu", suites=("fixture-external",),
+                              external_provider_json=str(provider_json), rehearsal_job=True)
+        declared = {"fixture-external": {"arms": [], "arm_kinds": {}, "threads": [1]}}
+        specs = submit._rehearsal_job_specs(spec, declared)
+        self.assertEqual(len(specs), 1)
+        command = " ".join(shlex.split(specs[0].wrap))
+        self.assertIn(f"--external-provider-json {provider_json}", command)
+        argv = shlex.split(specs[0].wrap)
+        args = argv[argv.index("campaign_toolkit.record_run") + 1:]
+        err = io.StringIO()
+        with (mock.patch.dict(os.environ, {"FIXTURE_EXT_ROOT": "/opt/fixture-ext"}),
+              contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO())):
+            code = record_run.main(args, root=self.root)
+        self.assertEqual(code, 0, err.getvalue())
+        records = sorted((self.root / "target" / "rehearsals").rglob("*.json"))
+        self.assertEqual(len(records), 1, records)
+        record = json.loads(records[0].read_text())
+        self.assertEqual(record["suite_id"], "fixture-external")
+        self.assertEqual(record["arms"], [])
+        self.assertEqual(record["threads"], [1])
+
     def test_a_later_arm_disagreeing_across_implementations_leaves_no_arm_timed(self):
         reference = self.root / "reference"
         reference.mkdir()

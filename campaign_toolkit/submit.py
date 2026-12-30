@@ -2038,15 +2038,22 @@ def _rehearsal_job_specs(spec: JobSpec, declared: dict[str, Any] | None = None) 
         for arm in arms:
             argv = [spec.profile, suite]
             if arm:
-                if arm_kinds.get(arm) == "collector":
+                kind = arm_kinds.get(arm)
+                if kind == "collector":
                     if not spec.external_provider_json:
                         raise SubmitError(
                             f"--rehearsal-job cannot rehearse collector arm {arm!r} without "
                             "--external-provider-json (the recorder needs the collector's provider identity)",
                             exit_code=2)
-                    argv += ["--collector", arm, "--external-provider-json", spec.external_provider_json]
-                else:
+                    argv += ["--collector", arm]
+                elif kind == "vendor":
                     argv += ["--vendor", arm]
+                else:
+                    raise SubmitError(
+                        f"--rehearsal-job cannot determine the kind of arm {arm!r} in suite {suite!r}; "
+                        "refusing to guess between --vendor and --collector", exit_code=2)
+            if spec.external_provider_json:
+                argv += ["--external-provider-json", spec.external_provider_json]
             wrap = "exec " + shlex.join([spec.python, "-m", "campaign_toolkit.record_run", *argv,
                                          "--rehearse-only"])
             name = spec.job_name or ""
@@ -2324,7 +2331,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vendor", default=None,
                     help="vendor arm (e.g. mkl, aocl) used to select link-preflight arm")
     ap.add_argument("--external-provider-json", default=None, metavar="PATH",
-                    help="target-host JSON list of external provider identities for collector arms")
+                    help="target-host JSON list of external provider identities for any arm that "
+                         "measures an external baseline (required for collector arms)")
     ap.add_argument("--require-link-preflight", action="store_true",
                     help="fail dry-run if no link-preflight.yaml is found on the target host")
     ap.add_argument("-t", "--time", default=None,

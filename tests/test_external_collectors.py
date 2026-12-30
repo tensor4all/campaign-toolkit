@@ -356,7 +356,9 @@ class ExternalCollectorTest(unittest.TestCase):
         specs = submit._rehearsal_job_specs(spec, declared)
         commands = [" ".join(shlex.split(item.wrap)) for item in specs]
         self.assertEqual(len(commands), 2, commands)
-        self.assertTrue(any("--vendor mkl --rehearse-only" in cmd for cmd in commands), commands)
+        self.assertTrue(any(
+            f"--vendor mkl --external-provider-json {self.provider_json} --rehearse-only" in cmd
+            for cmd in commands), commands)
         collector_command = next(cmd for cmd in commands if "--collector pyfake" in cmd)
         self.assertIn(f"--external-provider-json {self.provider_json}", collector_command)
         self.assertNotIn("--vendor pyfake", collector_command)
