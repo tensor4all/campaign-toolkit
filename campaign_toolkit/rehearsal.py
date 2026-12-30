@@ -15,8 +15,6 @@ import os
 import pathlib
 import platform
 import re
-import socket
-import subprocess
 
 import yaml
 

@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from campaign_toolkit import campaign, descriptor, frequency, observer_audit, record_run, submit, submit_chain
+import yaml
+
+from campaign_toolkit import (campaign, descriptor, frequency, observer_audit, record_run, rehearsal,
+                              run_state, submit, submit_chain)
 from tests.frequency_fixture import patch_frequency
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -372,3 +376,112 @@ class SubmitChainTests(unittest.TestCase):
         self.assertIn('pinned.sh: no valid run on cpus 0', message)
         self.assertEqual(json.loads(receipt.read_text()),
                          {'job': '501', 'row': False, 'measured': True})
+
+
+class SubmitChainRealRehearsalTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(contextlib.chdir(directory))
+        self.root = Path(directory) / 'campaign'
+        self.profile = 'fixture-cpu'
+        self.suite = 'fixture-kernels'
+        self.arm = 'mkl'
+        (self.root / 'benchmarks' / 'suites').mkdir(parents=True)
+        (self.root / 'benchmarks' / 'campaign.yaml').write_text(
+            yaml.safe_dump({'measured': {'protocol': 'campaign'}}))
+        (self.root / 'benchmarks' / 'suites' / f'{self.suite}.yaml').write_text(
+            yaml.safe_dump({'schema_version': 1, 'id': self.suite}))
+        self.library = self.root / 'extern' / 'fixture-rs'
+        self.library.mkdir(parents=True)
+        env = dict(os.environ, GIT_AUTHOR_NAME='fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                   GIT_COMMITTER_NAME='fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid')
+        subprocess.run(['git', 'init', '-q'], cwd=self.library, env=env, check=True)
+        (self.library / 'README').write_text('fixture\n')
+        subprocess.run(['git', 'add', 'README'], cwd=self.library, env=env, check=True)
+        subprocess.run(['git', 'commit', '-q', '-m', 'fixture'], cwd=self.library, env=env, check=True)
+        self.rev = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=self.library, env=env,
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        self.host = {'hostname': socket.gethostname(), 'cpu': 'Fixture CPU', 'profile': self.profile}
+        rehearsal.make_record(
+            self.root, profile=self.profile, suite_id=self.suite, arm=self.arm,
+            threads=[1, 2], revisions={'library': self.rev},
+            toolkit_commit=run_state.toolkit_commit(), host=self.host)
+        self.path = Path('chain.yaml')
+        self.path.write_text(json.dumps({
+            'record_args': [self.profile, self.suite, '--vendor', self.arm],
+            'fixed': {'regime': 'warm', 'family': 'square', 'order': ''},
+            'pilot': {'shape': '4', 'dtype': 'f64', 'threads': 1},
+            'cells': [{'shape': '8', 'dtype': 'f64', 'threads': 2},
+                      {'shape': '16', 'dtype': 'f64', 'threads': 1}],
+        }))
+        self.calls = []
+        self.outcomes = []
+        self.enterContext(patch.object(submit, 'resolve_target_paths', return_value={
+            'entries': [], 'workdir': str(self.root), 'campaign_root': str(self.root),
+            'toolkit_root': str(REPO_ROOT), 'library_dir': str(self.library), 'upstream_dir': None,
+        }))
+        for name in ('verify_target_paths', 'check_saved_runs'):
+            self.enterContext(patch.object(submit, name, return_value=[]))
+        for name in ('verify_boundary_protocol', 'verify_binary_dependencies'):
+            self.enterContext(patch.object(submit, name, return_value=None))
+        self.enterContext(patch.object(submit, 'run_remote_link_preflight', return_value={}))
+
+    def ssh(self, cmd):
+        if 'ctk-rehearsal' in ' '.join(cmd):
+            done = subprocess.run(cmd, capture_output=True, text=True)
+            return submit.CommandResult(done.returncode, done.stdout, done.stderr)
+        raise AssertionError(f'unexpected ssh command in chain test: {cmd!r}')
+
+    def sbatch(self, argv):
+        self.calls.append(argv)
+        self.assertIn('--parsable', argv)
+        job = str(100 + len(self.calls))
+        wrap = next(arg for arg in argv if arg.startswith('--wrap='))
+        self.assertIn('--wait', argv)
+        rc, measured, error = self.outcomes.pop(0)
+        _, _, _, _, receipt, *record_args = shlex.split(wrap.removeprefix('--wrap='))
+        self.assertTrue(record_args[-1].startswith('--cell='))
+
+        def record(argv, *, on_row, on_post_measure_discard):
+            if measured:
+                on_row()
+            return rc
+
+        if measured is not None:
+            with patch.dict(os.environ, SLURM_JOB_ID=job), patch.object(record_run, 'main', record):
+                self.assertEqual(submit_chain._worker(receipt, record_args), rc)
+        Path(next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--error='))).write_text(error)
+        return submit.CommandResult(rc, job + '\n', '')
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        rc = submit.main(['--local', '--chain', str(self.path), '--submit', *args],
+                         ssh_runner=self.ssh, sbatch_runner=self.sbatch, stdout=out, stderr=err)
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_chain_cells_pass_the_real_rehearsal_check_after_a_narrower_real_run_record(self):
+        self.outcomes.append((0, True, ''))
+        rc, text = self.cli('--run-pilot')
+        self.assertEqual(rc, 0, text)
+
+        # A real pilot run's nested rehearsal records only its own 1T row; the wider record must survive.
+        narrow = self.root / 'narrow-run'
+        narrow.mkdir()
+        (narrow / 'run.yaml').write_text(yaml.safe_dump({
+            'suite_id': self.suite,
+            'target_profile': self.profile,
+            'suite_file': f'benchmarks/suites/{self.suite}.yaml',
+            'threads': {'counts': [1]},
+            'library': {'commit': self.rev},
+            'vendor': {'name': self.arm},
+            'measured_toolkit_commit': run_state.toolkit_commit(),
+            'host': {'hostname': self.host['hostname'], 'cpu': self.host['cpu']},
+        }))
+        path = rehearsal.record_passed(self.root, narrow)
+        self.assertEqual(json.loads(path.read_text())['threads'], [1, 2])
+
+        self.outcomes.extend([(0, True, ''), (0, True, '')])
+        rc, text = self.cli('--pilot-job-id', '101')
+        self.assertEqual(rc, 0, text)
+        self.assertIn('[rehearsal] passed', text)
+        self.assertEqual(len(self.calls), 3)

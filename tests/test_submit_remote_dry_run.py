@@ -105,7 +105,9 @@ class RemoteDryRunTest(unittest.TestCase):
             "script": "run.sbatch",
         }))
 
-        (self.target_bin / "python3").symlink_to(sys.executable)
+        target_python = self.target_bin / "python3"
+        target_python.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+        target_python.chmod(0o755)
         self.ssh_log = self.tmp / "ssh.jsonl"
         self.sbatch_log = self.tmp / "sbatch.log"
         self._write_fake_ldd()

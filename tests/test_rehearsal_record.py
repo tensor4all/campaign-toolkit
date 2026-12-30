@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import yaml
+
 from campaign_toolkit import rehearsal, run_state, submit
 from tests import test_submit
 
@@ -139,8 +141,140 @@ class RehearsalRecordSubmitTest(unittest.TestCase):
         self.assertIn("--time=00:15:00", rehearsal_text)
         self.assertIn("campaign_toolkit.record_run", rehearsal_text)
         self.assertIn("--rehearse-only", rehearsal_text)
+        self.assertIn("--vendor mkl", rehearsal_text)
         self.assertIn("afterok:111", " ".join(real_call))
+        self.assertIn("--kill-on-invalid-dep=yes", " ".join(real_call))
         self.assertIn("[submitted] 222", out.getvalue())
+
+    def test_rehearsal_job_rehearses_every_requested_suite_and_arm(self):
+        fake = test_submit.FakeCluster()
+        ids = iter(str(100 + i) for i in range(1, 10))
+        calls = []
+
+        def sbatch(cmd):
+            calls.append(cmd)
+            return submit.CommandResult(0, next(ids) + "\n", "")
+
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--submit", *test_submit.base_cli_args(
+                "--suite", "other-suite", "--arm", "aocl", "--rehearsal-job")],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=sbatch,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(len(calls), 5)
+        rehearsal_texts = [" ".join(call) for call in calls[:4]]
+        for suite in ("fixture-kernels", "other-suite"):
+            for arm in ("mkl", "aocl"):
+                expected = (f"record_run evo2-zen5-16c {suite} --vendor {arm} --rehearse-only")
+                self.assertTrue(any(expected in text for text in rehearsal_texts),
+                                (suite, arm, rehearsal_texts))
+        real_call = " ".join(calls[4])
+        for job_id in ("101", "102", "103", "104"):
+            self.assertIn(job_id, real_call)
+        self.assertIn("--kill-on-invalid-dep=yes", real_call)
+
+    def test_rehearsal_job_refuses_a_revision_that_is_not_the_checkout_head(self):
+        fake = test_submit.FakeCluster(saved_runs={"states": [], "runs": [], "head": "b" * 40})
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--submit", *test_submit.base_cli_args("--rev", "a" * 40, "--rehearsal-job")],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=fake.sbatch_runner,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 1, out.getvalue() + err.getvalue())
+        self.assertIn("cannot rehearse --rev", err.getvalue())
+        self.assertEqual(fake.sbatch_calls, [])
+
+    def test_rehearsal_job_accepts_a_revision_that_is_the_checkout_head(self):
+        fake = test_submit.FakeCluster(saved_runs={"states": [], "runs": [], "head": "a" * 40})
+        ids = iter(["111", "222"])
+        calls = []
+
+        def sbatch(cmd):
+            calls.append(cmd)
+            return submit.CommandResult(0, next(ids) + "\n", "")
+
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--submit", *test_submit.base_cli_args("--rev", "a" * 40, "--rehearsal-job")],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=sbatch,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(len(calls), 2)
+
+    def test_rehearsal_job_refuses_a_blank_override_before_submitting(self):
+        fake = test_submit.FakeCluster()
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--submit", *test_submit.base_cli_args("--rehearsal-job", "--rehearsal-override", "  ")],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=fake.sbatch_runner,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 2, out.getvalue() + err.getvalue())
+        self.assertIn("requires a written reason", err.getvalue())
+        self.assertEqual(fake.sbatch_calls, [])
+
+    def test_rehearsal_job_keeps_the_submitted_thread_selection_for_the_saved_run_check(self):
+        saved = {
+            "states": [],
+            "head": "a" * 40,
+            "runs": [{
+                "run_dir": "/target/work/campaign-152/data/results/evo2-zen5-16c/fixture-kernels/old",
+                "suite_id": "fixture-kernels",
+                "arm": "mkl",
+                "profile": "evo2-zen5-16c",
+                "rev": "a" * 40,
+                "rows": [["small", "mul", "f64", "", "4", "4", "1", "1"]],
+            }],
+        }
+        fake = test_submit.FakeCluster(saved_runs=saved)
+        ids = iter(["111", "222"])
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--submit", *test_submit.base_cli_args("--threads", "4", "--rehearsal-job")],
+            ssh_runner=fake.ssh_runner,
+            sbatch_runner=lambda cmd: submit.CommandResult(0, next(ids) + "\n", ""),
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        self.assertIn("[submitted] 222", out.getvalue())
+
+    def test_a_real_overridden_run_is_not_validated_as_a_rehearsal_and_writes_no_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            run_dir = root / "run"
+            run_dir.mkdir()
+            (run_dir / "run.yaml").write_text("schema_version: 1\n")
+            info = rehearsal.encode_override({"reason": "the suite comment changed only"})
+            calls = []
+
+            def run_module(name, args, **kwargs):
+                calls.append((name, args))
+                return submit.CommandResult(0, "", "")
+
+            with mock.patch.dict(os.environ, {rehearsal.OVERRIDE_ENV: info}), \
+                    mock.patch.object(run_state.descriptor, "run_module", side_effect=run_module), \
+                    mock.patch.object(run_state.subprocess, "run",
+                                      return_value=submit.CommandResult(0, "", "")), \
+                    mock.patch.object(rehearsal, "record_passed") as recorded, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                run_state.accept_artifacts(run_dir, tmp, publish=False)
+            validate_args = next(args for name, args in calls if name == "validate_run")
+            self.assertNotIn("--rehearsal", validate_args)
+            recorded.assert_not_called()
+            self.assertTrue((run_dir / "rehearsal-override.json").exists())
 
     def test_override_reason_is_stored_with_the_run(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -162,6 +296,144 @@ class RehearsalRecordSubmitTest(unittest.TestCase):
             self.assertEqual(stored["reason"], "the suite comment changed only")
             self.assertEqual(stored["record_host"], "fixture-host")
             self.assertEqual(stored["record_time"], "2026-12-30T00:00:00+00:00")
+
+
+def _entry(suite_id="fixture-kernels", arm="mkl", threads=(1, 4), revision="a" * 40,
+           current_revision=None):
+    payload = test_submit.make_rehearsal_payload(
+        suite_id=suite_id, arms=(arm,) if arm else (), threads=threads, revision=revision)
+    entry = payload["records"][0]
+    if current_revision is not None:
+        entry["current"]["revisions"]["library"] = current_revision
+    return entry
+
+
+def _remote(*entries, declared=None):
+    return {"records": list(entries), "declared": declared or {}}
+
+
+class RehearsalCoverageTest(unittest.TestCase):
+    def spec(self, **overrides):
+        values = dict(profile="evo2-zen5-16c", suites=("fixture-kernels",), arms=("mkl",), threads=(1, 4))
+        values.update(overrides)
+        return submit.JobSpec(**values)
+
+    def test_missing_profile_or_suite_is_refused(self):
+        verdict = rehearsal.evaluate(self.spec(profile=None), _remote(_entry()))
+        self.assertFalse(verdict["ok"])
+        self.assertIn("no --profile", "\n".join(verdict["diffs"]))
+        verdict = rehearsal.evaluate(self.spec(suites=()), _remote(_entry()))
+        self.assertFalse(verdict["ok"])
+        self.assertIn("no --suite", "\n".join(verdict["diffs"]))
+
+    def test_every_suite_and_arm_needs_its_own_record(self):
+        spec = self.spec(suites=("fixture-kernels", "other-suite"), arms=("mkl", "aocl"))
+        entries = [_entry(suite, arm) for suite in ("fixture-kernels", "other-suite")
+                   for arm in ("mkl", "aocl")]
+        self.assertTrue(rehearsal.evaluate(spec, _remote(*entries))["ok"])
+        partial = [_entry("fixture-kernels", "mkl"), _entry("fixture-kernels", "aocl"),
+                   _entry("other-suite", "mkl")]
+        verdict = rehearsal.evaluate(spec, _remote(*partial))
+        self.assertFalse(verdict["ok"])
+        text = "\n".join(verdict["diffs"])
+        self.assertIn("other-suite", text)
+        self.assertIn("aocl", text)
+
+    def test_unnamed_arm_resolves_to_the_suite_declaration_or_is_refused(self):
+        spec = self.spec(arms=())
+        entry = _entry("fixture-kernels", "mkl")
+        declared = {"fixture-kernels": {"arms": ["mkl"], "threads": [1, 4]}}
+        self.assertTrue(rehearsal.evaluate(spec, _remote(entry, declared=declared))["ok"])
+        verdict = rehearsal.evaluate(spec, _remote(entry))
+        self.assertFalse(verdict["ok"])
+        self.assertIn("no arm", "\n".join(verdict["diffs"]))
+
+    def test_unnamed_threads_resolve_to_declared_rows_and_reject_a_narrow_record(self):
+        spec = self.spec(threads=())
+        declared = {"fixture-kernels": {"arms": ["mkl"], "threads": [1, 4]}}
+        narrow = _entry(threads=(1,))
+        verdict = rehearsal.evaluate(spec, _remote(narrow, declared=declared))
+        self.assertFalse(verdict["ok"])
+        self.assertIn("thread rows changed", "\n".join(verdict["diffs"]))
+        wide = _entry(threads=(1, 4))
+        self.assertTrue(rehearsal.evaluate(spec, _remote(wide, declared=declared))["ok"])
+        verdict = rehearsal.evaluate(spec, _remote(wide))
+        self.assertFalse(verdict["ok"])
+        self.assertIn("no --threads", "\n".join(verdict["diffs"]))
+
+    def test_before_and_after_revisions_keep_separate_records_and_both_validate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "benchmarks" / "suites").mkdir(parents=True)
+            (root / "benchmarks" / "campaign.yaml").write_text(
+                yaml.safe_dump({"measured": {"protocol": "campaign"}}))
+            (root / "benchmarks" / "suites" / "fixture-kernels.yaml").write_text(
+                yaml.safe_dump({"schema_version": 1, "id": "fixture-kernels"}))
+            before, after = "a" * 40, "b" * 40
+            first = rehearsal.make_record(
+                root, profile="p", suite_id="fixture-kernels", arm="mkl", threads=[1, 4],
+                revisions={"library": before}, toolkit_commit="t" * 40)
+            second = rehearsal.make_record(
+                root, profile="p", suite_id="fixture-kernels", arm="mkl", threads=[1, 4],
+                revisions={"library": after}, toolkit_commit="t" * 40)
+            self.assertNotEqual(first, second)
+            self.assertIn(before, str(first))
+            self.assertIn(after, str(second))
+            self.assertTrue(first.is_file() and second.is_file())
+
+            def entry(path, current_revision):
+                record = json.loads(path.read_text())
+                current = {key: record[key] for key in (
+                    "suite_file", "suite_sha256", "descriptor_sha256", "scripts_sha256",
+                    "toolkit_commit", "host")}
+                current["revisions"] = {"library": current_revision}
+                return {"path": str(path), "record": record, "current": current}
+
+            spec = self.spec(profile="p")
+            for wanted, revision in (("before", before), ("after", after)):
+                entries = [entry(first, revision), entry(second, revision)]
+                verdict = rehearsal.evaluate(spec, _remote(*entries))
+                self.assertTrue(verdict["ok"], (wanted, verdict["diffs"]))
+                self.assertEqual(verdict["record"]["revisions"]["library"], revision)
+
+    def test_a_narrower_real_run_does_not_replace_a_wider_rehearsal_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "benchmarks" / "suites").mkdir(parents=True)
+            (root / "benchmarks" / "campaign.yaml").write_text(
+                yaml.safe_dump({"measured": {"protocol": "campaign"}}))
+            (root / "benchmarks" / "suites" / "fixture-kernels.yaml").write_text(
+                yaml.safe_dump({"schema_version": 1, "id": "fixture-kernels"}))
+            base_manifest = {
+                "suite_id": "fixture-kernels",
+                "target_profile": "p",
+                "suite_file": "benchmarks/suites/fixture-kernels.yaml",
+                "threads": {"counts": [1, 2]},
+                "library": {"commit": "a" * 40},
+                "vendor": {"name": "mkl"},
+                "measured_toolkit_commit": "t" * 40,
+            }
+            wide = root / "wide"
+            wide.mkdir()
+            (wide / "run.yaml").write_text(yaml.safe_dump(base_manifest))
+            path = rehearsal.record_passed(root, wide)
+            narrow = root / "narrow"
+            narrow.mkdir()
+            (narrow / "run.yaml").write_text(
+                yaml.safe_dump(dict(base_manifest, threads={"counts": [1]})))
+            rehearsal.record_passed(root, narrow)
+            record = json.loads(path.read_text())
+            self.assertEqual(record["threads"], [1, 2])
+
+    def test_scripts_snapshot_ignores_python_cache_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "scripts" / "__pycache__").mkdir(parents=True)
+            (root / "scripts" / "a.py").write_text("x = 1\n")
+            (root / "scripts" / "__pycache__" / "a.cpython-312.pyc").write_bytes(b"cache")
+            (root / "scripts" / "b.pyc").write_bytes(b"cache")
+            snapshot = rehearsal.scripts_snapshot(root, {"measured": {"protocol": "campaign"}})
+            self.assertEqual(list(snapshot), ["scripts/a.py"])
 
 
 if __name__ == "__main__":

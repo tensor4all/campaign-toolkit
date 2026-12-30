@@ -220,6 +220,19 @@ class RehearsalTest(unittest.TestCase):
         self.assertTrue(record["descriptor_sha256"])
         self.assertTrue(record["recorded_at"])
 
+    def test_a_real_narrower_run_does_not_narrow_the_rehearsal_record(self):
+        self.declare([1, 2], ["0", "0-1"])
+        code, err = self.record("--rehearse-only")
+        self.assertEqual(code, 0, err)
+        records = sorted((self.root / "target" / "rehearsals").rglob("*.json"))
+        self.assertEqual(len(records), 1, records)
+        self.assertEqual(json.loads(records[0].read_text())["threads"], [1, 2])
+        code, err = self.record("--threads", "1", "--no-publish")
+        self.assertEqual(code, 0, err)
+        records = sorted((self.root / "target" / "rehearsals").rglob("*.json"))
+        self.assertEqual(len(records), 1, records)
+        self.assertEqual(json.loads(records[0].read_text())["threads"], [1, 2])
+
     def test_an_exact_selection_is_rehearsed_on_its_own_smallest_shape(self):
         seen_families = []
 
