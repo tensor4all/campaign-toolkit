@@ -46,12 +46,13 @@ import time
 
 import yaml
 
-from . import allocation, descriptor, diagnostics, hostinfo, observer_audit, frequency, quiet_cell, run_state
+from . import allocation, declarations, descriptor, diagnostics, hostinfo, observer_audit, frequency, quiet_cell, run_state
 from . import cells as cell_selector
 from . import link_preflight, timing_evidence
-from .campaign import (canonical_engines, check_cpu_sets, collector_engines, cpu_sets_for,
+from .campaign import (build_features, canonical_engines, collector_engines, cpu_sets_for,
                        engines_for_arm, population_threads, populations, provider_of,
                        same_populations, threads_for, vendor_engines)
+from .declarations import collector_hash_target, resolve_collector_command, resolve_verify_arm_plan
 
 
 def _merge_csv_parts(parts, dest, selected):
@@ -668,22 +669,6 @@ def source_changed(source, commit, d):
     return bool(git(source, 'status', '--porcelain', '--untracked-files=no'))
 
 
-def build_features(suite, arm, d):
-    """The cargo feature list the build is invoked with.
-
-    A suite's `features` is the campaign's own declaration of the features the harness is built
-    with, so it is exported verbatim. A descriptor's `measured.features` names one feature per
-    vendor arm; the selected arm's entry is appended, because a vendor-selected build needs it.
-    When neither is declared the list is empty, which the recorder exports as an empty
-    `BENCH_FEATURES`.
-    """
-    features = list(suite.get("features", []))
-    per_arm = (d.measured.get("features") or {}).get(arm) if arm else None
-    if per_arm and per_arm not in features:
-        features.append(per_arm)
-    return features
-
-
 def build(checkout, vendor, upstream=None, features=()):
     d = descriptor.current()
     env_file = d.root / "target" / f"pin-{vendor or 'none'}.env"
@@ -822,46 +807,6 @@ def vendor_identity(binary, env, threads=None):
             k, _, v = line.partition("=")
             fields[k.strip()] = v.strip()
     return fields
-
-
-def resolve_collector_command(cfg, root):
-    """Resolve an `external_collectors` entry's `command` list against `root`.
-
-    `{python}` expands to this recorder's interpreter so a virtualenv stays pinned. Any token
-    naming an existing relative path under `root` is resolved to its absolute path, while
-    interpreter names (such as `python3` or `julia`) and flags are kept as written.
-    """
-    root = pathlib.Path(root).resolve()
-    resolved = []
-    for token in cfg["command"]:
-        expanded = sys.executable if token == "{python}" else token
-        p = pathlib.Path(expanded)
-        if not p.is_absolute() and (root / p).exists():
-            resolved.append(str((root / p).resolve()))
-        else:
-            resolved.append(expanded)
-    return resolved
-
-
-def collector_hash_target(cfg, resolved_cmd, root):
-    """The file whose SHA-256 identifies an external collector under timing v2."""
-    root = pathlib.Path(root).resolve()
-    if cfg.get("hash_file"):
-        p = pathlib.Path(cfg["hash_file"])
-        target = p if p.is_absolute() else (root / p).resolve()
-        if not target.is_file():
-            sys.exit(f"ERROR: external collector hash_file {target} does not exist")
-        return target
-    # Prefer the script/artifact argument (tokens after the interpreter) so `["python3",
-    # "scripts/benchmark_torch.py"]` hashes the runner script rather than the interpreter binary.
-    for token in list(resolved_cmd[1:]) + [resolved_cmd[0]]:
-        p = pathlib.Path(token)
-        if p.is_file():
-            return p.resolve()
-        found = shutil.which(token)
-        if found and pathlib.Path(found).is_file():
-            return pathlib.Path(found).resolve()
-    sys.exit(f"ERROR: external collector command {resolved_cmd!r} names no hashable file; set hash_file")
 
 
 def collector_env_for_threads(base_env, cfg, threads):
@@ -1332,71 +1277,6 @@ def parse_verify_arm_overrides(items):
     return overrides
 
 
-def resolve_verify_arm_plan(suite, overrides, root):
-    """Resolve `suite.verify.arms` + CLI overrides into `(arm_plan, full_tensor_below, key, checked)`
-    or None.
-
-    Returns None when `suite.verify.arms` is absent or declares at most one arm and no
-    `--verify-arm` override was passed; passing `--verify-arm` against an undeclared name or a
-    single-arm declaration is refused via `sys.exit`. For two or more arms, pre-checks that every
-    declared/overridden arm source exists, contains `verify-*.csv` files, and is distinct across
-    arms before building or running `verify`, then returns `[(arm_name, path_or_None), ...]` with
-    this run's own arm (`None`) first so `verification.arms[0]` is the recorded arm. `checked` is
-    that pre-check's `{arm_name: [Path, ...]}`, which the comparison passes back so the same
-    sources are not globbed or normalized a second time; they are still resolved and `stat`ed for
-    the identity check, and a missing file is still refused. The recorder's only call site builds
-    `checked` from `provided`, which excludes the recorded arm (`src is None`), so the pre-checked
-    entry can never override the freshly recorded `run_dir` paths passed for `verification.arms[0]`.
-    """
-    verify_cfg = suite.get("verify") or {}
-    declared = list(verify_cfg.get("arms") or [])
-    declared_names = [a["name"] for a in declared]
-    dup = sorted({n for n in declared_names if declared_names.count(n) > 1})
-    if dup:
-        sys.exit(f"ERROR: suite.verify.arms names {dup} more than once")
-    unknown = sorted(set(overrides) - set(declared_names))
-    if unknown:
-        sys.exit(f"ERROR: --verify-arm names {unknown}, which suite.verify.arms does not declare "
-                 f"({declared_names})")
-    if len(declared) <= 1:
-        if overrides:
-            sys.exit(f"ERROR: --verify-arm was passed ({sorted(overrides)}), but suite.verify.arms "
-                     f"declares only {len(declared)} arm ({declared_names}); cross-implementation "
-                     f"verification requires at least two declared arms")
-        return None
-
-    plan = []
-    self_arms = []
-    for entry in declared:
-        name = entry["name"]
-        if name in overrides:
-            src = overrides[name]
-        elif entry.get("verify_dir"):
-            p = pathlib.Path(entry["verify_dir"])
-            src = p if p.is_absolute() else (pathlib.Path(root) / p).resolve()
-        else:
-            src = None
-            self_arms.append(name)
-        plan.append((name, src))
-    if len(self_arms) > 1:
-        sys.exit(f"ERROR: verify.arms {self_arms} have no verify_dir and no --verify-arm override; "
-                 f"only the arm being recorded may omit its path")
-    # Put the recorded arm first so `verification.arms[0]` is this run's arm.
-    plan.sort(key=lambda item: 0 if item[1] is None else 1)
-    # Fail fast before link preflight, build, or verify if any pre-existing arm source is missing,
-    # empty, a broken symlink, or points to the same verify CSV as another arm.
-    provided = {name: src for name, src in plan if src is not None}
-    checked = {}
-    if provided:
-        try:
-            checked = diagnostics.check_arm_sources(provided)
-        except ValueError as exc:
-            sys.exit(f"ERROR: cross-implementation verification plan refused: {exc}")
-    full_tensor_below = int(verify_cfg.get("full_tensor_below", 0))
-    verify_key = tuple(verify_cfg.get("key") or diagnostics.KEY)
-    return plan, full_tensor_below, verify_key, checked
-
-
 def covers_declared_engines(engines, suite, arm, collector=None) -> bool:
     """Whether a run's engines are this arm's declared engines, compared under current names.
 
@@ -1627,8 +1507,21 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         print(f"note: suite {args.suite_id!r} was renamed; recording under {d.canonical_suite(args.suite_id)!r}",
               file=sys.stderr)
         args.suite_id = d.canonical_suite(args.suite_id)
+    verify_arm_overrides = parse_verify_arm_overrides(args.verify_arm)
+    static_problems = declarations.check_descriptor(d)
+    if static_problems:
+        sys.exit("ERROR: " + "\n".join(static_problems))
     profiles = d.profiles()
-    suite = yaml.safe_load(d.suite_path(args.suite_id).read_text())
+    suite_path = d.suite_path(args.suite_id)
+    try:
+        suite = yaml.safe_load(suite_path.read_text())
+    except (OSError, yaml.YAMLError) as exc:
+        sys.exit(f"ERROR: {suite_path}: cannot read suite: {exc}")
+    static_problems = declarations.check_suite(d, suite_path, suite, profiles=profiles,
+                                              verify_overrides=verify_arm_overrides,
+                                              strict_declarations=False)
+    if static_problems:
+        sys.exit("ERROR: " + "\n".join(static_problems))
     spec = suite["runs"][0]
     arms = vendor_engines(spec["engines"])
     collectors = collector_engines(spec["engines"])
@@ -1678,10 +1571,6 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             sys.exit(f"ERROR: --vendor {arm!r} is not one of the arms this suite declares ({arms})")
         if arm is not None and arm not in d.vendor_providers:
             sys.exit(f"ERROR: unknown vendor arm {arm!r}; this campaign knows {list(d.vendor_providers)}")
-    if (collector_name is None and arm is None
-            and any("{vendor}" in token for token in d.measured.get("build_argv") or [])):
-        sys.exit(f"ERROR: suite {args.suite_id!r}: measured.build_argv requires a vendor, but "
-                 "runs[0].engines has no vendor entry")
     declared_arms = list(dict.fromkeys([*arms, *collectors]))
     # A collector arm never builds the measured binary, so by default it preflights only collectors.
     default_arms = list(collectors) if collector_name is not None else declared_arms
@@ -1852,7 +1741,6 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
     external = (load_external_providers(args.external_provider_json)
                 if args.external_provider_json else [])
     require_external_identities(engines, external)
-    verify_arm_overrides = parse_verify_arm_overrides(args.verify_arm)
     verify_arm_plan = resolve_verify_arm_plan(suite, verify_arm_overrides, d.root)
     # Before anything that takes minutes -- the CPU checks, the lock, the build, any timing: every
     # library this arm links has to link and load on this host, with the build's own search paths.
@@ -1865,7 +1753,6 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         print(link_report["text"], file=sys.stderr)
         if not link_report["ok"]:
             sys.exit(f"ERROR: the link preflight failed ({link_preflight.CONFIG}); nothing was built or measured")
-    check_cpu_sets(suite, profiles)
     profile = next(p for p in profiles if p["name"] == args.profile)
     is_pinned = profile.get("pinned", True)
     if is_pinned and not can_pin():

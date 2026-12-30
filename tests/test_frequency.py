@@ -495,6 +495,7 @@ class FrequencyTest(unittest.TestCase):
             "max_bytes": 10 * 1024 * 1024,
             "user_units": ["kache.service", "docker.service"],
         }
+        profiles["profiles"][0]["logical_cpus"] = 16
         profiles_path.write_text(yaml.safe_dump(profiles, sort_keys=False))
         suite_path = camp / "benchmarks/suites/fixture-kernels.yaml"
         suite = yaml.safe_load(suite_path.read_text())
@@ -770,6 +771,7 @@ class FrequencyTest(unittest.TestCase):
             "max_bytes": 10 * 1024 * 1024,
             "user_units": ["kache.service", "docker.service"],
         }
+        profiles["profiles"][0]["logical_cpus"] = 16
         profiles_path.write_text(yaml.safe_dump(profiles, sort_keys=False))
         suite_path = camp / "benchmarks/suites/fixture-kernels.yaml"
         suite = yaml.safe_load(suite_path.read_text())

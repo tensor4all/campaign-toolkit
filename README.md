@@ -128,8 +128,26 @@ Console entry points (`campaign-record-run`, `campaign-validate-run`,
 `campaign-validate-declarations`, `campaign-union-index`, `campaign-sync-pins`,
 `campaign-stack-status`, `campaign-trend`, `campaign-check-generated`,
 `campaign-check-pin-recorded`, `campaign-link-preflight`, `campaign-quiet-cell`,
-`campaign-submit`) are declared in
+`campaign-submit`, `campaign-check-suites`) are declared in
 `pyproject.toml`.
+
+## Static check of suites
+
+`campaign-check-suites` (and `python3 -m campaign_toolkit.check_suites`) checks a campaign
+repository or one or more suite files in seconds, with no build, measurement or benchmark host:
+
+```bash
+campaign-check-suites /path/to/campaign
+campaign-check-suites /path/to/campaign/benchmarks/suites/suite.yaml
+CAMPAIGN_DESCRIPTOR=benchmarks/campaign-b.yaml campaign-check-suites /path/to/campaign
+```
+
+It reports every problem of every suite with its file and key, and exits non-zero if any
+fails. The same static functions run in `record_run` before it builds or times anything, so a
+suite the check accepts is not refused by the recorder for a file-only reason: suite and
+descriptor schema, profiles, engines and vendor arms, `{vendor}` in `measured.build_argv`,
+external collectors, feature names, populations, regimes, shapes, dtypes, orders, thread
+budgets against the profile, `verify` grids/arm paths, and the campaign paths that must exist.
 
 ## Recording a run
 

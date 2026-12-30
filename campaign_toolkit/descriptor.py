@@ -385,9 +385,14 @@ class Descriptor:
         return self.report[name]
 
 
-def load_descriptor(root) -> Descriptor:
+def load_descriptor(root, descriptor_file=None) -> Descriptor:
     root = pathlib.Path(root).resolve()
-    path = descriptor_path(root)
+    if descriptor_file is not None:
+        named = pathlib.Path(descriptor_file)
+        path = named if named.is_absolute() else root / named
+        path = path.resolve()
+    else:
+        path = descriptor_path(root)
     if not path.exists():
         raise DescriptorError(f"ERROR: {path} not found; a campaign needs its descriptor")
     try:
@@ -408,9 +413,9 @@ def load_descriptor(root) -> Descriptor:
     return Descriptor(root, data, path)
 
 
-def set_root(root) -> Descriptor:
+def set_root(root, descriptor_file=None) -> Descriptor:
     global _current
-    _current = load_descriptor(root)
+    _current = load_descriptor(root, descriptor_file=descriptor_file)
     return _current
 
 
