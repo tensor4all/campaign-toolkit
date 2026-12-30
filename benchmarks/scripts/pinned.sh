@@ -65,6 +65,8 @@ check() (
         exec {PINNED_BOUNDARY_FD}>&-
         unset PINNED_BOUNDARY_FD
     fi
+    # idle_cpus names a process by pid and comm only; this script adds no user,
+    # command line or path, so the .guard file records the same redacted output.
     python3 "$here/idle_cpus.py" check "$cpus" ${profile:+--profile "$profile"} \
         --own "$$" --own "$PPID" --seconds "$seconds" --max-busy "$max_busy" 2>&1
 )
