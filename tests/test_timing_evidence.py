@@ -3,7 +3,10 @@ import csv
 import json
 import pathlib
 import shutil
+import statistics
 import subprocess
+import io
+import contextlib
 import tempfile
 import unittest
 
@@ -292,10 +295,306 @@ class TimingEvidenceTest(unittest.TestCase):
         manifest['result_files'] = self.manifest['result_files'][:2]
         self.validate(manifest)
 
-    def test_legacy_revision_comparison_refuses_v2(self):
-        (self.root / 'run.yaml').write_text(yaml.safe_dump(self.manifest))
-        with self.assertRaisesRegex(SystemExit, 'not yet supported'):
-            compare_runs.read(self.root)
+    def _compare_fixture(self):
+        fixture = pathlib.Path(__file__).parent / 'fixture'
+        if not (self.root / 'benchmarks').exists():
+            shutil.copytree(fixture / 'benchmarks', self.root / 'benchmarks')
+        descriptor.set_root(self.root)
+
+    def _make_compare_run(self, name, *, version=2, offset=0.0):
+        directory = self.root / name
+        directory.mkdir()
+        manifest = copy.deepcopy(self.manifest)
+        manifest['timing_policy']['version'] = version
+        if version == 1:
+            manifest['timing_policy']['statistic'] = 'best'
+        (directory / 'run.yaml').write_text(yaml.safe_dump(manifest))
+        for filename in self.manifest['verification_files'] + self.manifest['result_files']:
+            rows = self.rows(filename)
+            out = []
+            for row in rows:
+                new = dict(row)
+                if filename.startswith('run') and row['status'] == 'ok':
+                    if version == 2:
+                        values = [v + offset for v in json.loads(row['samples_ms'])]
+                        median = statistics.median(values)
+                        new.update(samples_ms=json.dumps(values), total_ms=str(median),
+                                   per_item_us=str(median * 1000))
+                    else:
+                        new['total_ms'] = str(float(row['total_ms']) + offset)
+                out.append(new)
+            with (directory / filename).open('w', newline='') as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(out[0]))
+                writer.writeheader()
+                writer.writerows(out)
+        return directory
+
+    def test_v2_revision_comparison_uses_process_medians_and_variants(self):
+        self._compare_fixture()
+        before = self._make_compare_run('before')
+        after = self._make_compare_run('after', offset=10)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = compare_runs.main([str(before), str(after)], root=self.root)
+        self.assertEqual(rc, 0)
+        text = buffer.getvalue()
+        self.assertIn('## Per cell', text)
+        self.assertIn('## Per family', text)
+        self.assertIn('timing policy: v2', text)
+        # Before process medians are 2, 3, 4 (median 3); after are 12, 13, 14 (median 13).
+        # The v2 ratio is 13/3 = 4.333, not the legacy-minimum 12/2 = 6.
+        self.assertIn('4.333', text)
+        self.assertNotIn('6.000', text)
+        self.assertIn('[block]', text)
+        self.assertIn('[sequence]', text)
+        # The --families / --threads filters still work on the v2 (cell, note) keys.
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = compare_runs.main([str(before), str(after), '--families', 'mul', '--threads', '1'],
+                                   root=self.root)
+        self.assertEqual(rc, 0)
+        self.assertIn('`mul`', buffer.getvalue())
+
+    def test_legacy_v1_revision_comparison_still_works(self):
+        self._compare_fixture()
+        before = self._make_compare_run('v1-before', version=1)
+        after = self._make_compare_run('v1-after', version=1, offset=10)
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = compare_runs.main([str(before), str(after)], root=self.root)
+        self.assertEqual(rc, 0)
+        text = buffer.getvalue()
+        self.assertIn('## Per cell', text)
+        self.assertNotIn('timing policy: v2', text)
+        self.assertIn('6.000', text)
+
+    def _edit_manifest(self, run_dir, update):
+        path = run_dir / 'run.yaml'
+        manifest = yaml.safe_load(path.read_text())
+        update(manifest)
+        path.write_text(yaml.safe_dump(manifest))
+
+    def _compare(self, before, after, *extra):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            rc = compare_runs.main([str(before), str(after), *extra], root=self.root)
+        return rc, buffer.getvalue()
+
+    def _rewrite_rows(self, path, update):
+        with path.open(newline='') as handle:
+            rows = list(csv.DictReader(handle))
+        update(rows)
+        with path.open('w', newline='') as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+    def test_v2_harness_commit_difference_is_allowed_when_protocol_is_measured(self):
+        self._compare_fixture()
+        before = self._make_compare_run('proto-before')
+        after = self._make_compare_run('proto-after', offset=10)
+        campaign_path = self.root / 'benchmarks/campaign.yaml'
+        data = yaml.safe_load(campaign_path.read_text())
+        data['measured']['protocol'] = 'campaign'
+        campaign_path.write_text(yaml.safe_dump(data, sort_keys=False))
+        descriptor.set_root(self.root)
+        self._edit_manifest(after, lambda m: m['harness'].update(commit='different-harness'))
+        with self.assertRaisesRegex(SystemExit, 'different harness revisions'):
+            compare_runs.main([str(before), str(after)], root=self.root)
+        # An absent protocol defaults to `measured`, so the same exemption applies.
+        data['measured'].pop('protocol')
+        campaign_path.write_text(yaml.safe_dump(data, sort_keys=False))
+        descriptor.set_root(self.root)
+        rc, text = self._compare(before, after)
+        self.assertEqual(rc, 0)
+        self.assertIn('## Per cell', text)
+        self.assertIn('harness commits differ', text)
+        self.assertIn('`abc`', text)
+        self.assertIn('`different-harness`', text)
+
+    def test_v2_collector_run_still_refuses_different_harness_commit(self):
+        self._compare_fixture()
+        before = self._make_compare_run('col-before')
+        after = self._make_compare_run('col-after', offset=10)
+        collector = {'name': 'torch', 'command': ['python3', 'scripts/benchmark_torch.py']}
+        for run in (before, after):
+            self._edit_manifest(run, lambda m: m.update(collector=collector))
+        self._edit_manifest(after, lambda m: m['harness'].update(commit='other'))
+        with self.assertRaisesRegex(SystemExit, 'different harness revisions'):
+            compare_runs.main([str(before), str(after)], root=self.root)
+        self._edit_manifest(after, lambda m: m['harness'].update(commit='abc'))
+        rc, _ = self._compare(before, after)
+        self.assertEqual(rc, 0)
+
+    def test_v2_harness_exemption_refuses_changed_measurement_inputs(self):
+        self._compare_fixture()
+        cases = [
+            ('target_profile', lambda m: m.update(target_profile='other-cpu'),
+             'different target profiles'),
+            ('harness-env', lambda m: m.update(harness_env={'A': '2'}), 'different harness_env'),
+            ('cpu-sets', lambda m: m['threads'].update(cpu_sets={'1': '1', '4': '0-3'}),
+             'different threads.cpu_sets'),
+            ('vendor-build-env', lambda m: m['vendor'].update(build_env='X=2'),
+             'different vendor.build_env'),
+            ('library-features', lambda m: m['library'].update(features=['b']),
+             'different library.features'),
+        ]
+        for name, change, message in cases:
+            with self.subTest(name=name):
+                before = self._make_compare_run(f'{name}-before')
+                after = self._make_compare_run(f'{name}-after', offset=10)
+                for run in (before, after):
+                    self._edit_manifest(run, lambda m: m.update(
+                        target_profile='fixture-cpu',
+                        harness_env={'A': '1'},
+                        threads={'counts': [1, 4], 'cpu_sets': {'1': '0', '4': '0-3'}},
+                        vendor={'name': 'openblas', 'build_env': 'X=1'},
+                        library={**m['library'], 'features': ['a']}))
+                self._edit_manifest(after, lambda m: m['harness'].update(commit='new'))
+                self._edit_manifest(after, change)
+                with self.assertRaisesRegex(SystemExit, message):
+                    compare_runs.main([str(before), str(after)], root=self.root)
+
+    def test_v2_harness_exemption_prints_host_and_suite_changes_without_refusing(self):
+        self._compare_fixture()
+        before = self._make_compare_run('allow-before')
+        after = self._make_compare_run('allow-after', offset=10)
+        for run in (before, after):
+            self._edit_manifest(run, lambda m: m.update(
+                target_profile='fixture-cpu', harness_env={'A': '1'},
+                threads={'counts': [1], 'cpu_sets': {'1': '0'}},
+                vendor={'name': 'openblas', 'build_env': 'X=1'},
+                library={**m['library'], 'features': ['a']},
+                toolkit={'commit': 'tool-old'}, build={'toolchain': {'rustc': 'rustc 1.85'}},
+                host={'hostname': 'host-a'}, suite_sha256='s-old'))
+
+        def change(manifest):
+            manifest['harness']['commit'] = 'new-harness'
+            manifest['host'] = {'hostname': 'host-b'}
+            manifest['suite_sha256'] = 's-new'
+            manifest['toolkit']['commit'] = 'tool-new'
+            manifest['build']['toolchain']['rustc'] = 'rustc 1.86'
+
+        self._edit_manifest(after, change)
+        rc, text = self._compare(before, after)
+        self.assertEqual(rc, 0)
+        self.assertIn('harness commits differ', text)
+        self.assertIn('`abc`', text)
+        self.assertIn('`new-harness`', text)
+        self.assertIn('library commit: same on both sides', text)
+        self.assertIn('suite_sha256 differs', text)
+        self.assertIn('`s-old`', text)
+        self.assertIn('`s-new`', text)
+        self.assertIn('toolkit commit differs', text)
+        self.assertIn('`tool-old`', text)
+        self.assertIn('`tool-new`', text)
+        self.assertIn('rustc differs', text)
+        self.assertIn('rustc 1.85', text)
+        self.assertIn('rustc 1.86', text)
+        self.assertIn('## Per cell', text)
+
+    def test_v1_still_refuses_harness_difference_under_measured_protocol(self):
+        self._compare_fixture()
+        campaign_path = self.root / 'benchmarks/campaign.yaml'
+        data = yaml.safe_load(campaign_path.read_text())
+        data['measured']['protocol'] = 'measured'
+        campaign_path.write_text(yaml.safe_dump(data, sort_keys=False))
+        descriptor.set_root(self.root)
+        before = self._make_compare_run('v1-proto-before', version=1)
+        after = self._make_compare_run('v1-proto-after', version=1, offset=10)
+        self._edit_manifest(after, lambda m: m['harness'].update(commit='other'))
+        with self.assertRaisesRegex(SystemExit, 'different harness revisions'):
+            compare_runs.main([str(before), str(after)], root=self.root)
+
+    def test_v2_comparison_splits_order_when_case_axes_omits_it(self):
+        self._compare_fixture()
+        before = self._make_compare_run('order-before')
+        after = self._make_compare_run('order-after', offset=10)
+        for run in (before, after):
+            for name in self.manifest['result_files']:
+                def add_other_order(rows):
+                    extra = []
+                    for row in rows:
+                        other = dict(row)
+                        other['order'] = 'f'
+                        if other['status'] == 'ok' and other.get('samples_ms'):
+                            values = [v + 20 for v in json.loads(other['samples_ms'])]
+                            other['samples_ms'] = json.dumps(values)
+                            other['total_ms'] = str(statistics.median(values))
+                            other['per_item_us'] = str(statistics.median(values) * 1000)
+                        extra.append(other)
+                    rows.extend(extra)
+                self._rewrite_rows(run / name, add_other_order)
+        rc, text = self._compare(before, after)
+        self.assertEqual(rc, 0)
+        self.assertEqual(text.count('[c order]'), 6)
+        self.assertEqual(text.count('[f order]'), 6)
+
+    def test_v2_zero_samples_are_refused_instead_of_dividing_by_zero(self):
+        self._compare_fixture()
+        before = self._make_compare_run('zero-before')
+        after = self._make_compare_run('zero-after', offset=10)
+
+        def zero_first(rows):
+            rows[0]['samples_ms'] = json.dumps([0, 0])
+            rows[0]['total_ms'] = '0'
+            rows[0]['per_item_us'] = '0'
+
+        self._rewrite_rows(before / self.manifest['result_files'][0], zero_first)
+        with self.assertRaisesRegex(SystemExit, 'non-positive timing value'):
+            compare_runs.main([str(before), str(after)], root=self.root)
+
+    def test_non_mapping_vendor_is_refused_cleanly(self):
+        self._compare_fixture()
+        before = self._make_compare_run('vendor-before')
+        after = self._make_compare_run('vendor-after', offset=10)
+        self._edit_manifest(after, lambda m: m.update(vendor='openblas'))
+        with self.assertRaisesRegex(SystemExit, 'manifest vendor is not a mapping'):
+            compare_runs.main([str(before), str(after)], root=self.root)
+
+    def test_mixed_timing_policy_versions_are_refused_clearly(self):
+        self._compare_fixture()
+        before = self._make_compare_run('v2-before')
+        after = self._make_compare_run('v1-after', version=1)
+        with self.assertRaisesRegex(SystemExit, 'different timing policies'):
+            compare_runs.main([str(before), str(after)], root=self.root)
+
+    def test_malformed_manifest_is_refused(self):
+        self._compare_fixture()
+        cases = {
+            'not-a-mapping': ('- not a mapping\n', 'manifest is not a mapping'),
+            'no-policy': ('result_files: [run0-small-1t.csv]\n',
+                          'missing or malformed timing_policy'),
+            'bad-version': ('timing_policy: {version: 9}\nresult_files: [run0-small-1t.csv]\n',
+                            'unsupported or missing timing_policy.version'),
+            'missing-version': ('timing_policy: {}\nresult_files: [run0-small-1t.csv]\n',
+                                'unsupported or missing timing_policy.version'),
+            'no-result-files': ('timing_policy: {version: 2, repetitions: 2}\n',
+                                'names no result files'),
+            'bad-result-files': ('timing_policy: {version: 2, repetitions: 2}\n'
+                                 'result_files: [1]\n', 'result_files must be filenames'),
+            'bad-repetitions': ('timing_policy: {version: 2, repetitions: 0}\n'
+                                'result_files: [run0-small-1t.csv]\n',
+                                'positive integer repetitions'),
+        }
+        for name, (text, message) in cases.items():
+            with self.subTest(name=name):
+                directory = self.root / name
+                directory.mkdir()
+                (directory / 'run.yaml').write_text(text)
+                if name == 'bad-repetitions':
+                    shutil.copy(self.root / 'run0-small-1t.csv',
+                                directory / 'run0-small-1t.csv')
+                with self.assertRaisesRegex(SystemExit, message):
+                    compare_runs.read(directory)
+
+    def test_v2_bad_samples_ms_is_refused_with_the_cell(self):
+        self._compare_fixture()
+        before = self._make_compare_run('samples-before')
+        self._rewrite_rows(before / self.manifest['result_files'][0],
+                           lambda rows: rows[0].update(samples_ms='[1]'))
+        with self.assertRaisesRegex(SystemExit, 'missing raw samples or repetition count mismatch'):
+            compare_runs.read(before)
 
     def test_missing_repeat_and_missing_cell_are_rejected(self):
         manifest = copy.deepcopy(self.manifest)
