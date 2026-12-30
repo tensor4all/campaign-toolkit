@@ -145,6 +145,7 @@ class JobSpec:
     link_preflight_config: str | None = None
     arms: tuple[str, ...] = ()
     vendor: str | None = None
+    external_provider_json: str | None = None
     require_link_preflight: bool = False
     time: str = DEFAULT_TIME
     partition: str | None = None
@@ -418,7 +419,7 @@ current_host = {
 }
 toolkit_commit = git(req.get("toolkit_root"))
 records = []
-paths = record_paths()
+paths = [] if req.get("declarations_only") else record_paths()
 for path in paths:
     entry = {"path": path}
     try:
@@ -461,45 +462,80 @@ def declared_for(suite_id):
     engines = run.get("engines") or []
     engine_map = desc.get("engines") or {}
     vendor_providers = set(desc.get("vendor_providers") or [])
-    collectors = set(desc.get("external_collectors") or [])
+    raw_collectors = desc.get("external_collectors") or {}
+    collectors = set(raw_collectors) if isinstance(raw_collectors, dict) else set(raw_collectors)
     arms = []
+    arm_kinds = {}
     for engine in engines:
         provider = engine_map.get(engine, engine)
-        if (provider in vendor_providers or provider in collectors) and provider not in arms:
-            arms.append(provider)
+        if provider in vendor_providers or provider in collectors:
+            if provider not in arms:
+                arms.append(provider)
+            arm_kinds[provider] = "collector" if provider in collectors else "vendor"
     profile = req.get("profile")
-    profile_threads = run.get("profile_threads")
-    threads = None
-    if isinstance(profile_threads, dict) and profile in profile_threads:
-        threads = [int(t) for t in profile_threads[profile]]
-    elif isinstance(run.get("threads"), list):
-        threads = [int(t) for t in run["threads"]]
-    extra = set()
-    for pop in run.get("populations") or []:
-        if not isinstance(pop, dict) or not isinstance(pop.get("threads"), list):
-            continue
-        if pop.get("profiles") is not None and profile not in pop.get("profiles"):
-            continue
-        extra.update(int(t) for t in pop["threads"])
-    if threads is None:
-        return {"arms": arms}
-    if extra:
-        threads = sorted(set(threads) | extra)
-    return {"arms": arms, "threads": sorted(set(threads))}
+    family_groups = suite.get("family_groups")
+    populations = run.get("populations") or []
+
+    def base_threads():
+        profile_threads = run.get("profile_threads")
+        if isinstance(profile_threads, dict) and profile in profile_threads:
+            return [int(t) for t in profile_threads[profile]]
+        if isinstance(run.get("threads"), list):
+            return [int(t) for t in run["threads"]]
+        return None
+
+    def has_scope():
+        return any(isinstance(pop, dict) and (pop.get("profiles") is not None
+                                              or pop.get("threads") is not None)
+                   for pop in populations)
+
+    def threads_for(arm):
+        base = base_threads()
+        if base is None or "family_groups" not in suite or not has_scope():
+            return base
+        only = None
+        if arm:
+            vendor_families = run.get("vendor_families") or {}
+            collector_families = run.get("collector_families") or {}
+            only = vendor_families.get(arm) or collector_families.get(arm)
+        extra = set()
+        for pop in populations:
+            if not isinstance(pop, dict):
+                continue
+            if profile is not None and pop.get("profiles") is not None and profile not in pop.get("profiles"):
+                continue
+            if only is not None:
+                families = [f for group in (pop.get("groups") or [])
+                            for f in ((family_groups or {}).get(group) or [])]
+                if not [f for f in families if f in only]:
+                    continue
+            pop_threads = pop.get("threads")
+            if isinstance(pop_threads, list) and pop_threads:
+                extra.update(int(t) for t in pop_threads)
+            else:
+                extra.update(base)
+        if extra - set(base):
+            return sorted(set(base) | extra)
+        return base
+
+    threads = threads_for(None)
+    arm_threads = {arm: threads_for(arm) for arm in arms}
+    out = {"arms": arms, "arm_kinds": arm_kinds, "arm_threads": arm_threads}
+    if threads is not None:
+        out["threads"] = sorted(set(threads))
+    return out
 
 out = {"records": records,
        "declared": {sid: declared_for(sid) for sid in (req.get("suites") or [])}}
-if req.get("record_path") and not records:
+if req.get("record_path") and not records and not req.get("declarations_only"):
     out["error"] = f"no rehearsal record at {req.get('record_path')}"
 print(json.dumps(out))
 """
 
 
-def check_rehearsal(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner) -> dict[str, Any]:
-    """Require a passed rehearsal record matching the target host and this job."""
-    reason = (spec.rehearsal_override or "").strip()
-    if spec.rehearsal_override is not None and not reason:
-        raise SubmitError("a rehearsal override requires a written reason", exit_code=2)
+def _remote_rehearsal_call(
+    spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner, declarations_only: bool = False,
+) -> tuple[dict[str, Any], str]:
     entries = {entry.role: entry.path for entry in resolved["entries"]}
     campaign_root = resolved.get("campaign_root") or resolved.get("workdir") or entries.get("workdir")
     if not campaign_root:
@@ -521,6 +557,8 @@ def check_rehearsal(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runn
         "library_dir": resolved.get("library_dir"),
         "upstream_dir": resolved.get("upstream_dir"),
     }
+    if declarations_only:
+        request["declarations_only"] = True
     encoded = base64.b64encode(json.dumps(request).encode("utf-8")).decode("ascii")
     argv = [entries.get("python", spec.python), "-c", _REMOTE_REHEARSAL_SCRIPT, encoded]
     result = ssh_runner(_remote_shell_cmd(spec, shlex.join(argv)))
@@ -533,6 +571,27 @@ def check_rehearsal(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runn
             f"cannot read the rehearsal record under {campaign_root} on "
             f"{spec.host or 'local host'}: {exc}"
         ) from exc
+    return remote, campaign_root
+
+
+def rehearsal_declarations(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner) -> dict[str, Any]:
+    """The target campaign's declared arms and thread rows for the requested suites."""
+    remote, campaign_root = _remote_rehearsal_call(
+        spec, resolved, ssh_runner=ssh_runner, declarations_only=True)
+    declared = remote.get("declared")
+    if not isinstance(declared, dict):
+        raise SubmitError(
+            f"cannot read the suite declarations under {campaign_root} on {spec.host or 'local host'}"
+        )
+    return declared
+
+
+def check_rehearsal(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runner) -> dict[str, Any]:
+    """Require a passed rehearsal record matching the target host and this job."""
+    reason = (spec.rehearsal_override or "").strip()
+    if spec.rehearsal_override is not None and not reason:
+        raise SubmitError("a rehearsal override requires a written reason", exit_code=2)
+    remote, campaign_root = _remote_rehearsal_call(spec, resolved, ssh_runner=ssh_runner)
     try:
         from . import run_state
         local_commit = run_state.toolkit_commit()
@@ -1953,21 +2012,41 @@ def format_dry_run_report(
     return "\n".join(lines)
 
 
-def _rehearsal_job_specs(spec: JobSpec) -> list[JobSpec]:
+def _rehearsal_job_specs(spec: JobSpec, declared: dict[str, Any] | None = None) -> list[JobSpec]:
     """One short `record_run --rehearse-only` job per requested suite and arm."""
     if not spec.profile or not spec.suites:
         raise SubmitError("--rehearsal-job requires --profile and --suite", exit_code=2)
-    arms = list(dict.fromkeys([
+    declared = declared if isinstance(declared, dict) else {}
+    named_arms = list(dict.fromkeys([
         *spec.arms,
         *([spec.vendor] if spec.vendor else []),
-    ])) or [None]
+    ]))
     specs = []
     suites = list(dict.fromkeys(spec.suites))
     for suite in suites:
+        info = declared.get(suite) if isinstance(declared.get(suite), dict) else {}
+        if named_arms:
+            arms = named_arms
+        elif "arms" in info:
+            declared_arms = info.get("arms")
+            arms = list(declared_arms) if isinstance(declared_arms, list) and declared_arms else [None]
+        else:
+            raise SubmitError(
+                f"--rehearsal-job cannot read the suite declaration for {suite!r}; "
+                "name the arm with --arm or fix the suite on the target host", exit_code=1)
+        arm_kinds = info.get("arm_kinds") if isinstance(info.get("arm_kinds"), dict) else {}
         for arm in arms:
             argv = [spec.profile, suite]
             if arm:
-                argv += ["--vendor", arm]
+                if arm_kinds.get(arm) == "collector":
+                    if not spec.external_provider_json:
+                        raise SubmitError(
+                            f"--rehearsal-job cannot rehearse collector arm {arm!r} without "
+                            "--external-provider-json (the recorder needs the collector's provider identity)",
+                            exit_code=2)
+                    argv += ["--collector", arm, "--external-provider-json", spec.external_provider_json]
+                else:
+                    argv += ["--vendor", arm]
             wrap = "exec " + shlex.join([spec.python, "-m", "campaign_toolkit.record_run", *argv,
                                          "--rehearse-only"])
             name = spec.job_name or ""
@@ -1992,6 +2071,7 @@ def run_submit(
     sbatch_runner: Runner = default_runner,
     wait: bool = False,
     require_rehearsal: bool = True,
+    check_rehearsal_head: bool = False,
 ) -> dict[str, Any]:
     """Run the mandatory target-host dry-run preflight, and submit only when ``submit=True``.
 
@@ -2024,7 +2104,7 @@ def run_submit(
     )
     saved_details: dict[str, Any] = {}
     saved_lines = check_saved_runs(spec, resolved, ssh_runner=ssh_runner, details=saved_details)
-    if spec.rehearsal_job and spec.rev:
+    if spec.rev and (spec.rehearsal_job or check_rehearsal_head):
         head = saved_details.get("head")
         if not head:
             raise SubmitError(
@@ -2045,9 +2125,11 @@ def run_submit(
     link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
     pending_rehearsal_line = None
     if spec.rehearsal_job:
+        rehearsal_specs = _rehearsal_job_specs(
+            spec, rehearsal_declarations(spec, resolved, ssh_runner=ssh_runner))
         if is_submit:
             rehearsal_ids = []
-            for rehearsal_spec in _rehearsal_job_specs(spec):
+            for rehearsal_spec in rehearsal_specs:
                 submitted = run_submit(
                     rehearsal_spec, submit=True, ssh_runner=ssh_runner, sbatch_runner=sbatch_runner,
                     wait=False, require_rehearsal=False,
@@ -2241,6 +2323,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="link-preflight arm to check (repeatable)")
     ap.add_argument("--vendor", default=None,
                     help="vendor arm (e.g. mkl, aocl) used to select link-preflight arm")
+    ap.add_argument("--external-provider-json", default=None, metavar="PATH",
+                    help="target-host JSON list of external provider identities for collector arms")
     ap.add_argument("--require-link-preflight", action="store_true",
                     help="fail dry-run if no link-preflight.yaml is found on the target host")
     ap.add_argument("-t", "--time", default=None,
@@ -2394,6 +2478,7 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         link_preflight_config=pick(args.link_preflight_config, "link_preflight_config"),
         arms=tuple(arms),
         vendor=pick(args.vendor, "vendor"),
+        external_provider_json=pick(args.external_provider_json, "external_provider_json"),
         require_link_preflight=bool(args.require_link_preflight or cfg.get("require_link_preflight", False)),
         time=str(pick(args.time, "time", DEFAULT_TIME)),
         partition=pick(args.partition, "partition"),

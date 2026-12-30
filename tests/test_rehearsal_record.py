@@ -1,11 +1,15 @@
 """A passed rehearsal is recorded and required before submission (#214 part 2)."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
 import os
 import pathlib
+import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -176,6 +180,48 @@ class RehearsalRecordSubmitTest(unittest.TestCase):
         for job_id in ("101", "102", "103", "104"):
             self.assertIn(job_id, real_call)
         self.assertIn("--kill-on-invalid-dep=yes", real_call)
+
+    def test_rehearsal_job_resolves_unnamed_arms_and_uses_collector_flags(self):
+        args = test_submit.base_cli_args("--rehearsal-job")
+        del args[args.index("--arm"):args.index("--arm") + 2]
+        declared = {"fixture-kernels": {
+            "arms": ["openblas", "torch"],
+            "arm_kinds": {"openblas": "vendor", "torch": "collector"},
+            "threads": [1, 4],
+        }}
+        fake = test_submit.FakeCluster(rehearsal_declared=declared)
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--submit", *args],
+            ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner,
+            stdout=out, stderr=err,
+        )
+        self.assertEqual(code, 2, out.getvalue() + err.getvalue())
+        self.assertIn("--external-provider-json", err.getvalue())
+        self.assertEqual(fake.sbatch_calls, [])
+
+        ids = iter(str(100 + i) for i in range(1, 10))
+        calls = []
+
+        def sbatch(cmd):
+            calls.append(cmd)
+            return submit.CommandResult(0, next(ids) + "\n", "")
+
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--submit", *args, "--external-provider-json", "/target/providers.json"],
+            ssh_runner=fake.ssh_runner, sbatch_runner=sbatch,
+            stdout=out, stderr=err,
+        )
+        self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(len(calls), 3)
+        rehearsal_texts = [" ".join(call) for call in calls[:2]]
+        self.assertTrue(any("--vendor openblas --rehearse-only" in text for text in rehearsal_texts),
+                        rehearsal_texts)
+        self.assertTrue(any(
+            "--collector torch --external-provider-json /target/providers.json --rehearse-only" in text
+            for text in rehearsal_texts), rehearsal_texts)
+        self.assertIn("afterok:101:102", " ".join(calls[2]))
 
     def test_rehearsal_job_refuses_a_revision_that_is_not_the_checkout_head(self):
         fake = test_submit.FakeCluster(saved_runs={"states": [], "runs": [], "head": "b" * 40})
@@ -424,6 +470,104 @@ class RehearsalCoverageTest(unittest.TestCase):
             rehearsal.record_passed(root, narrow)
             record = json.loads(path.read_text())
             self.assertEqual(record["threads"], [1, 2])
+
+    def test_newest_recorded_at_wins_even_when_an_older_timestamp_is_longer(self):
+        older = _entry()
+        older["path"] = "/old.json"
+        older["record"]["recorded_at"] = "2026-12-29T00:00:00.000000+00:00"
+        newer = _entry()
+        newer["path"] = "/new.json"
+        newer["record"]["recorded_at"] = "2026-12-30T00:00:00+00:00"
+        verdict = rehearsal.evaluate(self.spec(), _remote(older, newer))
+        self.assertTrue(verdict["ok"], verdict["diffs"])
+        self.assertEqual(verdict["record_path"], "/new.json")
+        self.assertEqual(verdict["recorded_at"], "2026-12-30T00:00:00+00:00")
+
+    def test_remote_declarations_use_per_arm_thread_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "benchmarks" / "suites").mkdir(parents=True)
+            (root / "benchmarks" / "campaign.yaml").write_text(yaml.safe_dump({
+                "measured": {"protocol": "campaign"},
+                "engines": {"algo": "algo", "blas-openblas": "openblas", "torch": "torch"},
+                "vendor_providers": ["openblas"],
+                "external_providers": ["torch"],
+                "external_collectors": {"torch": {"command": ["{python}", "scripts/torch.py"]}},
+            }))
+            (root / "benchmarks" / "suites" / "narrow.yaml").write_text(yaml.safe_dump({
+                "schema_version": 1,
+                "id": "narrow",
+                "family_groups": {"core": ["mul"], "extra": ["solve"]},
+                "runs": [{
+                    "threads": [1],
+                    "engines": ["algo", "blas-openblas", "torch"],
+                    "vendor_families": {"openblas": ["mul"]},
+                    "populations": [
+                        {"regime": "small", "groups": ["core"], "n": ["4"], "batch": [1],
+                         "threads": [1]},
+                        {"regime": "wide", "groups": ["extra"], "n": ["4"], "batch": [1],
+                         "threads": [1, 2]},
+                    ],
+                }],
+            }))
+            revision = "a" * 40
+            toolkit_root = pathlib.Path(__file__).resolve().parent.parent
+            for arm, threads in (("openblas", [1]), ("torch", [1, 2])):
+                rehearsal.make_record(
+                    root, profile="p", suite_id="narrow", arm=arm, threads=threads,
+                    revisions={"library": revision}, toolkit_commit=run_state.toolkit_commit())
+            request = {
+                "campaign_root": str(root),
+                "profile": "p",
+                "suites": ["narrow"],
+                "arms": [],
+                "threads": [],
+                "rev": revision,
+                "toolkit_root": str(toolkit_root),
+            }
+            encoded = base64.b64encode(json.dumps(request).encode()).decode()
+            done = subprocess.run(
+                [sys.executable, "-c", submit._REMOTE_REHEARSAL_SCRIPT, encoded],
+                capture_output=True, text=True, check=True)
+            remote = json.loads(done.stdout)
+            declared = remote["declared"]["narrow"]
+            self.assertEqual(declared["arms"], ["openblas", "torch"])
+            self.assertEqual(declared["arm_kinds"], {"openblas": "vendor", "torch": "collector"})
+            self.assertEqual(declared["arm_threads"], {"openblas": [1], "torch": [1, 2]})
+            spec = self.spec(profile="p", suites=("narrow",), arms=(), threads=())
+            verdict = rehearsal.evaluate(spec, remote)
+            self.assertTrue(verdict["ok"], verdict["diffs"])
+
+    def test_rehearsal_job_refuses_collector_without_external_provider_json(self):
+        declared = {"narrow": {
+            "arms": ["openblas", "torch"],
+            "arm_kinds": {"openblas": "vendor", "torch": "collector"},
+        }}
+        spec = self.spec(suites=("narrow",), arms=(), threads=())
+        with self.assertRaisesRegex(submit.SubmitError, "--external-provider-json"):
+            submit._rehearsal_job_specs(spec, declared)
+        with_json = submit.JobSpec(
+            profile="p", suites=("narrow",), external_provider_json="/target/providers.json")
+        specs = submit._rehearsal_job_specs(with_json, declared)
+        commands = [" ".join(shlex.split(item.wrap)) for item in specs]
+        self.assertTrue(any("--vendor openblas --rehearse-only" in cmd for cmd in commands), commands)
+        self.assertTrue(any(
+            "--collector torch --external-provider-json /target/providers.json --rehearse-only" in cmd
+            for cmd in commands), commands)
+
+    def test_rehearsal_job_resolves_unnamed_arms_from_the_declaration(self):
+        declared = {"narrow": {
+            "arms": ["openblas", "mkl"],
+            "arm_kinds": {"openblas": "vendor", "mkl": "vendor"},
+        }}
+        spec = self.spec(suites=("narrow",), arms=(), threads=())
+        specs = submit._rehearsal_job_specs(spec, declared)
+        commands = [" ".join(shlex.split(item.wrap)) for item in specs]
+        self.assertEqual(len(commands), 2, commands)
+        self.assertTrue(any("--vendor openblas --rehearse-only" in cmd for cmd in commands), commands)
+        self.assertTrue(any("--vendor mkl --rehearse-only" in cmd for cmd in commands), commands)
+        with self.assertRaisesRegex(submit.SubmitError, "cannot read the suite declaration"):
+            submit._rehearsal_job_specs(spec, {})
 
     def test_scripts_snapshot_ignores_python_cache_files(self):
         with tempfile.TemporaryDirectory() as tmp:

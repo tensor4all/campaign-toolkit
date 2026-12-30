@@ -147,7 +147,7 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
             rehearsal_job=False, rehearsal_override=None)
         result = run_submit(rehearsal_job, submit=args.submit, wait=False,
                             ssh_runner=ssh_runner, sbatch_runner=sbatch_runner,
-                            require_rehearsal=False)
+                            require_rehearsal=False, check_rehearsal_head=True)
         print(result["text"], file=out, flush=True)
         if not args.submit:
             return 0

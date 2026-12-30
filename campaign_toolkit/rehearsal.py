@@ -1,9 +1,11 @@
 """Rehearsal records: proof that a suite was rehearsed before it is submitted (#214 part 2).
 
 `record_run --rehearse-only` passes its rehearsal through `run_state.accept_artifacts`; that
-writes a JSON record under `<campaign>/target/rehearsals/<profile>/<suite>/<arm>.json` holding
-the hashes and identities a later `campaign-submit` compares against the target host. The
-comparison lives here so `submit`, `submit_chain` and the tests use one set of rules.
+writes a JSON record under
+`<campaign>/target/rehearsals/<profile>/<suite>/<arm>/<revision>.json` (or `no-revision` when the
+run names none) holding the hashes and identities a later `campaign-submit` compares against the
+target host. The comparison lives here so `submit`, `submit_chain` and the tests use one set of
+rules.
 """
 from __future__ import annotations
 
@@ -424,6 +426,17 @@ def validate_record(record, current, spec, *, local_toolkit_commit=None,
     return diffs
 
 
+def _recorded_at_value(record):
+    text = str((record or {}).get("recorded_at") or "")
+    try:
+        value = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return float("-inf")
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=datetime.timezone.utc)
+    return value.timestamp()
+
+
 def evaluate(spec, remote, *, local_toolkit_commit=None):
     """Find a valid record for every (suite, arm) pair this submission names."""
     entries = list((remote or {}).get("records") or [])
@@ -462,7 +475,9 @@ def evaluate(spec, remote, *, local_toolkit_commit=None):
         if getattr(spec, "threads", ()):
             expected_threads = {int(t) for t in spec.threads}
         else:
-            declared_threads = info.get("threads")
+            by_arm = info.get("arm_threads")
+            declared_threads = (by_arm.get(arm) if isinstance(by_arm, dict) and arm is not None
+                                else info.get("threads"))
             expected_threads = ({int(t) for t in declared_threads}
                                 if isinstance(declared_threads, list) else None)
         candidates = []
@@ -491,7 +506,8 @@ def evaluate(spec, remote, *, local_toolkit_commit=None):
                 diffs.insert(0, f"submission names no --threads and {pair_label} declares no thread rows "
                                 "to resolve them")
             evaluated.append((diffs, entry))
-        evaluated.sort(key=lambda item: (len(item[0]), -len(str((item[1].get("record") or {}).get("recorded_at") or ""))))
+        evaluated.sort(key=lambda item: (
+            len(item[0]), -_recorded_at_value(item[1].get("record"))))
         diffs, chosen = evaluated[0]
         results.append((diffs, chosen, suite, arm))
 

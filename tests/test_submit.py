@@ -165,6 +165,7 @@ class FakeCluster:
         sbatch_stderr: str = "",
         saved_runs: dict | None = None,
         rehearsal_payload: dict | None = None,
+        rehearsal_declared: dict | None = None,
     ):
         self.resolve_payload = resolve_payload if resolve_payload is not None else make_resolve_payload()
         self.missing_paths = set(missing_paths or ())
@@ -183,6 +184,7 @@ class FakeCluster:
         self.sbatch_stderr = sbatch_stderr
         self.saved_runs = saved_runs or {"states": [], "runs": [], "head": None}
         self.rehearsal_payload = rehearsal_payload
+        self.rehearsal_declared = rehearsal_declared
         self.ssh_calls: list[list[str]] = []
         self.test_e_paths: list[str] = []
         self.pinned_script_calls: list[list[str]] = []
@@ -218,14 +220,30 @@ class FakeCluster:
         joined = " ".join(cmd)
         if "ctk-rehearsal" in joined:
             request = _rehearsal_request(cmd) or {}
+            arms = list(request.get("arms") or ())
+            if request.get("vendor") and request["vendor"] not in arms:
+                arms.append(request["vendor"])
+            if not arms:
+                arms = ["mkl"]
+            suites = list(request.get("suites") or ())
+            if request.get("declarations_only"):
+                if self.rehearsal_declared is not None:
+                    declared = self.rehearsal_declared
+                elif self.rehearsal_payload is not None:
+                    declared = self.rehearsal_payload.get("declared") or {}
+                else:
+                    declared = {
+                        suite_id: {
+                            "arms": arms,
+                            "arm_kinds": {arm: "vendor" for arm in arms},
+                            "threads": list(request.get("threads") or (1, 4)),
+                        }
+                        for suite_id in suites
+                    }
+                return submit.CommandResult(
+                    returncode=0, stdout=json.dumps({"records": [], "declared": declared}) + "\n")
             payload = self.rehearsal_payload
             if payload is None:
-                arms = list(request.get("arms") or ())
-                if request.get("vendor") and request["vendor"] not in arms:
-                    arms.append(request["vendor"])
-                if not arms:
-                    arms = ["mkl"]
-                suites = list(request.get("suites") or ())
                 payload = make_rehearsal_payload(
                     profile=request.get("profile") or "evo2-zen5-16c",
                     revision=request.get("rev") or "a" * 40,

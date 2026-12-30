@@ -110,6 +110,18 @@ class SubmitChainTests(unittest.TestCase):
         self.assertIn('--dependency=afterok:101', pilot_call)
         self.assertIn('[pilot] use --pilot-job-id 102', text)
 
+    def test_rehearsal_job_chain_refuses_a_revision_that_is_not_the_checkout_head(self):
+        def saved(spec, resolved, *, ssh_runner, details=None):
+            if details is not None:
+                details["head"] = "b" * 40
+            return []
+
+        with patch.object(submit, 'check_saved_runs', side_effect=saved):
+            rc, text = self.cli('--run-pilot', '--rehearsal-job', '--rev', 'a' * 40)
+        self.assertEqual(rc, 1, text)
+        self.assertIn('cannot rehearse --rev', text)
+        self.assertEqual(self.calls, [])
+
     def test_refuses_another_vendor_and_prints_pilot_command(self):
         self.assertEqual(self.pilot()[0], 0)
         self.config('none')
