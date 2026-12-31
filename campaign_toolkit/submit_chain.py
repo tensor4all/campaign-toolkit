@@ -528,7 +528,8 @@ def _validate_chain_foreign_dependency(spec):
                     "--dependency after:<job id> for a foreign job (with --after-foreign) is allowed",
                     exit_code=2)
     if spec.dependency or spec.after_foreign:
-        validate_dependencies(spec, ())
+        return validate_dependencies(spec, ())
+    return []
 
 
 def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
@@ -547,7 +548,7 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
             exit_code=2,
         )
     validate_caller_sbatch_args(spec)
-    _validate_chain_foreign_dependency(spec)
+    foreign_records = _validate_chain_foreign_dependency(spec)
 
     cfg = _load_before_after(Path(args.chain), data, spec, args)
     # Validate placeholders early before touching any remote host.
@@ -610,7 +611,9 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
             )]
         else:
             rehearsal_specs = _rehearsal_job_specs(
-                base_spec, rehearsal_declarations(base_spec, preflight["resolved"], ssh_runner=ssh_runner))
+                replace(base_spec, python=target_python),
+                rehearsal_declarations(base_spec, preflight["resolved"], ssh_runner=ssh_runner),
+            )
             rehearsal_specs = [replace(item, exclusive=True) for item in rehearsal_specs]
 
     build_wrap = wrap_for("--run-paired-build", build_payload)
@@ -624,7 +627,12 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
     rehearsal_results = []
     rehearsal_ids = []
     for idx, reh_spec in enumerate(rehearsal_specs, 1):
-        reh_dep = spec.dependency if foreign_pending else None
+        reh_dep_parts = []
+        if rehearsal_ids:
+            reh_dep_parts.append(f"afterok:{rehearsal_ids[-1]}")
+        if foreign_pending and spec.dependency:
+            reh_dep_parts.append(spec.dependency)
+        reh_dep = ",".join(reh_dep_parts) or None
         reh_job = replace(
             reh_spec,
             dependency=reh_dep,
@@ -641,7 +649,7 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
             require_rehearsal=False,
             require_binary=False,
             preflight=preflight,
-            known_chain_ids=(),
+            known_chain_ids=tuple(rehearsal_ids),
         )
         if args.submit:
             reh_id = res.get("job_id") or ""
@@ -779,9 +787,8 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
             f"[rehearsal] {len(rehearsal_results)} rehearsal job(s) "
             + ("submitted first" if args.submit else "will be submitted first (--rehearsal-job)")
         )
-    if spec.dependency and spec.after_foreign and spec.foreign_reason:
-        for fid in spec.after_foreign:
-            header_lines.append(f"[foreign] after {fid}: {spec.foreign_reason}")
+    for item in foreign_records:
+        header_lines.append(f"[foreign] after {item['job']}: {item['reason']}")
     # Print target path/protocol/link preflight summary once using the existing formatter.
     pf_summary = format_dry_run_report(
         base_spec,
@@ -1083,16 +1090,25 @@ def _run_paired_build(payload_b64):
         "started_utc": started_utc,
     }
     _write(receipt_path, receipt)
-    proc = subprocess.run(command, env=child_env)
+    try:
+        proc = subprocess.run(command, env=child_env)
+        returncode = proc.returncode
+        error_msg = None
+    except OSError as exc:
+        returncode = 126 if isinstance(exc, PermissionError) else 127
+        error_msg = str(exc)
+        print(f"ERROR: failed to execute {command[0]!r}: {exc}", file=sys.stderr, flush=True)
     elapsed_s = round(time.monotonic() - started, 3)
     receipt.update({
-        "status": "ok" if proc.returncode == 0 else "failed",
-        "returncode": proc.returncode,
+        "status": "ok" if returncode == 0 else "failed",
+        "returncode": returncode,
         "finished_utc": _now_iso(),
         "elapsed_s": elapsed_s,
     })
+    if error_msg is not None:
+        receipt["error"] = error_msg
     _write(receipt_path, receipt)
-    return proc.returncode
+    return returncode
 
 
 def _run_paired_job(payload_b64):
@@ -1179,29 +1195,41 @@ def _run_paired_job(payload_b64):
             )
             pass_started_utc = _now_iso()
             pass_started = time.monotonic()
-            proc = subprocess.run(argv, env=child_env)
+            try:
+                proc = subprocess.run(argv, env=child_env)
+                returncode = proc.returncode
+                error_msg = None
+            except OSError as exc:
+                returncode = 126 if isinstance(exc, PermissionError) else 127
+                error_msg = str(exc)
+                print(f"ERROR: failed to execute {argv[0]!r}: {exc}", file=sys.stderr, flush=True)
             pass_elapsed = round(time.monotonic() - pass_started, 3)
-            receipt["passes"].append({
+            pass_record = {
                 "step": step_name,
                 "seq": seq_index,
                 "side": side,
                 "round": round_no,
                 "rev": rev,
                 "command": argv,
-                "returncode": proc.returncode,
+                "returncode": returncode,
                 "started_utc": pass_started_utc,
                 "finished_utc": _now_iso(),
                 "elapsed_s": pass_elapsed,
-            })
-            if proc.returncode != 0:
+            }
+            if error_msg is not None:
+                pass_record["error"] = error_msg
+            receipt["passes"].append(pass_record)
+            if returncode != 0:
                 receipt.update({
                     "status": "failed",
-                    "returncode": proc.returncode,
+                    "returncode": returncode,
                     "finished_utc": _now_iso(),
                     "elapsed_s": round(time.monotonic() - started, 3),
                 })
+                if error_msg is not None:
+                    receipt["error"] = error_msg
                 _write(receipt_path, receipt)
-                return proc.returncode
+                return returncode
             _write(receipt_path, receipt)
 
     receipt.update({

@@ -592,6 +592,30 @@ class BeforeAfterChainTests(unittest.TestCase):
             self.assertEqual(self.fake_slurm.jobs[jid]["state"], "CANCELLED")
         self.assertEqual(self.fake_slurm.queued(), [])
 
+    def test_missing_build_executable_writes_failed_receipt_and_cancels_cells(self):
+        self._write_chain({
+            "kind": "before_after",
+            "job_name": "missing-exe",
+            "revisions": {"before": BEFORE_REV, "after": AFTER_REV},
+            "rounds": 3,
+            "build": {"command": ["/nonexistent-build-binary-for-test"]},
+            "cell": {"command": ["echo", "{side}"]},
+            "jobs": [1, 8],
+        })
+        rc, out, err = self._cli()
+        self.assertEqual(rc, 0, out + err)
+        self.fake_slurm.drain()
+        build_id, c1, c8 = self.fake_slurm.order
+        self.assertEqual(self.fake_slurm.jobs[build_id]["state"], "FAILED")
+        self.assertEqual(self.fake_slurm.jobs[build_id]["returncode"], 127)
+        self.assertEqual(self.fake_slurm.jobs[c1]["state"], "CANCELLED")
+        self.assertEqual(self.fake_slurm.jobs[c8]["state"], "CANCELLED")
+        self.assertEqual(self.fake_slurm.queued(), [])
+        receipt = json.loads((self.tmp / "target/campaign-submit" / f"paired-build-{build_id}.json").read_text())
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual(receipt["returncode"], 127)
+        self.assertIn("error", receipt)
+
     def test_remote_ssh_route_submits_with_target_python(self):
         self._write_chain({
             "kind": "before_after",
