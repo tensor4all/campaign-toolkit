@@ -386,6 +386,7 @@ class JobSpec:
     remeasure: str | None = None
     cells: tuple[str, ...] = ()
     rev: str | None = None
+    revisions: tuple[tuple[str, str], ...] = ()
     rehearsal_record: str | None = None
     rehearsal_override: str | None = None
     rehearsal_job: bool = False
@@ -623,12 +624,18 @@ if not os.path.isabs(desc_path):
     desc_path = os.path.join(root, desc_path)
 desc_hash = sha(desc_path)
 rev = req.get("rev")
+req_revisions = req.get("revisions")
 cur_rev = {}
-library_rev = rev if rev else git(req.get("library_dir"))
-if library_rev:
-    cur_rev["library"] = library_rev
+if isinstance(req_revisions, dict) and req_revisions:
+    for k, v in req_revisions.items():
+        if isinstance(k, str) and isinstance(v, str) and v:
+            cur_rev[k] = v
+else:
+    library_rev = rev if rev else git(req.get("library_dir"))
+    if library_rev:
+        cur_rev["library"] = library_rev
 upstream_rev = git(req.get("upstream_dir"))
-if upstream_rev:
+if upstream_rev and "upstream" not in cur_rev:
     cur_rev["upstream"] = upstream_rev
 current_host = {
     "hostname": socket.gethostname() or platform.node(),
@@ -774,6 +781,8 @@ def _remote_rehearsal_call(
         "library_dir": resolved.get("library_dir"),
         "upstream_dir": resolved.get("upstream_dir"),
     }
+    if spec.revisions:
+        request["revisions"] = dict(spec.revisions)
     if declarations_only:
         request["declarations_only"] = True
     encoded = base64.b64encode(json.dumps(request).encode("utf-8")).decode("ascii")
@@ -2551,6 +2560,57 @@ def _rehearsal_job_specs(spec: JobSpec, declared: dict[str, Any] | None = None) 
     return specs
 
 
+def preflight_submit(
+    spec: JobSpec,
+    *,
+    is_submit: bool,
+    ssh_runner: Runner = default_runner,
+    require_rehearsal: bool = True,
+    check_rehearsal_head: bool = False,
+    require_binary: bool = True,
+) -> dict[str, Any]:
+    """Run target-host preflight checks once for a job or managed chain."""
+    resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
+    entries: list[ResolvedPath] = resolved["entries"]
+    verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
+    verify_script_directives(spec, resolved, ssh_runner=ssh_runner)
+    protocol_result = verify_boundary_protocol(
+        spec, resolved, ssh_runner=ssh_runner, defer_state=not is_submit,
+    )
+    saved_details: dict[str, Any] = {}
+    saved_lines = check_saved_runs(spec, resolved, ssh_runner=ssh_runner, details=saved_details)
+    if spec.rev and (spec.rehearsal_job or check_rehearsal_head):
+        head = saved_details.get("head")
+        if not head:
+            raise SubmitError(
+                f"--rehearsal-job cannot rehearse --rev {spec.rev}: cannot read HEAD of the target "
+                "library checkout", exit_code=1)
+        if not rehearsal.same_commit(spec.rev, head):
+            raise SubmitError(
+                f"--rehearsal-job cannot rehearse --rev {spec.rev}: the target library checkout is at "
+                f"{head}; record_run rehearses the checkout's HEAD", exit_code=1)
+    rehearsal_result = None
+    if require_rehearsal and not spec.rehearsal_job:
+        rehearsal_result = check_rehearsal(spec, resolved, ssh_runner=ssh_runner)
+        resolved["rehearsal"] = rehearsal_result
+    elif (spec.rehearsal_override or "").strip():
+        resolved["rehearsal"] = {"override_reason": spec.rehearsal_override.strip(),
+                                  "record": None, "record_path": None}
+    if require_binary or any(e.role == "binary" for e in entries) or spec.binary:
+        verify_binary_dependencies(spec, resolved, ssh_runner=ssh_runner)
+    link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
+    return {
+        "resolved": resolved,
+        "entries": entries,
+        "verified": verified,
+        "protocol_result": protocol_result,
+        "saved_details": saved_details,
+        "saved_lines": saved_lines,
+        "rehearsal_result": rehearsal_result,
+        "link_result": link_result,
+    }
+
+
 def run_submit(
     spec: JobSpec,
     *,
@@ -2561,6 +2621,8 @@ def run_submit(
     wait: bool = False,
     require_rehearsal: bool = True,
     check_rehearsal_head: bool = False,
+    require_binary: bool = True,
+    preflight: dict[str, Any] | None = None,
     known_chain_ids: Sequence[str] = (),
     now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
@@ -2589,34 +2651,25 @@ def run_submit(
         raise SubmitError("a rehearsal override requires a written reason", exit_code=2)
 
     # Production submission only proceeds after the full dry-run preflight passes.
-    resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
-    entries: list[ResolvedPath] = resolved["entries"]
-    verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
-    verify_script_directives(spec, resolved, ssh_runner=ssh_runner)
-    protocol_result = verify_boundary_protocol(
-        spec, resolved, ssh_runner=ssh_runner, defer_state=not is_submit,
-    )
-    saved_details: dict[str, Any] = {}
-    saved_lines = check_saved_runs(spec, resolved, ssh_runner=ssh_runner, details=saved_details)
-    if spec.rev and (spec.rehearsal_job or check_rehearsal_head):
-        head = saved_details.get("head")
-        if not head:
-            raise SubmitError(
-                f"--rehearsal-job cannot rehearse --rev {spec.rev}: cannot read HEAD of the target "
-                "library checkout", exit_code=1)
-        if not rehearsal.same_commit(spec.rev, head):
-            raise SubmitError(
-                f"--rehearsal-job cannot rehearse --rev {spec.rev}: the target library checkout is at "
-                f"{head}; record_run rehearses the checkout's HEAD", exit_code=1)
-    rehearsal_result = None
-    if require_rehearsal and not spec.rehearsal_job:
-        rehearsal_result = check_rehearsal(spec, resolved, ssh_runner=ssh_runner)
-        resolved["rehearsal"] = rehearsal_result
-    elif (spec.rehearsal_override or "").strip():
-        resolved["rehearsal"] = {"override_reason": spec.rehearsal_override.strip(),
-                                  "record": None, "record_path": None}
-    verify_binary_dependencies(spec, resolved, ssh_runner=ssh_runner)
-    link_result = run_remote_link_preflight(spec, resolved, ssh_runner=ssh_runner)
+    if preflight is None:
+        pf = preflight_submit(
+            spec,
+            is_submit=is_submit,
+            ssh_runner=ssh_runner,
+            require_rehearsal=require_rehearsal,
+            check_rehearsal_head=check_rehearsal_head,
+            require_binary=require_binary,
+        )
+    else:
+        pf = preflight
+        verify_script_directives(spec, pf["resolved"], ssh_runner=ssh_runner)
+    resolved = pf["resolved"]
+    entries = pf["entries"]
+    verified = pf["verified"]
+    protocol_result = pf["protocol_result"]
+    saved_lines = pf["saved_lines"]
+    rehearsal_result = pf["rehearsal_result"]
+    link_result = pf["link_result"]
     pending_rehearsal_line = None
     if spec.rehearsal_job:
         rehearsal_specs = _rehearsal_job_specs(

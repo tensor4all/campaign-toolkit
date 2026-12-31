@@ -915,6 +915,68 @@ receipt counts as no receipt / no row and does not accumulate toward the
 three-stop. Receipts and stderr are kept in `target/campaign-submit/`.
 Without `--submit`, a managed chain previews its first submission only.
 
+#### Paired before/after chains (`kind: before_after`)
+
+For a paired before/after run (one build job for both revisions, followed by one
+exclusive job per thread count running all cells of that thread count with
+`before` and `after` alternating in mirrored ABBA order), pass a `--chain` file
+with `kind: before_after`:
+
+```yaml
+kind: before_after
+profile: evo2-zen5-16c
+suite: fft-cubes
+revisions:
+  before: 007a9f120b63b2818297a179ea79026d8cded4f6
+  after: 6520d13685561715af6cd42a776a68e33c71f83d
+rounds: 3          # ABBA outer rounds (>= 3)
+time: "00:50:00"   # every job <= 60 minutes (default perf partition)
+build:
+  command: ["bash", "scripts/build_paired.sh", "{before}", "{after}"]
+  time: "00:45:00"
+steps:
+  - name: fft_cubes-4k
+    env: {GLIBC_TUNABLES: null}
+    command: ["{python}", "scripts/run_pass.py", "--suite", "fft_cubes",
+              "--page-mode", "4k", "--threads", "{threads}",
+              "--side", "{side}", "--rev", "{rev}", "--round", "{round}"]
+  - name: fft_cubes-2m
+    env: {GLIBC_TUNABLES: "glibc.malloc.hugetlb=1"}
+    command: ["{python}", "scripts/run_pass.py", "--suite", "fft_cubes",
+              "--page-mode", "2m", "--threads", "{threads}",
+              "--side", "{side}", "--rev", "{rev}", "--round", "{round}"]
+  - name: strided_width-4k
+    threads: [1, 16]
+    command: ["{python}", "scripts/run_pass.py", "--suite", "strided_width",
+              "--page-mode", "4k", "--threads", "{threads}",
+              "--side", "{side}", "--rev", "{rev}", "--round", "{round}"]
+jobs:
+  - threads: 1
+  - threads: 8
+  - threads: 16
+```
+
+```sh
+campaign-submit --local --chain paired.yaml --class A --dry-run
+campaign-submit --local --chain paired.yaml --class A --submit
+```
+
+`before_after` chains work both with `--local` and over `--ssh-route <host>`.
+Before enqueueing anything, `campaign-submit` runs the target-host preflight
+once for the chain (covering all requested thread counts and both `before` and
+`after` revisions against the rehearsal record). Every job gets `--exclusive`,
+its class `--nice` / prefix (`--class A|B|C`), and a walltime `<= 60` minutes.
+The build job runs first; every cell job depends `afterok:<build>` with
+`--kill-on-invalid-dep=yes` (so a failed build cancels every waiting cell
+immediately), and cell jobs depend `afterany` on the preceding cell job. Inside
+each cell job, the toolkit worker runs each matching step in mirrored ABBA order
+(`before r1`, `after r1`, `after r2`, `before r2`, `before r3`, `after r3`, …;
+at least 3 outer rounds), exports `CAMPAIGN_PAIRED_{SIDE,REV,BEFORE,AFTER,ROUND,ROUNDS,SEQ,THREADS,JOB,STEP}`,
+and writes a JSON receipt under `target/campaign-submit/`. Single-step chains
+may use `cell:` in place of `steps:`. An optional `rehearsal:` block lets
+`--rehearsal-job` run a short paired rehearsal as an `afterok` parent of the
+build job.
+
 ### Submission classes
 
 `campaign-submit` and managed chains (`--chain`) require `--class A|B|C`. The class sets the

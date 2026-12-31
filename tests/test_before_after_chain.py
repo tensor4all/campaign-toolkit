@@ -1,0 +1,749 @@
+import contextlib
+import datetime
+import io
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+from campaign_toolkit import rehearsal, run_state, submit, submit_chain
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+BEFORE_REV = "007a9f120b63b2818297a179ea79026d8cded4f6"
+AFTER_REV = "6520d13685561715af6cd42a776a68e33c71f83d"
+OTHER_REV = "1111111111111111111111111111111111111111"
+
+
+class FakeSlurm:
+    """In-memory Slurm queue implementing afterok, afterany, after, and --kill-on-invalid-dep."""
+
+    def __init__(self, *, foreign_states=None):
+        self.next_id = 1000
+        self.jobs = {}
+        self.order = []
+        self.calls = []
+        self.foreign_states = dict(foreign_states or {})
+
+    def _parse_sbatch(self, argv):
+        # Strip leading `env K=V ...` wrapper if present.
+        env_overrides = {}
+        tokens = list(argv)
+        if tokens and tokens[0] == "env":
+            tokens = tokens[1:]
+            while tokens and "=" in tokens[0] and not tokens[0].startswith("-"):
+                k, _, v = tokens.pop(0).partition("=")
+                env_overrides[k] = v
+        assert tokens and tokens[0].endswith("sbatch"), f"unexpected argv: {argv!r}"
+        dep = None
+        kill_invalid = False
+        wrap = None
+        chdir = None
+        for token in tokens[1:]:
+            if token.startswith("--dependency="):
+                dep = token.split("=", 1)[1]
+            elif token == "--kill-on-invalid-dep=yes":
+                kill_invalid = True
+            elif token.startswith("--wrap="):
+                wrap = token.split("=", 1)[1]
+            elif token.startswith("--chdir="):
+                chdir = token.split("=", 1)[1]
+        return env_overrides, dep, kill_invalid, wrap, chdir
+
+    def sbatch(self, argv):
+        self.calls.append(list(argv))
+        env_overrides, dep, kill_invalid, wrap, chdir = self._parse_sbatch(argv)
+        self.next_id += 1
+        job_id = str(self.next_id)
+        self.jobs[job_id] = {
+            "id": job_id,
+            "argv": list(argv),
+            "env": env_overrides,
+            "dependency": dep,
+            "kill_on_invalid_dep": kill_invalid,
+            "wrap": wrap,
+            "chdir": chdir,
+            "state": "PENDING",
+            "returncode": None,
+            "stdout": "",
+            "stderr": "",
+        }
+        self.order.append(job_id)
+        return submit.CommandResult(0, f"{job_id}\n", "")
+
+    def _state_of(self, job_id):
+        if job_id in self.jobs:
+            return self.jobs[job_id]["state"]
+        return self.foreign_states.get(job_id, "PENDING")
+
+    def _dep_status(self, dep):
+        """Return 'ready', 'wait', or 'invalid' for a Slurm dependency expression."""
+        if not dep:
+            return "ready"
+        all_ready = True
+        for clause in dep.split(","):
+            clause = clause.strip()
+            if not clause:
+                continue
+            parts = clause.split(":")
+            kind, targets = parts[0], parts[1:]
+            for target in targets:
+                state = self._state_of(target)
+                if kind == "afterok":
+                    if state in ("FAILED", "CANCELLED"):
+                        return "invalid"
+                    if state != "COMPLETED":
+                        all_ready = False
+                elif kind == "afterany":
+                    if state not in ("COMPLETED", "FAILED", "CANCELLED"):
+                        all_ready = False
+                elif kind == "after":
+                    if state not in ("RUNNING", "COMPLETED", "FAILED", "CANCELLED"):
+                        all_ready = False
+                else:
+                    raise AssertionError(f"unsupported fake slurm dependency kind: {kind!r}")
+        return "ready" if all_ready else "wait"
+
+    def drain(self):
+        """Run eligible jobs and cancel invalid-dependency jobs until quiescent."""
+        while True:
+            progressed = False
+            for job_id in self.order:
+                job = self.jobs[job_id]
+                if job["state"] != "PENDING":
+                    continue
+                status = self._dep_status(job["dependency"])
+                if status == "invalid":
+                    if job["kill_on_invalid_dep"]:
+                        job["state"] = "CANCELLED"
+                        progressed = True
+                    continue
+                if status == "ready":
+                    job["state"] = "RUNNING"
+                    env = dict(os.environ)
+                    env.update(job["env"])
+                    env["SLURM_JOB_ID"] = job_id
+                    existing_pp = env.get("PYTHONPATH")
+                    env["PYTHONPATH"] = os.pathsep.join(
+                        [str(REPO_ROOT), *([existing_pp] if existing_pp else [])]
+                    )
+                    proc = subprocess.run(
+                        ["bash", "-c", job["wrap"]],
+                        cwd=job["chdir"] or None,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    job["returncode"] = proc.returncode
+                    job["stdout"] = proc.stdout
+                    job["stderr"] = proc.stderr
+                    job["state"] = "COMPLETED" if proc.returncode == 0 else "FAILED"
+                    progressed = True
+                    break
+            if not progressed:
+                break
+
+    def queued(self):
+        return [jid for jid in self.order if self.jobs[jid]["state"] in ("PENDING", "RUNNING")]
+
+
+class AbbaSequenceTests(unittest.TestCase):
+    def test_abba_sequence_rounds(self):
+        self.assertEqual(
+            submit_chain.abba_sequence(3),
+            [("before", 1), ("after", 1), ("after", 2), ("before", 2), ("before", 3), ("after", 3)],
+        )
+        self.assertEqual(
+            submit_chain.abba_sequence(4),
+            [
+                ("before", 1), ("after", 1),
+                ("after", 2), ("before", 2),
+                ("before", 3), ("after", 3),
+                ("after", 4), ("before", 4),
+            ],
+        )
+        seq5 = submit_chain.abba_sequence(5)
+        self.assertEqual(len(seq5), 10)
+        self.assertEqual([s for s, _ in seq5].count("before"), 5)
+        self.assertEqual([s for s, _ in seq5].count("after"), 5)
+
+    def test_abba_sequence_rejects_fewer_than_three_rounds(self):
+        for bad in (0, 1, 2, -1, True, False, "3"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    submit_chain.abba_sequence(bad)
+
+
+class BeforeAfterChainTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.tmp = Path(directory)
+        self.enterContext(contextlib.chdir(directory))
+        self.chain_path = self.tmp / "paired.yaml"
+        self.fake_slurm = FakeSlurm()
+        self.enterContext(patch.object(submit, "resolve_target_paths", return_value={
+            "entries": [submit.ResolvedPath("python", sys.executable, "--python")],
+            "workdir": str(self.tmp),
+        }))
+        for name in ("verify_target_paths", "check_saved_runs"):
+            self.enterContext(patch.object(submit, name, return_value=[]))
+        self.enterContext(patch.object(submit, "check_rehearsal", return_value={
+            "ok": True,
+            "record": {"host": {"hostname": "fixture-host"}, "recorded_at": "2026-12-31T00:00:00+00:00"},
+            "record_path": "/fixture/target/rehearsals/p/s/a.json",
+            "diffs": [],
+            "lines": ["[rehearsal] passed on fixture-host at 2026-12-31T00:00:00+00:00"],
+            "override_reason": None,
+        }))
+        self.enterContext(patch.object(submit, "verify_boundary_protocol", return_value={
+            "ok": True, "deferred": False, "path": "benchmarks/scripts/pinned.sh",
+            "found": "b1", "required": "b1",
+        }))
+        self.enterContext(patch.object(submit, "run_remote_link_preflight", return_value={
+            "ran": False, "ok": True, "text": "", "arms": [], "missing_count": 0,
+        }))
+
+    def _write_chain(self, data):
+        self.chain_path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+    def _cli(self, *args, submit_flag=True, cls="A", sbatch_runner=None, ssh_runner=None):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["--local", "--python", sys.executable, "--chain", str(self.chain_path)]
+        if cls is not None:
+            argv += ["--class", cls]
+        if submit_flag:
+            argv.append("--submit")
+        argv.extend(args)
+        rc = submit.main(
+            argv,
+            ssh_runner=ssh_runner or submit.default_runner,
+            sbatch_runner=sbatch_runner or self.fake_slurm.sbatch,
+            stdout=out,
+            stderr=err,
+        )
+        return rc, out.getvalue(), err.getvalue()
+
+    def _fft_like_config(self, *, build_cmd, pass_script, rounds=3, time="00:50:00"):
+        return {
+            "kind": "before_after",
+            "job_name": "fft396",
+            "revisions": {"before": BEFORE_REV, "after": AFTER_REV},
+            "rounds": rounds,
+            "time": time,
+            "nodes": 1,
+            "ntasks": 1,
+            "cpus_per_task": 16,
+            "mem": "29000M",
+            "build": {
+                "command": build_cmd,
+                "time": "00:45:00",
+                "env": {"CARGO_BUILD_JOBS": "8"},
+            },
+            "steps": [
+                {
+                    "name": "fft_cubes-4k",
+                    "env": {"GLIBC_TUNABLES": None},
+                    "command": [
+                        "{python}", str(pass_script),
+                        "--suite", "fft_cubes", "--page-mode", "4k",
+                        "--threads", "{threads}", "--side", "{side}",
+                        "--rev", "{rev}", "--round", "{round}", "--seq", "{seq}",
+                    ],
+                },
+                {
+                    "name": "fft_cubes-2m",
+                    "env": {"GLIBC_TUNABLES": "glibc.malloc.hugetlb=1"},
+                    "command": [
+                        "{python}", str(pass_script),
+                        "--suite", "fft_cubes", "--page-mode", "2m",
+                        "--threads", "{threads}", "--side", "{side}",
+                        "--rev", "{rev}", "--round", "{round}", "--seq", "{seq}",
+                    ],
+                },
+                {
+                    "name": "strided_width-4k",
+                    "threads": [1, 16],
+                    "env": {"GLIBC_TUNABLES": None},
+                    "command": [
+                        "{python}", str(pass_script),
+                        "--suite", "strided_width", "--page-mode", "4k",
+                        "--threads", "{threads}", "--side", "{side}",
+                        "--rev", "{rev}", "--round", "{round}", "--seq", "{seq}",
+                    ],
+                },
+            ],
+            "jobs": [
+                {"threads": 1, "env": {"CPU_SET": "4"}},
+                {"threads": 8, "env": {"CPU_SET": "0-7"}},
+                {"threads": 16, "env": {"CPU_SET": "0-15"}},
+            ],
+        }
+
+    def test_failed_build_cancels_all_waiting_cells_in_fake_slurm(self):
+        cell_marker = self.tmp / "cell-ran.txt"
+        build_script = self.tmp / "fail_build.py"
+        build_script.write_text("import sys; sys.stderr.write('compile error\\n'); sys.exit(1)\n")
+        pass_script = self.tmp / "pass.py"
+        pass_script.write_text(f"import pathlib; pathlib.Path({str(cell_marker)!r}).write_text('ran')\n")
+
+        self._write_chain(self._fft_like_config(
+            build_cmd=["{python}", str(build_script), "{before}", "{after}"],
+            pass_script=pass_script,
+        ))
+        rc, out, err = self._cli()
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(self.fake_slurm.order), 4)
+
+        self.fake_slurm.drain()
+
+        build_id, c1, c8, c16 = self.fake_slurm.order
+        self.assertEqual(self.fake_slurm.jobs[build_id]["state"], "FAILED")
+        for cid in (c1, c8, c16):
+            self.assertEqual(self.fake_slurm.jobs[cid]["state"], "CANCELLED")
+            self.assertTrue(self.fake_slurm.jobs[cid]["kill_on_invalid_dep"])
+        self.assertEqual(self.fake_slurm.queued(), [])
+        self.assertFalse(cell_marker.exists())
+
+        receipt = json.loads((self.tmp / "target/campaign-submit" / f"paired-build-{build_id}.json").read_text())
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual(receipt["returncode"], 1)
+        self.assertEqual(receipt["before"], BEFORE_REV)
+        self.assertEqual(receipt["after"], AFTER_REV)
+
+    def test_full_fft_shape_chain_runs_abba_and_respects_all_slurm_invariants(self):
+        build_log = self.tmp / "build.jsonl"
+        pass_log = self.tmp / "passes.jsonl"
+        build_script = self.tmp / "ok_build.py"
+        build_script.write_text(
+            "import json, os, pathlib, sys\n"
+            f"p = pathlib.Path({str(build_log)!r})\n"
+            "p.write_text(json.dumps({'args': sys.argv[1:], "
+            "'before': os.environ['CAMPAIGN_PAIRED_BEFORE'], "
+            "'after': os.environ['CAMPAIGN_PAIRED_AFTER'], "
+            "'jobs': os.environ['CARGO_BUILD_JOBS'], "
+            "'role': os.environ['CAMPAIGN_PAIRED_ROLE']}) + '\\n')\n"
+        )
+        pass_script = self.tmp / "ok_pass.py"
+        pass_script.write_text(
+            "import argparse, json, os, pathlib\n"
+            "ap = argparse.ArgumentParser()\n"
+            "for k in ('suite', 'page-mode', 'threads', 'side', 'rev', 'round', 'seq'):\n"
+            "    ap.add_argument('--' + k)\n"
+            "ns = ap.parse_args()\n"
+            "rec = {\n"
+            "    'suite': ns.suite, 'page_mode': ns.page_mode, 'threads': int(ns.threads),\n"
+            "    'side': ns.side, 'rev': ns.rev, 'round': int(ns.round), 'seq': int(ns.seq),\n"
+            "    'glibc': os.environ.get('GLIBC_TUNABLES'),\n"
+            "    'cpu_set': os.environ.get('CPU_SET'),\n"
+            "    'job': os.environ.get('CAMPAIGN_PAIRED_JOB'),\n"
+            "    'step': os.environ.get('CAMPAIGN_PAIRED_STEP'),\n"
+            "    'slurm_job_id': os.environ.get('SLURM_JOB_ID'),\n"
+            "    'job_class': os.environ.get('CAMPAIGN_JOB_CLASS'),\n"
+            "}\n"
+            f"with pathlib.Path({str(pass_log)!r}).open('a') as fh:\n"
+            "    fh.write(json.dumps(rec) + '\\n')\n"
+        )
+
+        self._write_chain(self._fft_like_config(
+            build_cmd=["{python}", str(build_script), "{before}", "{after}"],
+            pass_script=pass_script,
+        ))
+        with patch.dict(os.environ, {"GLIBC_TUNABLES": "stale.tunable=1"}):
+            rc, out, err = self._cli()
+            self.assertEqual(rc, 0, out + err)
+            self.fake_slurm.drain()
+
+        self.assertEqual(self.fake_slurm.queued(), [])
+        build_id, c1, c8, c16 = self.fake_slurm.order
+        for jid in self.fake_slurm.order:
+            job = self.fake_slurm.jobs[jid]
+            self.assertEqual(job["state"], "COMPLETED", job["stderr"])
+            self.assertIn("--exclusive", job["argv"])
+            self.assertIn("--parsable", job["argv"])
+            self.assertFalse(any(a.startswith("--partition=") for a in job["argv"]))
+            self.assertIn("--nodes=1", job["argv"])
+            self.assertIn("--cpus-per-task=16", job["argv"])
+            self.assertIn("--mem=29000M", job["argv"])
+
+        # Check class A nice and job names.
+        self.assertIn("--job-name=A-fft396-build", self.fake_slurm.jobs[build_id]["argv"])
+        self.assertIn("--nice=14500", self.fake_slurm.jobs[build_id]["argv"])
+        self.assertIsNone(self.fake_slurm.jobs[build_id]["dependency"])
+
+        self.assertIn("--job-name=A-fft396-1T", self.fake_slurm.jobs[c1]["argv"])
+        self.assertIn("--nice=15000", self.fake_slurm.jobs[c1]["argv"])
+        self.assertEqual(self.fake_slurm.jobs[c1]["dependency"], f"afterok:{build_id}")
+
+        self.assertIn("--job-name=A-fft396-8T", self.fake_slurm.jobs[c8]["argv"])
+        self.assertEqual(self.fake_slurm.jobs[c8]["dependency"], f"afterok:{build_id},afterany:{c1}")
+
+        self.assertIn("--job-name=A-fft396-16T", self.fake_slurm.jobs[c16]["argv"])
+        self.assertEqual(self.fake_slurm.jobs[c16]["dependency"], f"afterok:{build_id},afterany:{c8}")
+
+        # Verify build ran once for both revisions.
+        built = json.loads(build_log.read_text())
+        self.assertEqual(built["args"], [BEFORE_REV, AFTER_REV])
+        self.assertEqual(built["before"], BEFORE_REV)
+        self.assertEqual(built["after"], AFTER_REV)
+        self.assertEqual(built["role"], "build")
+
+        # Verify passes: 1T (3 steps * 6), 8T (2 steps * 6), 16T (3 steps * 6) = 48 passes.
+        rows = [json.loads(line) for line in pass_log.read_text().splitlines()]
+        self.assertEqual(len(rows), 48)
+        expected_abba = [("before", 1), ("after", 1), ("after", 2), ("before", 2), ("before", 3), ("after", 3)]
+        by_group = {}
+        for r in rows:
+            by_group.setdefault((r["threads"], r["step"]), []).append(r)
+        self.assertEqual(
+            set(by_group),
+            {
+                (1, "fft_cubes-4k"), (1, "fft_cubes-2m"), (1, "strided_width-4k"),
+                (8, "fft_cubes-4k"), (8, "fft_cubes-2m"),
+                (16, "fft_cubes-4k"), (16, "fft_cubes-2m"), (16, "strided_width-4k"),
+            },
+        )
+        for (threads, step), items in by_group.items():
+            self.assertEqual([(i["side"], i["round"]) for i in items], expected_abba)
+            for item in items:
+                self.assertEqual(item["rev"], BEFORE_REV if item["side"] == "before" else AFTER_REV)
+                self.assertEqual(item["job_class"], "A")
+                if step.endswith("-2m"):
+                    self.assertEqual(item["glibc"], "glibc.malloc.hugetlb=1")
+                else:
+                    self.assertIsNone(item["glibc"])
+
+        # Verify receipts exist for build and all 3 thread jobs.
+        r1 = json.loads((self.tmp / "target/campaign-submit" / f"paired-1T-{c1}.json").read_text())
+        self.assertEqual(r1["status"], "ok")
+        self.assertEqual(r1["threads"], 1)
+        self.assertEqual(len(r1["passes"]), 18)
+
+    def test_cell_failure_does_not_block_subsequent_thread_cells(self):
+        build_script = self.tmp / "ok_build.py"
+        build_script.write_text("import sys; sys.exit(0)\n")
+        pass_script = self.tmp / "flaky_pass.py"
+        pass_script.write_text(
+            "import os, sys\n"
+            "if os.environ['CAMPAIGN_PAIRED_THREADS'] == '1' and os.environ['CAMPAIGN_PAIRED_SEQ'] == '2':\n"
+            "    sys.exit(42)\n"
+        )
+        self._write_chain(self._fft_like_config(
+            build_cmd=["{python}", str(build_script)],
+            pass_script=pass_script,
+        ))
+        rc, out, err = self._cli()
+        self.assertEqual(rc, 0, out + err)
+        self.fake_slurm.drain()
+
+        build_id, c1, c8, c16 = self.fake_slurm.order
+        self.assertEqual(self.fake_slurm.jobs[build_id]["state"], "COMPLETED")
+        self.assertEqual(self.fake_slurm.jobs[c1]["state"], "FAILED")
+        self.assertEqual(self.fake_slurm.jobs[c1]["returncode"], 42)
+        self.assertEqual(self.fake_slurm.jobs[c8]["state"], "COMPLETED")
+        self.assertEqual(self.fake_slurm.jobs[c16]["state"], "COMPLETED")
+
+        r1 = json.loads((self.tmp / "target/campaign-submit" / f"paired-1T-{c1}.json").read_text())
+        self.assertEqual(r1["status"], "failed")
+        self.assertEqual(len(r1["passes"]), 2)
+
+    def test_dry_run_previews_entire_chain_and_submits_nothing(self):
+        self._write_chain({
+            "kind": "before_after",
+            "job_name": "fft396",
+            "revisions": {"before": BEFORE_REV, "after": AFTER_REV},
+            "rounds": 3,
+            "time": "00:50:00",
+            "build": {"command": ["echo", "build", "{before}", "{after}"], "time": "00:30:00"},
+            "cell": {"command": ["echo", "{side}", "{rev}", "{threads}", "{round}"]},
+            "jobs": [1, 8, 16],
+        })
+        rc, out, err = self._cli(submit_flag=False)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(self.fake_slurm.calls, [])
+        self.assertIn("[chain] build build (00:30:00, --exclusive)", out)
+        self.assertIn("[chain] cell 1/3 1T (1T, ABBA x3", out)
+        self.assertIn("dep afterok:<build>", out)
+        self.assertIn("dep afterok:<build>,afterany:<cell-1>", out)
+        self.assertIn("dep afterok:<build>,afterany:<cell-2>", out)
+        self.assertIn("[dry run] nothing submitted", out)
+
+        rc, out, err = self._cli("--json", submit_flag=False)
+        self.assertEqual(rc, 0, out + err)
+        payload = json.loads(out)
+        self.assertEqual(payload["kind"], "before_after")
+        self.assertTrue(payload["dry_run"])
+        self.assertFalse(payload["submitted"])
+        self.assertEqual(payload["revisions"], {"before": BEFORE_REV, "after": AFTER_REV})
+        self.assertEqual([j["threads"] for j in payload["jobs"]], [1, 8, 16])
+
+    def test_static_policy_rejections(self):
+        base = {
+            "kind": "before_after",
+            "revisions": {"before": BEFORE_REV, "after": AFTER_REV},
+            "rounds": 3,
+            "time": "00:50:00",
+            "build": {"command": ["echo", "build"]},
+            "cell": {"command": ["echo", "{side}"]},
+            "jobs": [1, 8, 16],
+        }
+
+        cases = [
+            ("rounds < 3", {**base, "rounds": 2}, "integer >= 3"),
+            ("rounds bool", {**base, "rounds": True}, "integer >= 3"),
+            ("job rounds < 3", {**base, "jobs": [{"threads": 1, "rounds": 2}]}, "integer >= 3"),
+            ("step rounds < 3", {**base, "cell": {"command": ["echo"], "rounds": 1}}, "integer >= 3"),
+            ("default time > 60m", {**base, "time": "01:01:00"}, "60-minute limit"),
+            ("build time > 60m", {**base, "build": {"command": ["echo"], "time": "01:30:00"}}, "60-minute limit"),
+            ("cell time > 60m", {**base, "jobs": [{"threads": 1, "time": "65"}]}, "60-minute limit"),
+            ("bad before rev", {**base, "revisions": {"before": "main", "after": AFTER_REV}}, "7 to 40 hex"),
+            ("bad after rev", {**base, "revisions": {"before": BEFORE_REV, "after": "HEAD"}}, "7 to 40 hex"),
+            ("duplicate job name", {**base, "jobs": [1, 1]}, "duplicate job name"),
+            ("job matches 0 steps", {
+                **base, "cell": None, "steps": [{"name": "only16", "threads": [16], "command": ["echo"]}],
+                "jobs": [1, 16],
+            }, "no matching steps"),
+            ("unknown placeholder", {**base, "cell": {"command": ["echo", "{bogus}"]}}, "unsupported placeholder"),
+            ("unset vendor placeholder", {**base, "cell": {"command": ["echo", "{vendor}"]}}, "which is not set"),
+            ("unknown top key", {**base, "round": 3}, "unknown top-level key"),
+        ]
+        for label, cfg, expected in cases:
+            with self.subTest(case=label):
+                clean = {k: v for k, v in cfg.items() if v is not None}
+                self._write_chain(clean)
+                rc, out, err = self._cli()
+                self.assertEqual(rc, 2, f"{label}: {out + err}")
+                self.assertIn(expected, out + err)
+                self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_cli_flag_guardrails_and_class_c_and_foreign_dependency(self):
+        self._write_chain({
+            "kind": "before_after",
+            "revisions": {"before": BEFORE_REV, "after": AFTER_REV},
+            "rounds": 3,
+            "time": "00:40:00",
+            "build": {"command": ["echo", "build"], "time": "00:20:00"},
+            "cell": {"command": ["echo", "{side}"]},
+            "jobs": [1, 8],
+        })
+
+        # Missing --class is refused with the class table.
+        rc, out, err = self._cli(cls=None)
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("--class A|B|C is required", err)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+        # --run-pilot / --pilot-job-id / --rev are refused on before_after chains.
+        for bad_args in (("--run-pilot",), ("--pilot-job-id", "123"), ("--rev", AFTER_REV)):
+            rc, out, err = self._cli(*bad_args)
+            self.assertEqual(rc, 2, out + err)
+            self.assertEqual(self.fake_slurm.calls, [])
+
+        # Foreign afterok is refused; foreign after:<id> + --after-foreign + --reason attaches to build only.
+        rc, out, err = self._cli("--dependency", "afterok:99", "--after-foreign", "99", "--reason", "wait")
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("managed chains manage afterok/afterany", err)
+
+        self.fake_slurm = FakeSlurm(foreign_states={"99": "COMPLETED"})
+        daytime = datetime.datetime(2026, 12, 31, 14, 0)
+        with patch.object(submit, "_local_now", return_value=daytime):
+            rc, out, err = self._cli(
+                "--dependency", "after:99", "--after-foreign", "99", "--reason", "finish prior run",
+                cls="C",
+            )
+        self.assertEqual(rc, 0, out + err)
+        build_id, c1, c8 = self.fake_slurm.order
+        self.assertEqual(self.fake_slurm.jobs[build_id]["dependency"], "after:99")
+        self.assertIn("--nice=32000", self.fake_slurm.jobs[build_id]["argv"])
+        self.assertIn("--begin=22:00", self.fake_slurm.jobs[build_id]["argv"])
+        self.assertTrue(any("CAMPAIGN_AFTER_FOREIGN=" in a for a in self.fake_slurm.jobs[build_id]["argv"]))
+
+        self.assertEqual(self.fake_slurm.jobs[c1]["dependency"], f"afterok:{build_id}")
+        self.assertIn("--nice=34000", self.fake_slurm.jobs[c1]["argv"])
+        self.assertFalse(any("CAMPAIGN_AFTER_FOREIGN=" in a for a in self.fake_slurm.jobs[c1]["argv"]))
+        self.assertEqual(self.fake_slurm.jobs[c8]["dependency"], f"afterok:{build_id},afterany:{c1}")
+
+    def test_custom_rehearsal_job_failure_cancels_build_and_all_cells(self):
+        fail_reh = self.tmp / "fail_reh.py"
+        fail_reh.write_text("import sys; sys.exit(1)\n")
+        self._write_chain({
+            "kind": "before_after",
+            "job_name": "fft396",
+            "revisions": {"before": BEFORE_REV, "after": AFTER_REV},
+            "rounds": 3,
+            "rehearsal": {"command": ["{python}", str(fail_reh)], "time": "00:10:00"},
+            "build": {"command": ["echo", "build"]},
+            "cell": {"command": ["echo", "{side}"]},
+            "jobs": [1, 8, 16],
+        })
+        rc, out, err = self._cli("--rehearsal-job")
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(len(self.fake_slurm.order), 5)
+        self.fake_slurm.drain()
+        reh_id, build_id, c1, c8, c16 = self.fake_slurm.order
+        self.assertEqual(self.fake_slurm.jobs[reh_id]["state"], "FAILED")
+        for jid in (build_id, c1, c8, c16):
+            self.assertEqual(self.fake_slurm.jobs[jid]["state"], "CANCELLED")
+        self.assertEqual(self.fake_slurm.queued(), [])
+
+    def test_remote_ssh_route_submits_with_target_python(self):
+        self._write_chain({
+            "kind": "before_after",
+            "job_name": "fft396",
+            "revisions": {"before": BEFORE_REV, "after": AFTER_REV},
+            "rounds": 3,
+            "build": {"command": ["{python}", "scripts/build.py", "{before}", "{after}"]},
+            "cell": {"command": ["{python}", "scripts/run.py", "{side}", "{threads}"]},
+            "jobs": [1, 8],
+        })
+        remote_calls = []
+
+        def fake_remote_sbatch(cmd):
+            remote_calls.append(cmd)
+            return submit.CommandResult(0, f"{500 + len(remote_calls)}\n", "")
+
+        with patch.object(submit, "resolve_target_paths", return_value={
+            "entries": [submit.ResolvedPath("python", "/opt/target/bin/python3", "--python")],
+            "workdir": "/target/work/my-campaign",
+        }):
+            out, err = io.StringIO(), io.StringIO()
+            rc = submit.main(
+                ["--ssh-route", "evo2", "--chain", str(self.chain_path), "--class", "A", "--submit"],
+                sbatch_runner=fake_remote_sbatch, stdout=out, stderr=err,
+            )
+        self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(len(remote_calls), 3)
+        for cmd in remote_calls:
+            self.assertEqual(cmd[0], "ssh")
+            self.assertIn("evo2", cmd)
+            joined = " ".join(cmd)
+            self.assertIn("/opt/target/bin/python3", joined)
+            self.assertIn("--exclusive", joined)
+        self.assertIn("--dependency=afterok:501", " ".join(remote_calls[1]))
+        self.assertIn("--dependency=afterok:501,afterany:502", " ".join(remote_calls[2]))
+
+
+class BeforeAfterRealRehearsalTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(contextlib.chdir(directory))
+        self.root = Path(directory) / "campaign"
+        self.profile = "evo2-zen5-16c"
+        self.suite = "fft-suite"
+        self.arm = "mkl"
+        (self.root / "benchmarks" / "suites").mkdir(parents=True)
+        (self.root / "benchmarks" / "campaign.yaml").write_text(
+            yaml.safe_dump({"measured": {"protocol": "campaign"}})
+        )
+        (self.root / "benchmarks" / "suites" / f"{self.suite}.yaml").write_text(
+            yaml.safe_dump({"schema_version": 1, "id": self.suite})
+        )
+        self.host = {"hostname": socket.gethostname(), "cpu": "Fixture CPU", "profile": self.profile}
+        self.record_path = rehearsal.make_record(
+            self.root,
+            profile=self.profile,
+            suite_id=self.suite,
+            arm=self.arm,
+            threads=[1, 8, 16],
+            revisions={"before": BEFORE_REV, "after": AFTER_REV},
+            toolkit_commit=run_state.toolkit_commit(),
+            host=self.host,
+        )
+        self.chain_path = Path(directory) / "paired.yaml"
+        self.fake_slurm = FakeSlurm()
+        self.enterContext(patch.object(submit, "resolve_target_paths", return_value={
+            "entries": [submit.ResolvedPath("python", sys.executable, "--python")],
+            "workdir": str(self.root),
+            "campaign_root": str(self.root),
+            "toolkit_root": str(REPO_ROOT),
+            "library_dir": None,
+            "upstream_dir": None,
+        }))
+        for name in ("verify_target_paths", "check_saved_runs"):
+            self.enterContext(patch.object(submit, name, return_value=[]))
+        self.enterContext(patch.object(submit, "verify_boundary_protocol", return_value={
+            "ok": True, "deferred": False, "path": "benchmarks/scripts/pinned.sh",
+            "found": "b1", "required": "b1",
+        }))
+        self.enterContext(patch.object(submit, "run_remote_link_preflight", return_value={
+            "ran": False, "ok": True, "text": "", "arms": [], "missing_count": 0,
+        }))
+
+    def _ssh(self, cmd):
+        if "ctk-rehearsal" in " ".join(cmd):
+            done = subprocess.run(cmd, capture_output=True, text=True)
+            return submit.CommandResult(done.returncode, done.stdout, done.stderr)
+        raise AssertionError(f"unexpected ssh call: {cmd!r}")
+
+    def _write_chain(self, *, before=BEFORE_REV, after=AFTER_REV, jobs=(1, 8, 16)):
+        self.chain_path.write_text(yaml.safe_dump({
+            "kind": "before_after",
+            "profile": self.profile,
+            "suite": self.suite,
+            "vendor": self.arm,
+            "revisions": {"before": before, "after": after},
+            "rounds": 3,
+            "build": {"command": ["echo", "build", "{before}", "{after}"]},
+            "cell": {"command": ["echo", "{side}", "{rev}", "{threads}"]},
+            "jobs": list(jobs),
+        }))
+
+    def _cli(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        rc = submit.main(
+            ["--local", "--python", sys.executable, "--chain", str(self.chain_path),
+             "--class", "A", "--submit", *extra],
+            ssh_runner=self._ssh,
+            sbatch_runner=self.fake_slurm.sbatch,
+            stdout=out,
+            stderr=err,
+        )
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_paired_rehearsal_record_path_and_matching_submission(self):
+        self.assertIn(f"{BEFORE_REV[:12]}..{AFTER_REV[:12]}.json", str(self.record_path))
+        self._write_chain()
+        rc, text = self._cli()
+        self.assertEqual(rc, 0, text)
+        self.assertIn("[rehearsal] passed", text)
+        self.assertEqual(len(self.fake_slurm.order), 4)
+
+    def test_changed_before_or_after_or_unrehearsed_threads_refused(self):
+        self._write_chain(before=OTHER_REV)
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("measured revision 'before' changed", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+        self._write_chain(after=OTHER_REV)
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("measured revision 'after' changed", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+        self._write_chain(jobs=(1, 8, 16, 32))
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("thread rows changed", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_rehearsal_override_exports_override_to_every_job(self):
+        self._write_chain(after=OTHER_REV)
+        rc, text = self._cli("--rehearsal-override", "rehearsed on evo before evo2 submit")
+        self.assertEqual(rc, 0, text)
+        self.assertIn("[rehearsal] override: rehearsed on evo before evo2 submit", text)
+        self.assertEqual(len(self.fake_slurm.order), 4)
+        for jid in self.fake_slurm.order:
+            self.assertTrue(
+                any(re.search(r"CAMPAIGN_REHEARSAL_OVERRIDE=", a) for a in self.fake_slurm.jobs[jid]["argv"])
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
