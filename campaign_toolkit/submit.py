@@ -1655,12 +1655,15 @@ def _check_reserved_sbatch_args(tokens: Sequence[str], subject: str) -> None:
                     exit_code=2,
                 )
         elif token.startswith("-") and len(token) >= 2:
-            if "J" in token[1:] or "t" in token[1:]:
-                raise SubmitError(
-                    f"{subject} sets {token}; --job-name/-J and --time/-t are supplied from "
-                    "the class rules (use the --job-name and --time options instead)",
-                    exit_code=2,
-                )
+            for ch in token[1:]:
+                if ch in ("J", "t"):
+                    raise SubmitError(
+                        f"{subject} sets {token}; --job-name/-J and --time/-t are supplied from "
+                        "the class rules (use the --job-name and --time options instead)",
+                        exit_code=2,
+                    )
+                if ch not in _SBATCH_BOOL_SHORT_FLAGS:
+                    break
 
 
 def validate_caller_sbatch_args(spec: JobSpec) -> None:

@@ -2138,6 +2138,17 @@ class SubmitClassTest(unittest.TestCase):
                 self.assertEqual(fake.ssh_calls, [])
                 self.assertEqual(fake.sbatch_calls, [])
 
+    def test_reserved_sbatch_arg_check_ignores_short_option_values(self):
+        for option in ("--sbatch-arg=-D/tmp/work", "--sbatch-arg=-oout.txt",
+                       "--sbatch-arg=-vQ", "--sbatch-arg=--time-min=00:05:00"):
+            with self.subTest(option=option):
+                fake = FakeCluster()
+                err = io.StringIO()
+                code = submit.main(["--dry-run", *base_cli_args(option)],
+                                   ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner,
+                                   stdout=io.StringIO(), stderr=err)
+                self.assertEqual(code, 0, err.getvalue())
+
     def test_wrap_payload_sbatch_directives_are_checked(self):
         args = self._without(base_cli_args(), "--script")
         for payload, needle in (
