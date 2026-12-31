@@ -823,7 +823,7 @@ class RehearsalTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         code = submit.main(
             [
-                "--dry-run", "--local",
+                "--dry-run", "--local", "--class", "A",
                 "--python", sys.executable,
                 "--no-mkl",
                 "--binary", "bin/bench",

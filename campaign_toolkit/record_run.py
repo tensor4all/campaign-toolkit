@@ -24,6 +24,7 @@ back from the binary rather than inferred from the arm requested), and `run
 descriptor and by the harness, not restated here.
 """
 import argparse
+import base64
 import contextlib
 import csv
 import datetime
@@ -2779,6 +2780,16 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
                   "the run is recorded with the finding and will not be published",
                   file=sys.stderr)
 
+    job_class = os.environ.get("CAMPAIGN_JOB_CLASS") or None
+    foreign_dependencies = None
+    raw_foreign = os.environ.get("CAMPAIGN_AFTER_FOREIGN")
+    if raw_foreign:
+        try:
+            decoded = json.loads(base64.b64decode(raw_foreign).decode("utf-8"))
+        except Exception:
+            decoded = None
+        if isinstance(decoded, list) and decoded:
+            foreign_dependencies = decoded
     manifest = {
         "schema_version": 1,
         "target_profile": args.profile,
@@ -2787,6 +2798,8 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         "suite_sha256": hashlib.sha256(d.suite_path(args.suite_id).read_bytes()).hexdigest(),
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
         "command": " ".join(sys.argv),
+        **({"job_class": job_class} if job_class else {}),
+        **({"foreign_dependencies": foreign_dependencies} if foreign_dependencies else {}),
         "measured_toolkit_commit": measuring_commit,
         **({"rehearsal": rehearsal_record} if rehearsal_record else {}),
         "library": {

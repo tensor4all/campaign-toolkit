@@ -1115,6 +1115,23 @@
       "minItems": 1,
       "uniqueItems": true
     },
+    "job_class": {
+      "enum": ["A", "B", "C"],
+      "description": "Submission class of the Slurm job (campaign-submit --class): A blocks a merge or release, B decides what is built next, C everything else. Absent from manifests recorded without a class."
+    },
+    "foreign_dependencies": {
+      "type": "array",
+      "description": "Dependencies on jobs outside the same chain, each allowed by campaign-submit --after-foreign with its written reason.",
+      "items": {
+        "type": "object",
+        "required": ["job", "reason"],
+        "additionalProperties": false,
+        "properties": {
+          "job": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "measured_toolkit_commit": { "type": "string", "pattern": "^[0-9a-fA-F]{7,40}$" },
     "rehearsal": {
       "description": "The rehearsal that passed before the first timed cell: the whole recording path on every thread row at its smallest shape (#186). Absent from manifests recorded before it existed.",

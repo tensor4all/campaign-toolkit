@@ -200,7 +200,7 @@ class RemoteDryRunTest(unittest.TestCase):
         env["FAKE_SSH_UNREACHABLE"] = "0"
         env.update(extra_env or {})
         return subprocess.run(
-            [sys.executable, str(TOOLKIT / "scripts" / "submit.py"), "--dry-run"],
+            [sys.executable, str(TOOLKIT / "scripts" / "submit.py"), "--dry-run", "--class", "A"],
             cwd=str(self.repo),
             env=env,
             text=True,
@@ -216,7 +216,8 @@ class RemoteDryRunTest(unittest.TestCase):
         self.assertIn("b1 (required b1)  ok", proc.stdout)
         would_line = next(line for line in proc.stdout.splitlines() if line.startswith("[would submit] "))
         self.assertIn("--time=00:30:00", would_line)
-        self.assertIn("--job-name=remote-dry-run", would_line)
+        self.assertIn("--job-name=A-remote-dry-run", would_line)
+        self.assertIn("--nice=13000", would_line)
         self.assertIn("--nodes=1", would_line)
         self.assertIn("--ntasks=1", would_line)
         self.assertIn("--cpus-per-task=4", would_line)

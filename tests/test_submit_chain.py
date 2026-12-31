@@ -78,15 +78,79 @@ class SubmitChainTests(unittest.TestCase):
         Path(next(arg.split('=', 1)[1] for arg in argv if arg.startswith('--error='))).write_text(error)
         return submit.CommandResult(rc, job + '\n', '')
 
-    def cli(self, *args):
+    def cli(self, *args, cls='A'):
         out, err = io.StringIO(), io.StringIO()
-        rc = submit.main(['--local', '--chain', str(self.path), '--submit', *args],
+        rc = submit.main(['--local', '--chain', str(self.path), '--submit', '--class', cls, *args],
                          sbatch_runner=self.sbatch, stdout=out, stderr=err)
         return rc, out.getvalue() + err.getvalue()
 
     def pilot(self, outcome=(0, True, '')):
         self.outcomes.append(outcome)
         return self.cli('--run-pilot')
+
+    def test_class_c_chain_survives_time_window_boundaries(self):
+        import datetime
+        scenarios = (
+            ("C", datetime.datetime(2026, 12, 31, 12, 0),
+             [datetime.datetime(2026, 12, 31, 12, 30)] * 4),
+            ("C", datetime.datetime(2026, 12, 31, 12, 0),
+             [datetime.datetime(2026, 12, 31, 22, 10)] * 4),
+            ("C", datetime.datetime(2026, 12, 31, 23, 0),
+             [datetime.datetime(2026, 12, 31, 7, 50), datetime.datetime(2026, 12, 31, 8, 10),
+              datetime.datetime(2026, 12, 31, 12, 0), datetime.datetime(2026, 12, 31, 23, 0)]),
+            ("C", datetime.datetime(2026, 12, 31, 23, 0),
+             [datetime.datetime(2026, 12, 31, 23, 30)] * 4),
+            ("A", datetime.datetime(2026, 12, 31, 12, 0),
+             [datetime.datetime(2026, 12, 31, 22, 10)] * 4),
+        )
+        for cls, pilot_time, cell_times in scenarios:
+            with self.subTest(cls=cls, pilot=pilot_time, cells=[t.hour for t in cell_times]):
+                shutil.rmtree(Path("target"), ignore_errors=True)
+                self.calls.clear()
+                self.outcomes.clear()
+                times = iter([pilot_time, *cell_times])
+                with patch.object(submit, "_local_now", side_effect=lambda: next(times)):
+                    self.outcomes.append((0, True, ""))
+                    rc, text = self.cli("--run-pilot", cls=cls)
+                    self.assertEqual(rc, 0, text)
+                    self.assertEqual(len(self.calls), 1)
+                    self.outcomes.extend([(0, True, "")] * 4)
+                    rc, text = self.cli("--pilot-job-id", "101", cls=cls)
+                self.assertEqual(rc, 0, text)
+                self.assertEqual(len(self.calls), 5)
+
+    def test_after_foreign_requires_matching_dependency_and_waits_on_first_job(self):
+        rc, text = self.cli("--run-pilot", "--after-foreign", "99", "--reason", "foreign")
+        self.assertEqual(rc, 2, text)
+        self.assertIn("matches no dependency", text)
+        self.assertEqual(self.calls, [])
+
+        rc, text = self.cli(
+            "--run-pilot", "--dependency", "afterok:99", "--after-foreign", "99",
+            "--reason", "foreign")
+        self.assertEqual(rc, 2, text)
+        self.assertIn("managed chains manage", text)
+        self.assertEqual(self.calls, [])
+
+        self.outcomes.append((0, True, ""))
+        rc, text = self.cli(
+            "--run-pilot", "--dependency", "after:99", "--after-foreign", "99",
+            "--reason", "foreign")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("--dependency=after:99", self.calls[0])
+        self.assertIn("[foreign] after 99: foreign", text)
+        self.assertTrue(any("CAMPAIGN_AFTER_FOREIGN=" in arg for arg in self.calls[0]))
+
+        self.outcomes.extend([(0, True, "")] * 4)
+        rc, text = self.cli(
+            "--pilot-job-id", "101", "--dependency", "after:99", "--after-foreign", "99",
+            "--reason", "foreign")
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(len(self.calls), 5)
+        self.assertIn("--dependency=afterok:101,after:99", self.calls[1])
+        self.assertIn("--dependency=afterany:102", self.calls[2])
+        self.assertFalse(any("CAMPAIGN_AFTER_FOREIGN=" in arg for arg in self.calls[2]))
 
     def test_chain_requires_a_rehearsal_record(self):
         with patch.object(submit, 'check_rehearsal', side_effect=submit.SubmitError(
@@ -95,6 +159,25 @@ class SubmitChainTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn('no passed rehearsal record', text)
         self.assertEqual(self.calls, [])
+
+    def test_chain_requires_a_class_and_uses_it_for_every_job(self):
+        out, err = io.StringIO(), io.StringIO()
+        rc = submit.main(['--local', '--chain', str(self.path), '--submit', '--run-pilot'],
+                         sbatch_runner=self.sbatch, stdout=out, stderr=err)
+        self.assertEqual(rc, 2, out.getvalue() + err.getvalue())
+        self.assertIn('--class A|B|C is required', err.getvalue())
+        self.assertIn('blocks a merge or a release', err.getvalue())
+        self.assertEqual(self.calls, [])
+
+        self.outcomes.append((0, True, ''))
+        out, err = io.StringIO(), io.StringIO()
+        rc = submit.main(['--local', '--chain', str(self.path), '--submit', '--class', 'B', '--run-pilot'],
+                         sbatch_runner=self.sbatch, stdout=out, stderr=err)
+        self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(len(self.calls), 1)
+        call = self.calls[0]
+        self.assertIn('--nice=23000', call)
+        self.assertTrue(any(arg.startswith('--job-name=B-') for arg in call), call)
 
     def test_rehearsal_job_is_short_and_pilot_depends_on_it_afterok(self):
         self.outcomes.append((0, True, ''))
@@ -127,7 +210,9 @@ class SubmitChainTests(unittest.TestCase):
         self.config('none')
         rc, text = self.cli('--pilot-job-id=101')
         self.assertEqual(rc, 2)
-        self.assertIn('campaign-submit --local --chain chain.yaml --run-pilot --submit', text)
+        self.assertIn('--class A', text)
+        self.assertIn('campaign-submit --local --chain chain.yaml', text)
+        self.assertIn('--run-pilot --submit', text)
         self.assertEqual(len(self.calls), 1)
 
     def test_pilot_requires_a_valid_row(self):
@@ -253,7 +338,7 @@ class SubmitChainTests(unittest.TestCase):
         def run_cli(*extra):
             out, err = io.StringIO(), io.StringIO()
             rc = submit.main(
-                ['--local', '--python', sys.executable, '--chain', str(self.path), '--submit', *extra],
+                ['--local', '--python', sys.executable, '--chain', str(self.path), '--submit', '--class', 'A', *extra],
                 sbatch_runner=real_sbatch, stdout=out, stderr=err,
             )
             return rc, out.getvalue() + err.getvalue()
@@ -467,7 +552,7 @@ class SubmitChainRealRehearsalTest(unittest.TestCase):
 
     def cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
-        rc = submit.main(['--local', '--chain', str(self.path), '--submit', *args],
+        rc = submit.main(['--local', '--chain', str(self.path), '--submit', '--class', 'A', *args],
                          ssh_runner=self.ssh, sbatch_runner=self.sbatch, stdout=out, stderr=err)
         return rc, out.getvalue() + err.getvalue()
 

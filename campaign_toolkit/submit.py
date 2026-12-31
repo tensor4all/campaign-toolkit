@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Slurm measurement job submission runner — dry-run by default, explicit ``--submit``.
 
-    python3 scripts/submit.py --campaign my-campaign --dry-run
-    campaign-submit --campaign my-campaign --binary bin/benchbin --profile evo2-zen5-16c
-    campaign-submit --campaign my-campaign --binary bin/benchbin --profile evo2-zen5-16c --submit
+    python3 scripts/submit.py --campaign my-campaign --class A --dry-run
+    campaign-submit --campaign my-campaign --class A --binary bin/benchbin --profile evo2-zen5-16c
+    campaign-submit --campaign my-campaign --class A --binary bin/benchbin --profile evo2-zen5-16c --submit
 
 Every plain invocation (and explicit ``--dry-run``) runs the full preflight on
 the target execution host and submits nothing:
@@ -52,6 +52,8 @@ from __future__ import annotations
 import argparse
 import base64
 import dataclasses
+import datetime
+import inspect
 import json
 import os
 import pathlib
@@ -73,6 +75,14 @@ DEFAULT_LONG_PARTITION = "bench"
 DEFAULT_MKL_GLOB = "/opt/intel/oneapi/mkl/*"
 DEFAULT_LINK_PREFLIGHT_RELPATH = "benchmarks/link-preflight.yaml"
 DEFAULT_PINNED_SCRIPT_RELPATH = "benchmarks/scripts/pinned.sh"
+DEFAULT_CLASS_BASES = {"A": 10000, "B": 20000, "C": 30000}
+DEFAULT_C_BEGIN = "22:00"
+DEFAULT_C_END = "08:00"
+CLASS_MEANINGS = {
+    "A": "blocks a merge or a release",
+    "B": "decides what is built next",
+    "C": "everything else",
+}
 
 _TIME_RE = re.compile(
     r"^(?:(?P<days>\d+)-)?(?P<a>\d+)(?::(?P<b>\d{1,2}))?(?::(?P<c>\d{1,2}))?$"
@@ -88,6 +98,210 @@ _ROLE_DISPLAY = {
     "toolkit_root": "toolkit",
     "link_preflight_config": "preflight",
 }
+
+
+def class_table() -> str:
+    """The class table printed when a submission names no class."""
+    lines = [
+        "Class  Meaning                         Added to sbatch",
+        "A      blocks a merge or a release    --nice=<10000 + 100 * minutes of the time limit>",
+        "B      decides what is built next     --nice=<20000 + 100 * minutes>",
+        "C      everything else                --nice=<30000 + 100 * minutes> --begin=22:00 "
+        "(no --begin between 22:00 and 08:00)",
+    ]
+    return "\n".join(lines)
+
+
+def parse_job_class(value: str | None) -> str:
+    """Return the validated class letter, or refuse with the class table."""
+    text = str(value or "").strip().upper()
+    if text not in CLASS_MEANINGS:
+        raise SubmitError(
+            "--class A|B|C is required\n" + class_table(),
+            exit_code=2,
+        )
+    return text
+
+
+def _parse_clock(value: Any, name: str) -> tuple[int, int]:
+    m = re.fullmatch(r"([01][0-9]|2[0-3]):([0-5][0-9])", str(value or "").strip())
+    if not m:
+        raise SubmitError(f"profile slurm.{name} must be HH:MM, got {value!r}", exit_code=2)
+    return int(m.group(1)), int(m.group(2))
+
+
+def slurm_settings(profile_data: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Class bases and C begin/end window from the hardware profile (with defaults)."""
+    bases = dict(DEFAULT_CLASS_BASES)
+    c_begin = DEFAULT_C_BEGIN
+    c_end = DEFAULT_C_END
+    block = (profile_data or {}).get("slurm") if isinstance(profile_data, dict) else None
+    if isinstance(block, dict):
+        raw_bases = block.get("class_bases")
+        if raw_bases is not None:
+            if not isinstance(raw_bases, dict):
+                raise SubmitError("profile slurm.class_bases must be a mapping", exit_code=2)
+            for key, value in raw_bases.items():
+                if str(key) not in bases:
+                    raise SubmitError(f"profile slurm.class_bases names unknown class {key!r}", exit_code=2)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise SubmitError(f"profile slurm.class_bases.{key} must be a non-negative integer",
+                                      exit_code=2)
+                bases[str(key)] = value
+        if block.get("c_begin") is not None:
+            c_begin = str(block["c_begin"]).strip()
+        if block.get("c_end") is not None:
+            c_end = str(block["c_end"]).strip()
+    begin_h, begin_m = _parse_clock(c_begin, "c_begin")
+    end_h, end_m = _parse_clock(c_end, "c_end")
+    return {
+        "class_bases": bases,
+        "c_begin": f"{begin_h:02d}:{begin_m:02d}",
+        "c_end": f"{end_h:02d}:{end_m:02d}",
+        "c_begin_minutes": begin_h * 60 + begin_m,
+        "c_end_minutes": end_h * 60 + end_m,
+    }
+
+
+def _local_now() -> datetime.datetime:
+    return datetime.datetime.now()
+
+
+def class_nice(job_class: str, time_spec: str, settings: dict[str, Any] | None = None) -> int:
+    """Slurm nice value: class base + 100 * minutes of the time limit (rounded up)."""
+    settings = settings or slurm_settings()
+    minutes = (parse_slurm_time(time_spec) + 59) // 60
+    return int(settings["class_bases"][job_class]) + 100 * minutes
+
+
+def class_begin(job_class: str, settings: dict[str, Any] | None = None,
+                now: datetime.datetime | None = None) -> str | None:
+    """--begin for class C outside its quiet window, else None."""
+    if job_class != "C":
+        return None
+    settings = settings or slurm_settings()
+    current = now or _local_now()
+    minutes = current.hour * 60 + current.minute
+    start, end = settings["c_begin_minutes"], settings["c_end_minutes"]
+    if start <= end:
+        in_window = start <= minutes < end
+    else:
+        in_window = minutes >= start or minutes < end
+    return None if in_window else settings["c_begin"]
+
+
+def class_job_name(job_class: str, base: str | None) -> str:
+    """Prefix the class at the start of the job name, without doubling an existing prefix."""
+    text = (base or "job").strip() or "job"
+    prefix = f"{job_class}-"
+    return text if text.startswith(prefix) else f"{prefix}{text}"
+
+
+def _profile_read_mapping(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        return None, f"failed to read profile {path!r}: {exc}"
+    if str(path).endswith(".toml"):
+        try:
+            import tomllib
+            data = tomllib.loads(text)
+        except Exception as exc:
+            return None, f"failed to parse TOML profile {path!r}: {exc}"
+    else:
+        try:
+            import yaml
+        except Exception as exc:
+            return None, f"PyYAML is unavailable while reading profile {path!r}: {exc}"
+        try:
+            data = yaml.safe_load(text)
+        except Exception as exc:
+            return None, f"failed to parse YAML profile {path!r}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"invalid profile {path!r}: expected a mapping"
+    return data, None
+
+
+def resolve_profile_data(profile_arg, workdir, profile_path=None, toolkit_root=None,
+                         extra_profile_dirs=None):
+    """Resolve one hardware profile (name or path) and apply campaign overrides.
+
+    Shared by target-host path resolution (submit and chains) and reclass.
+    Returns (profile_mapping_or_None, error_message_or_None); unreadable or
+    malformed profile/override files are errors, never silently defaulted.
+    """
+    if not profile_arg:
+        return None, None
+    arg = str(profile_arg).strip()
+    if not arg:
+        return None, None
+    base = str(workdir) if workdir else os.getcwd()
+    path_form = ("/" in arg or arg.startswith(("~", "$"))
+                 or arg.endswith((".yaml", ".yml", ".toml")))
+    campaign_profiles = os.path.normpath(os.path.join(base, "benchmarks", "profiles.yaml"))
+    campaign_data = None
+    overrides = None
+    if os.path.isfile(campaign_profiles):
+        campaign_data, err = _profile_read_mapping(campaign_profiles)
+        if err:
+            return None, err
+        raw_overrides = campaign_data.get("overrides")
+        if raw_overrides is not None:
+            if not isinstance(raw_overrides, dict):
+                return None, f"invalid {campaign_profiles}: 'overrides' must be a mapping"
+            overrides = raw_overrides
+    data = None
+    if path_form:
+        path = profile_path
+        if not path:
+            path = os.path.expandvars(os.path.expanduser(arg))
+            if not os.path.isabs(path):
+                path = os.path.join(base, path)
+            path = os.path.normpath(path)
+        if not os.path.isfile(path):
+            return None, f"profile file not found: {path}"
+        data, err = _profile_read_mapping(path)
+        if err:
+            return None, err
+    else:
+        if isinstance(campaign_data, dict):
+            entries = campaign_data.get("profiles")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("name") == arg:
+                        data = dict(entry)
+                        break
+        if data is None:
+            dirs = []
+            if toolkit_root:
+                dirs.append(os.path.join(str(toolkit_root), "campaign_toolkit", "profiles"))
+            for directory in extra_profile_dirs or []:
+                if directory:
+                    dirs.append(str(directory))
+            dirs.append(os.path.join(base, "benchmarks", "profiles"))
+            found = None
+            for directory in dirs:
+                candidate = os.path.join(directory, arg + ".yaml")
+                if os.path.isfile(candidate):
+                    found = candidate
+                    break
+            if found is None:
+                return None, None
+            data, err = _profile_read_mapping(found)
+            if err:
+                return None, err
+    if isinstance(overrides, dict):
+        name = arg
+        if path_form and isinstance(data, dict) and isinstance(data.get("name"), str):
+            name = data["name"]
+        override = overrides.get(name)
+        if override is not None:
+            if not isinstance(override, dict):
+                return None, (f"invalid override for profile {name!r} in "
+                              f"{campaign_profiles}: expected a mapping")
+            data = {**data, **override}
+    return data, None
 
 
 class SubmitError(RuntimeError):
@@ -175,6 +389,9 @@ class JobSpec:
     rehearsal_record: str | None = None
     rehearsal_override: str | None = None
     rehearsal_job: bool = False
+    job_class: str | None = None
+    after_foreign: tuple[str, ...] = ()
+    foreign_reason: str | None = None
 
 
 # Executed on the TARGET host: the `STATE` files of runs that were measured and not accepted, and
@@ -622,9 +839,14 @@ def check_rehearsal(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runn
     return verdict
 
 
+# The profile resolver is shared between the target-host probe and local reclass.
+_PROFILE_RESOLUTION_SOURCE = "\n".join(
+    inspect.getsource(fn) for fn in (_profile_read_mapping, resolve_profile_data)
+)
+
 # Executed on the TARGET host (inside `bash -lc`), never on the submit host.
 # Reads a single base64-encoded JSON spec from argv[1] and prints a JSON result.
-_REMOTE_RESOLVE_SCRIPT = r"""
+_REMOTE_RESOLVE_SCRIPT = _PROFILE_RESOLUTION_SOURCE + r"""
 import base64, glob, json, os, re, shutil, sys
 
 VAR_RE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
@@ -1062,6 +1284,24 @@ if req.get("profile"):
                 "raw": prof_raw,
             })
 
+# 5b. Read the resolved hardware profile so submission settings (Slurm class bases and
+# the C begin window) come from the profile rather than hard-coded host constants.
+profile_data = None
+if req.get("profile"):
+    prof_entry = next((item for item in resolved if item.get("role") == "profile"), None)
+    prof_path = prof_entry["path"] if prof_entry else None
+    extra_profile_dirs = [os.path.dirname(prof_path)] if prof_path else []
+    profile_data, prof_err = resolve_profile_data(
+        req["profile"], workdir, profile_path=prof_path,
+        toolkit_root=toolkit_root, extra_profile_dirs=extra_profile_dirs)
+    if prof_err:
+        errors.append({
+            "role": "profile",
+            "raw": req["profile"],
+            "source": f"--profile {req['profile']!r}",
+            "message": prof_err,
+        })
+
 # 6. Record directory (optional)
 if req.get("record_dir"):
     rec_raw = req["record_dir"]
@@ -1177,6 +1417,7 @@ out = {
     "upstream_dir": upstream_dir,
     "pinned_script": pinned_script_path,
     "toolkit_root": toolkit_root,
+    "profile_data": profile_data,
     "mkl_root": mkl_resolved_path,
     "ld_library_path": resolved_ld_dirs,
     "link_preflight_config": lp_path,
@@ -1346,6 +1587,153 @@ def _is_dependency_sbatch_arg(arg: str) -> bool:
     return False
 
 
+def _matches_long_option(opt: str, full: str) -> bool:
+    """Whether ``opt`` is a getopt_long unique-prefix spelling of ``full``."""
+    return opt.startswith("--") and len(opt) > 2 and full.startswith(opt)
+
+
+def _check_restricted_options(tokens: Sequence[str], subject: str) -> None:
+    """Refuse a caller-supplied --nice (including abbreviations/two-token) and --comment=first."""
+    i = 0
+    while i < len(tokens):
+        token = str(tokens[i])
+        opt = None
+        value = None
+        has_eq = False
+        if token.startswith("--"):
+            opt = token.split("=", 1)[0]
+            has_eq = "=" in token
+            value = token.split("=", 1)[1] if has_eq else None
+        if opt is not None and _matches_long_option(opt, "--nice"):
+            if not has_eq:
+                raise SubmitError(
+                    f"{subject} uses {token} without '=N'; the two-token --nice form is refused "
+                    "(the class supplies the nice value)",
+                    exit_code=2,
+                )
+            try:
+                nice = int(str(value).strip())
+            except ValueError:
+                nice = None
+            if nice is None or nice < 10000:
+                raise SubmitError(
+                    f"{subject} sets {token} (--nice={value}); a caller --nice below 10000 is refused "
+                    "(the class supplies the nice value)",
+                    exit_code=2,
+                )
+        elif opt is not None and _matches_long_option(opt, "--comment"):
+            if not has_eq:
+                if i + 1 < len(tokens) and not str(tokens[i + 1]).startswith("-"):
+                    value = str(tokens[i + 1])
+                    i += 1
+                else:
+                    value = ""
+            if str(value or "").strip().strip("\"'") == "first":
+                raise SubmitError(
+                    f"{subject} sets --comment=first (from {token}); --comment=first is refused",
+                    exit_code=2,
+                )
+        i += 1
+
+
+def _check_reserved_sbatch_args(tokens: Sequence[str], subject: str) -> None:
+    """Refuse raw sbatch --job-name/--time that would override the class prefix or nice value."""
+    for raw in tokens:
+        token = str(raw)
+        if token.startswith("--"):
+            opt = token.split("=", 1)[0]
+            if _matches_long_option(opt, "--job-name"):
+                raise SubmitError(
+                    f"{subject} sets {token}; --job-name is supplied from the class prefix "
+                    "(use the --job-name option instead)",
+                    exit_code=2,
+                )
+            if _matches_long_option(opt, "--time"):
+                raise SubmitError(
+                    f"{subject} sets {token}; --time is used to compute the class nice value "
+                    "(use the --time option instead)",
+                    exit_code=2,
+                )
+        elif token.startswith("-") and len(token) >= 2:
+            for ch in token[1:]:
+                if ch in ("J", "t"):
+                    raise SubmitError(
+                        f"{subject} sets {token}; --job-name/-J and --time/-t are supplied from "
+                        "the class rules (use the --job-name and --time options instead)",
+                        exit_code=2,
+                    )
+                if ch not in _SBATCH_BOOL_SHORT_FLAGS:
+                    break
+
+
+def validate_caller_sbatch_args(spec: JobSpec) -> None:
+    """Validate raw caller sbatch arguments before touching a target host."""
+    tokens = list(spec.sbatch_args)
+    _check_restricted_options(tokens, "sbatch argument")
+    _check_reserved_sbatch_args(tokens, "sbatch argument")
+
+
+def dependency_job_ids(dependency: str | None) -> list[str]:
+    """Every job id named by a Slurm dependency expression, in order.
+
+    Handles comma (AND) and question-mark (OR) separators and strips an optional
+    ``+N`` task-count suffix (``after:141+5`` names job 141).
+    """
+    ids: list[str] = []
+    for clause in re.split(r"[,?]", dependency or ""):
+        clause = clause.strip().lstrip("?")
+        if not clause:
+            continue
+        parts = clause.split(":")
+        if len(parts) < 2:
+            continue
+        for part in parts[1:]:
+            part = part.strip()
+            if part:
+                base = part.split("+", 1)[0].strip()
+                if base:
+                    ids.append(base)
+    return ids
+
+
+def validate_dependencies(spec: JobSpec, known_chain_ids: Sequence[str] = ()) -> list[dict[str, str]]:
+    """Refuse dependencies on jobs outside the same chain unless --after-foreign allows them."""
+    allowed = [str(item).strip() for item in spec.after_foreign if str(item).strip()]
+    reason = (spec.foreign_reason or "").strip()
+    if allowed and not reason:
+        raise SubmitError("--after-foreign requires a written --reason", exit_code=2)
+    known = {str(item) for item in known_chain_ids if str(item)}
+    allowed_set = set(allowed)
+    dependency_ids = dependency_job_ids(spec.dependency)
+    dependency_set = set(dependency_ids)
+    for foreign_id in allowed:
+        if foreign_id not in dependency_set:
+            raise SubmitError(
+                f"--after-foreign {foreign_id} matches no dependency; "
+                f"add --dependency after:{foreign_id}",
+                exit_code=2,
+            )
+    records: list[dict[str, str]] = []
+    for job_id in dependency_ids:
+        if job_id in known:
+            continue
+        if job_id not in allowed_set:
+            raise SubmitError(
+                f"dependency on job {job_id} does not belong to the same chain; "
+                f"pass --after-foreign {job_id} --reason \"<text>\" to allow it",
+                exit_code=2,
+            )
+        records.append({"job": job_id, "reason": reason})
+    # Deduplicate by job id while preserving order.
+    unique: list[dict[str, str]] = []
+    seen = set()
+    for item in records:
+        if item["job"] not in seen:
+            seen.add(item["job"])
+            unique.append(item)
+    return unique
+
+
 def find_script_dependency_directive(text: str, *, script_path: str = "<script>") -> tuple[int, str] | None:
     """Inspect a batch script's leading ``#SBATCH``/``#SLURM`` lines for dependency directives.
 
@@ -1373,6 +1761,7 @@ def find_script_dependency_directive(text: str, *, script_path: str = "<script>"
                 f"({stripped}): {exc}",
                 exit_code=2,
             ) from exc
+        _check_restricted_options(tokens, f"batch script {script_path} line {lineno}")
         for token in tokens:
             if token == "--":
                 break
@@ -1444,6 +1833,14 @@ def verify_script_directives(
     """Read the batch script on the target host and refuse forbidden directives or self-location."""
     if not spec.script:
         if spec.wrap:
+            found = find_script_dependency_directive(spec.wrap, script_path="--wrap payload")
+            if found is not None:
+                lineno, line = found
+                raise SubmitError(
+                    f"--wrap payload line {lineno} sets a Slurm dependency ({line}); "
+                    "use --chain for afterok/afterany; pass other dependencies via --dependency",
+                    exit_code=2,
+                )
             located = find_script_self_location(spec.wrap)
             if located is not None:
                 _refuse_self_location(located, "--wrap payload")
@@ -1815,6 +2212,18 @@ def _job_export_env(spec: JobSpec, resolved: dict[str, Any] | None) -> dict[str,
             "record_host": host.get("hostname"),
             "record_time": record.get("recorded_at"),
         })
+    if spec.job_class:
+        export_kv["CAMPAIGN_JOB_CLASS"] = parse_job_class(spec.job_class)
+    allowed = {str(item).strip() for item in spec.after_foreign if str(item).strip()}
+    foreign_reason = (spec.foreign_reason or "").strip()
+    foreign_records = [
+        {"job": job_id, "reason": foreign_reason}
+        for job_id in dict.fromkeys(dependency_job_ids(spec.dependency))
+        if job_id in allowed and foreign_reason
+    ]
+    if foreign_records:
+        export_kv["CAMPAIGN_AFTER_FOREIGN"] = base64.b64encode(
+            json.dumps(foreign_records).encode("utf-8")).decode("ascii")
     return export_kv
 
 
@@ -1929,6 +2338,8 @@ def run_remote_link_preflight(
 def build_sbatch_argv(
     spec: JobSpec,
     resolved: dict[str, Any] | None = None,
+    *,
+    now: datetime.datetime | None = None,
 ) -> list[str]:
     """Assemble the exact ``sbatch`` argv that will be printed (dry-run) or submitted."""
     if not spec.script and not spec.wrap:
@@ -1936,6 +2347,10 @@ def build_sbatch_argv(
     if spec.script and spec.wrap:
         raise SubmitError("--script and --wrap are mutually exclusive", exit_code=2)
 
+    job_class = parse_job_class(spec.job_class)
+    settings = slurm_settings((resolved or {}).get("profile_data"))
+    nice = class_nice(job_class, spec.time, settings)
+    begin = class_begin(job_class, settings, now=now)
     partition = partition_for_time(spec.time, spec.partition)
 
     entries: list[ResolvedPath] = (resolved or {}).get("entries") or []
@@ -1943,14 +2358,19 @@ def build_sbatch_argv(
     script_entry = next((e for e in entries if e.role == "script"), None)
     script_path = script_entry.path if script_entry else spec.script
 
+    base_name = spec.job_name
+    if not base_name:
+        base_name = posixpath.basename(script_path) if script_path else "job"
     argv: list[str] = [spec.sbatch_bin]
     if spec.parsable:
         argv.append("--parsable")
     if partition is not None:
         argv.append(f"--partition={partition}")
     argv.append(f"--time={spec.time}")
-    if spec.job_name:
-        argv.append(f"--job-name={spec.job_name}")
+    argv.append(f"--nice={nice}")
+    if begin is not None:
+        argv.append(f"--begin={begin}")
+    argv.append(f"--job-name={class_job_name(job_class, base_name)}")
     if spec.dependency:
         argv.append(f"--dependency={spec.dependency}")
     if workdir:
@@ -2123,7 +2543,8 @@ def _rehearsal_job_specs(spec: JobSpec, declared: dict[str, Any] | None = None) 
             if len(arms) > 1 and arm:
                 name = f"{name or 'job'}-{arm}"
             specs.append(dataclasses.replace(
-                spec, dependency=None, wrap=wrap, script=None, script_args=(), parsable=True,
+                spec, dependency=None, after_foreign=(), foreign_reason=None,
+                wrap=wrap, script=None, script_args=(), parsable=True,
                 time="00:15:00", job_name=(f"{name}-rehearsal" if name else "rehearsal"),
                 rehearsal_job=False, rehearsal_override=None,
             ))
@@ -2140,6 +2561,8 @@ def run_submit(
     wait: bool = False,
     require_rehearsal: bool = True,
     check_rehearsal_head: bool = False,
+    known_chain_ids: Sequence[str] = (),
+    now: datetime.datetime | None = None,
 ) -> dict[str, Any]:
     """Run the mandatory target-host dry-run preflight, and submit only when ``submit=True``.
 
@@ -2153,8 +2576,11 @@ def run_submit(
         raise SubmitError("--dry-run and --submit are mutually exclusive", exit_code=2)
     is_submit = submit if dry_run is None else (not dry_run)
 
-    # Validate time & payload up front before touching remote hosts.
+    # Validate time, class, caller options and payload up front before touching remote hosts.
     parse_slurm_time(spec.time)
+    job_class = parse_job_class(spec.job_class)
+    validate_caller_sbatch_args(spec)
+    foreign_records = validate_dependencies(spec, known_chain_ids)
     if not spec.script and not spec.wrap:
         raise SubmitError("either a batch script (--script / positional script) or --wrap is required", exit_code=2)
     if spec.script and spec.wrap:
@@ -2229,7 +2655,7 @@ def run_submit(
     if pending_rehearsal_line:
         rehearsal_lines.insert(0, pending_rehearsal_line)
     export_kv = _job_export_env(spec, resolved)
-    sbatch_argv = build_sbatch_argv(spec, resolved=resolved)
+    sbatch_argv = build_sbatch_argv(spec, resolved=resolved, now=now)
     if wait:
         sbatch_argv[1:1] = ["--wait", "--kill-on-invalid-dep=yes"]
     elif spec.dependency:
@@ -2250,7 +2676,8 @@ def run_submit(
         boundary_protocol=protocol_result,
         include_dry_footer=not is_submit,
     )
-    report = "\n".join([*saved_lines, *rehearsal_lines, report])
+    foreign_lines = [f"[foreign] after {item['job']}: {item['reason']}" for item in foreign_records]
+    report = "\n".join([*saved_lines, *rehearsal_lines, *foreign_lines, report])
 
     if not is_submit:
         return {
@@ -2262,6 +2689,8 @@ def run_submit(
             "boundary_protocol": protocol_result,
             "link_preflight": link_result,
             "rehearsal": rehearsal_result,
+            "job_class": job_class,
+            "foreign_dependencies": foreign_records,
             "sbatch_argv": sbatch_argv,
             "sbatch_exec_argv": sbatch_exec_argv,
             "sbatch_line": sbatch_line,
@@ -2292,6 +2721,8 @@ def run_submit(
         "boundary_protocol": protocol_result,
         "link_preflight": link_result,
         "rehearsal": rehearsal_result,
+        "job_class": job_class,
+        "foreign_dependencies": foreign_records,
         "sbatch_argv": sbatch_argv,
         "sbatch_exec_argv": sbatch_exec_argv,
         "sbatch_line": sbatch_line,
@@ -2401,7 +2832,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("-p", "--partition", default=None,
                     help=f"Slurm partition for jobs > {SHORT_JOB_MAX_SECONDS // 60}m (default: {DEFAULT_LONG_PARTITION}); omitted for <= {SHORT_JOB_MAX_SECONDS // 60}m")
     ap.add_argument("-J", "--job-name", default=None, help="Slurm --job-name")
+    ap.add_argument("--class", dest="job_class", default=None, metavar="A|B|C",
+                    help="job class A, B or C (required; sets the class prefix, nice value and C --begin)")
     ap.add_argument("--dependency", default=None, help="Slurm --dependency (use --chain for afterok/afterany)")
+    ap.add_argument("--after-foreign", action="append", default=[], metavar="JOBID",
+                    help="allow a dependency on this foreign job id (repeatable; requires --reason)")
+    ap.add_argument("--reason", dest="foreign_reason", default=None, metavar="TEXT",
+                    help="written reason for --after-foreign, stored with the submission/run")
     ap.add_argument("-N", "--nodes", type=int, default=None, help="Slurm --nodes")
     ap.add_argument("-n", "--ntasks", type=int, default=None, help="Slurm --ntasks")
     ap.add_argument("-c", "--cpus-per-task", type=int, default=None, help="Slurm --cpus-per-task")
@@ -2466,6 +2903,10 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         if key in cfg and cfg[key] is not None:
             return cfg[key]
         return default
+
+    job_class = parse_job_class(pick(args.job_class, "class"))
+    after_foreign = _as_str_list(cfg.get("after_foreign")) + list(args.after_foreign)
+    foreign_reason = pick(args.foreign_reason, "reason")
 
     env_list: list[tuple[str, str]] = []
     cfg_env = cfg.get("env")
@@ -2552,7 +2993,10 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         time=str(pick(args.time, "time", DEFAULT_TIME)),
         partition=pick(args.partition, "partition"),
         job_name=pick(args.job_name, "job_name"),
+        job_class=job_class,
         dependency=pick(args.dependency, "dependency"),
+        after_foreign=tuple(after_foreign),
+        foreign_reason=foreign_reason,
         nodes=pick(args.nodes, "nodes"),
         ntasks=pick(args.ntasks, "ntasks"),
         cpus_per_task=pick(args.cpus_per_task, "cpus_per_task"),
@@ -2613,8 +3057,10 @@ def main(
                 raise SubmitError(f"chain state: {exc}") from exc
         if args.run_pilot or args.pilot_job_id:
             raise SubmitError("pilot options require --chain", exit_code=2)
-        if (re.search(r"(?:^|[,?])\s*(?:afterok|afterany)(?=[:\s,?]|$)", spec.dependency or "")
-                or any(_is_dependency_sbatch_arg(arg) for arg in spec.sbatch_args)):
+        has_managed_dep = bool(
+            re.search(r"(?:^|[,?])\s*(?:afterok|afterany)(?=[:\s,?]|$)", spec.dependency or ""))
+        if (has_managed_dep and not spec.after_foreign) or any(
+                _is_dependency_sbatch_arg(arg) for arg in spec.sbatch_args):
             raise SubmitError("use --chain for afterok/afterany; pass other dependencies via --dependency",
                               exit_code=2)
         result = run_submit(
