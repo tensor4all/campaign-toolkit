@@ -374,6 +374,115 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertIn("unparseable #SBATCH directive", err.getvalue())
         self.assertEqual(fake_unparseable.sbatch_calls, [])
 
+    def test_batch_script_self_location_is_refused(self):
+        bad_scripts = {
+            "dirname-double-quoted": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                '. "$(dirname "$0")/common.sh"\n'
+            ),
+            "dirname-unquoted": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                '. "$(dirname $0)/common.sh"\n'
+            ),
+            "bash-source": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                'HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
+            ),
+            "readlink": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                'ROOT="$(readlink -f $0)"\n'
+            ),
+            "realpath": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                'ROOT="$(realpath "$0")"\n'
+            ),
+            "dirname-braced": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                '. "$(dirname "${0}")/common.sh"\n'
+            ),
+            "brace-percent-sibling": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                '. "${0%/*}/common.sh"\n'
+            ),
+        }
+        for label, content in bad_scripts.items():
+            with self.subTest(script=label):
+                fake = FakeCluster(script_content=content)
+                err = io.StringIO()
+                code = submit.main(["--dry-run", *base_cli_args()],
+                                   ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner,
+                                   stdout=io.StringIO(), stderr=err)
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertIn("line 3", err.getvalue())
+                self.assertIn(content.splitlines()[2], err.getvalue())
+                self.assertIn('cd "$SLURM_SUBMIT_DIR"', err.getvalue())
+                self.assertEqual(fake.sbatch_calls, [])
+
+        accepted = {
+            "submit-dir": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                'cd "$SLURM_SUBMIT_DIR"\n'
+                '. ./common.sh\n'
+            ),
+            "comment-and-logging": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                '# dirname "$0" / BASH_SOURCE / readlink -f $0 point into the spool\n'
+                'JOB_LABEL="$0"\n'
+                'echo "started $JOB_LABEL"\n'
+            ),
+            "awk-dollar-zero": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                'LAST=$(awk \'END{print $0}\' log.txt)\n'
+            ),
+            "awk-dollar-zero-match": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                "awk '$0~/ok/' log.txt\n"
+            ),
+            "basename-name-only": (
+                '#!/usr/bin/env bash\n'
+                '#SBATCH --time=00:30:00\n'
+                'echo "job $(basename "$0")"\n'
+                'echo "job ${0##*/}"\n'
+            ),
+        }
+        for label, content in accepted.items():
+            with self.subTest(script=label):
+                fake = FakeCluster(script_content=content)
+                out, err = io.StringIO(), io.StringIO()
+                code = submit.main(["--dry-run", *base_cli_args()],
+                                   ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner,
+                                   stdout=out, stderr=err)
+                self.assertEqual(code, 0, err.getvalue())
+                self.assertIn("[would submit]", out.getvalue())
+                self.assertEqual(fake.sbatch_calls, [])
+
+    def test_wrap_self_location_is_refused(self):
+        args = base_cli_args()
+        script_idx = args.index("--script")
+        del args[script_idx:script_idx + 2]
+        fake = FakeCluster()
+        err = io.StringIO()
+        code = submit.main(
+            ["--dry-run", *args, "--wrap", '. "$(dirname "$0")/common.sh"'],
+            ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner,
+            stdout=io.StringIO(), stderr=err,
+        )
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("--wrap payload line 1", err.getvalue())
+        self.assertIn('cd "$SLURM_SUBMIT_DIR"', err.getvalue())
+        self.assertEqual(fake.sbatch_calls, [])
+
     def test_missing_ssh_route_fails_without_local_fallback(self):
         fake = FakeCluster()
         err = io.StringIO()
