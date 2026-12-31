@@ -58,6 +58,31 @@ for arm in mkl aocl; do python3 scripts/record_run.py "$profile" "$suite" --vend
 `--rehearse-only` is optional: it checks the one arm it names, without timing or recording anything,
 for example `python3 scripts/record_run.py <profile> <suite> --vendor mkl --rehearse-only`.
 
+**Rehearsal records and the submission gate.** A passed rehearsal writes a JSON record under
+`<campaign>/target/rehearsals/<profile>/<suite>/<arm>/<revision>.json` (`none` / `no-revision`
+when the run names no arm or revision). The record holds the SHA-256 of the suite declaration,
+the campaign descriptor and the campaign scripts (build, collector and protocol scripts
+included), the toolkit revision, the measured revisions, the arms, the thread rows, the host
+and the time. `campaign-submit` and managed chains refuse to submit unless every named suite and
+arm has a record on the target host that matches the current files, the target host name, the
+submitted thread rows and the measured revision; the comparison names every changed item, and
+the report line names the host and time of the rehearsal (`[rehearsal] passed on <host> at
+<time>`). A missing or stale record is refused; `--rehearsal-override "<reason>"` overrides it
+only with a non-blank written reason, which is exported to the job as
+`CAMPAIGN_REHEARSAL_OVERRIDE` and stored with the run as `<run_dir>/rehearsal-override.json`.
+
+A suite whose profile belongs to another host (for example an `evo2-zen5-16c` suite on `evo`)
+cannot be faithfully rehearsed elsewhere: its CPU sets name CPUs the other host does not have,
+and the record names the host it ran on. Pass `--rehearsal-job` to `campaign-submit` (or to a
+chain with `--run-pilot`): it submits one short `record_run --rehearse-only` job per requested
+suite and arm on the target host (`--time=00:15:00`) and makes the first real job depend on
+them with `afterok` (`--kill-on-invalid-dep=yes`), so a failed rehearsal cancels the real job.
+The target-host-only checks - path resolution and existence, `pinned.sh` boundary protocol,
+link preflight, saved-run and dependency checks - stay in the preflight of `campaign-submit`.
+In a managed chain the pilot and the following cells share one identity hash over the whole
+submission flags, so pass the same `--rehearsal-job` / `--rehearsal-override` flags when
+resuming with `--pilot-job-id`.
+
 **Measured, not accepted.** When the timing is complete and `validate_run`, `report_run` or the
 publication refuses the run, the recorder writes `<run_dir>/STATE`
 (`STATE: measured-not-accepted` and the error) and exits **79**. The measurement is on disk. After
@@ -879,9 +904,10 @@ Without `--submit`, a managed chain previews its first submission only.
 
 ### Single jobs
 
-`campaign-submit` (`python3 scripts/submit.py` / `python3 -m campaign_toolkit.submit`) runs a
-fail-closed target-host preflight by default and submits nothing unless `--submit` is explicitly
-passed (`--dry-run` is accepted and equivalent to a plain call; `--submit` runs the exact same
+`campaign-submit` (`python3 scripts/submit.py` / `python3 -m campaign_toolkit.submit`) first
+requires a passed rehearsal record on the target host (see above; `--rehearsal-override` and
+`--rehearsal-job` are the two ways past a missing or stale record), then runs a fail-closed
+target-host preflight by default and submits nothing unless `--submit` is explicitly passed (`--dry-run` is accepted and equivalent to a plain call; `--submit` runs the exact same
 preflight first and submits only after every check passes):
 
 1. **Target-host path resolution**: resolves every job path inside the target execution host's
@@ -937,6 +963,7 @@ Re-run the same command with `--submit` once the dry run passes to enqueue the j
 | `campaign_toolkit/` | the package: the entry points and `descriptor.py`, `campaign.py`, `jsonschema_lite.py`, `declarations.py` |
 | `campaign_toolkit/charts.py`, `figures.py`, `trend.py` | the chart parts, the site's chart hook, and the trend points and chart |
 | `campaign_toolkit/link_preflight.py` | the link preflight: each declared vendor/baseline link line is linked and loaded before a build |
+| `campaign_toolkit/check_suites.py`, `campaign_toolkit/rehearsal.py` | the static suite check; rehearsal records and the submit gate |
 | `campaign_toolkit/quiet_cell.py` | Slurm job-side `<ram_root>/<job_id>` staging (profile-configured, fail-closed) and user-unit quiet/restore/verify harness |
 | `campaign_toolkit/submit.py` | Slurm submission runner (`campaign-submit`, dry-run by default, explicit `--submit`) with target-host path resolution, `BatchMode` `test -e` verification, target `pinned.sh` boundary-protocol check, printed link preflight, and exact `sbatch` preview |
 | `scripts/submit.py` | thin executable shim invoking `campaign_toolkit.submit:main` |
