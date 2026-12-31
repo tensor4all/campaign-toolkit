@@ -71,7 +71,8 @@ submitted thread rows, the measured revisions and the toolkit revision (both the
 and the submitting toolkit are compared); the comparison names every changed item, and the
 report line names the host and time of the rehearsal (`[rehearsal] passed on <host> at
 <time>`). The gate matches records to the suites named by `--suite` (or by
-`benchmarks/submit.yaml`), so a submission that names no suite is refused. `campaign-submit`
+`benchmarks/submit.yaml`), so a submission that names no suite is refused unless
+`benchmarks/submit.yaml` names the suite, or an override is given. `campaign-submit`
 searches `target/rehearsals/` unless `--rehearsal-record PATH` names a record on the target host
 (a relative path is resolved against the campaign root). A missing or stale record is refused;
 `--rehearsal-override "<reason>"` overrides it only with a non-blank written reason, which is
@@ -87,8 +88,12 @@ them with `afterok` (`--kill-on-invalid-dep=yes`), so a failed rehearsal cancels
 The target-host-only checks - path resolution and existence, `pinned.sh` boundary protocol,
 link preflight, saved-run and dependency checks - stay in the preflight of `campaign-submit`.
 In a managed chain the pilot and the following cells share one identity hash over the whole
-submission flags, so pass the same `--rehearsal-job` / `--rehearsal-override` flags when
-resuming with `--pilot-job-id`.
+submission flags, so pass the same `--rehearsal-job` flags when resuming with
+`--pilot-job-id`. A chain started with `--rehearsal-override` cannot currently be resumed with
+`--pilot-job-id`: the pilot's `record_run` refreshes the rehearsal record, and the exported
+override carries that record's path, host and time, so the identity hash changes and the
+resume is refused with exit 2 (`chain requires a completed matching pilot`); tracked in a
+separate issue.
 
 **Measured, not accepted.** When the timing is complete and `validate_run`, `report_run` or the
 publication refuses the run, the recorder writes `<run_dir>/STATE`
