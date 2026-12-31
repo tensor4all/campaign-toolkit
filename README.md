@@ -88,12 +88,11 @@ them with `afterok` (`--kill-on-invalid-dep=yes`), so a failed rehearsal cancels
 The target-host-only checks - path resolution and existence, `pinned.sh` boundary protocol,
 link preflight, saved-run and dependency checks - stay in the preflight of `campaign-submit`.
 In a managed chain the pilot and the following cells share one identity hash over the whole
-submission flags, so pass the same `--rehearsal-job` flags when resuming with
-`--pilot-job-id`. A chain started with `--rehearsal-override` cannot currently be resumed with
-`--pilot-job-id`: the pilot's `record_run` refreshes the rehearsal record, and the exported
-override carries that record's path, host and time, so the identity hash changes and the
-resume is refused with exit 2 (`chain requires a completed matching pilot`); tracked in a
-separate issue.
+submission flags, so pass the same `--rehearsal-job` or `--rehearsal-override` flags when
+resuming with `--pilot-job-id`. The exported override records the matched record's path, host
+and time for the run's `rehearsal-override.json`, but those record fields are left out of the
+identity hash, so a pilot that refreshes the rehearsal record does not invalidate the resume;
+the override reason and the other submission flags still change the hash.
 
 **Measured, not accepted.** When the timing is complete and `validate_run`, `report_run` or the
 publication refuses the run, the recorder writes `<run_dir>/STATE`
