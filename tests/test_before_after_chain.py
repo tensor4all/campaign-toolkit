@@ -483,6 +483,44 @@ class BeforeAfterChainTests(unittest.TestCase):
         self.assertEqual(payload["revisions"], {"before": BEFORE_REV, "after": AFTER_REV})
         self.assertEqual([j["threads"] for j in payload["jobs"]], [1, 8, 16])
 
+    def test_failed_later_sbatch_reports_already_submitted_job_ids(self):
+        self._write_chain({
+            "kind": "before_after",
+            "job_name": "fft396",
+            "revisions": {"before": BEFORE_REV, "after": AFTER_REV},
+            "rounds": 3,
+            "time": "00:50:00",
+            "build": {"command": ["echo", "build"]},
+            "cell": {"command": ["echo", "{side}"]},
+            "jobs": [1, 8, 16],
+        })
+        for json_mode in (False, True):
+            with self.subTest(json_mode=json_mode):
+                self.fake_slurm = FakeSlurm()
+                real = self.fake_slurm.sbatch
+                calls = []
+
+                def failing(argv, real=real, calls=calls):
+                    calls.append(list(argv))
+                    if len(calls) == 3:
+                        return submit.CommandResult(1, "", "sbatch: error: batch job submission failed")
+                    return real(argv)
+
+                args = ("--json",) if json_mode else ()
+                rc, out, err = self._cli(*args, sbatch_runner=failing)
+                self.assertNotEqual(rc, 0)
+                self.assertEqual(len(self.fake_slurm.order), 2)
+                build_id, cell_id = self.fake_slurm.order
+                if json_mode:
+                    payload = json.loads(out)
+                    self.assertEqual(
+                        [item["job_id"] for item in payload["submitted_jobs"]], [build_id, cell_id])
+                    self.assertIn("sbatch: error", payload["error"])
+                else:
+                    self.assertIn(build_id, out + err)
+                    self.assertIn(cell_id, out + err)
+                self.assertIn("still queued", out + err)
+
     def test_static_policy_rejections(self):
         base = {
             "kind": "before_after",
@@ -500,10 +538,18 @@ class BeforeAfterChainTests(unittest.TestCase):
             ("job rounds < 3", {**base, "jobs": [{"threads": 1, "rounds": 2}]}, "integer >= 3"),
             ("step rounds < 3", {**base, "cell": {"command": ["echo"], "rounds": 1}}, "integer >= 3"),
             ("default time > 60m", {**base, "time": "01:01:00"}, "60-minute limit"),
+            ("default time > 60m with job times", {
+                **base, "time": "01:01:00",
+                "build": {"command": ["echo"], "time": "00:10:00"},
+                "jobs": [{"threads": 1, "time": "00:10:00"}],
+            }, "60-minute limit"),
             ("build time > 60m", {**base, "build": {"command": ["echo"], "time": "01:30:00"}}, "60-minute limit"),
             ("cell time > 60m", {**base, "jobs": [{"threads": 1, "time": "65"}]}, "60-minute limit"),
             ("bad before rev", {**base, "revisions": {"before": "main", "after": AFTER_REV}}, "7 to 40 hex"),
             ("bad after rev", {**base, "revisions": {"before": BEFORE_REV, "after": "HEAD"}}, "7 to 40 hex"),
+            ("before equals after", {
+                **base, "revisions": {"before": BEFORE_REV, "after": BEFORE_REV},
+            }, "must differ"),
             ("duplicate job name", {**base, "jobs": [1, 1]}, "duplicate job name"),
             ("job name collides with build", {**base, "jobs": [{"threads": 1, "name": "build"}]}, "duplicate job name"),
             ("rehearsal name collides with build", {
@@ -563,6 +609,18 @@ class BeforeAfterChainTests(unittest.TestCase):
         rc, out, err = self._cli("--rehearsal-override", "   ")
         self.assertEqual(rc, 2, out + err)
         self.assertIn("written reason", err)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+        # --rehearsal-job without a rehearsal: block is refused (record_run rehearses only HEAD).
+        rc, out, err = self._cli("--rehearsal-job")
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("rehearsal:", err)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+        # --output is refused: every job would write to the same file.
+        rc, out, err = self._cli("--output", "run.log")
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("output", err)
         self.assertEqual(self.fake_slurm.calls, [])
 
         # Foreign afterok is refused; foreign after:<id> + --after-foreign + --reason attaches to build only.
@@ -673,6 +731,44 @@ class BeforeAfterChainTests(unittest.TestCase):
         self.assertIn("--dependency=afterok:501,afterany:502", " ".join(remote_calls[2]))
 
 
+class BeforeAfterSavedRunTests(unittest.TestCase):
+    def test_saved_run_check_reports_both_before_and_after_revisions(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        tmp = Path(directory)
+        spec = submit.JobSpec(
+            profile="fixture-host",
+            suites=("fixture-suite",),
+            vendor="mkl",
+            threads=(1,),
+            rev=AFTER_REV,
+            revisions=(("before", BEFORE_REV), ("after", AFTER_REV)),
+        )
+        runs = [
+            {"run_dir": "/campaign/run-before", "suite_id": "fixture-suite", "arm": "mkl",
+             "profile": "fixture-host", "rev": BEFORE_REV,
+             "rows": [("warm", "square", "f64", "", "4", "4", "4", "1")]},
+            {"run_dir": "/campaign/run-after", "suite_id": "fixture-suite", "arm": "mkl",
+             "profile": "fixture-host", "rev": AFTER_REV,
+             "rows": [("warm", "square", "f64", "", "4", "4", "4", "1")]},
+        ]
+
+        def ssh(cmd):
+            self.assertIn("ctk-saved-runs", " ".join(cmd))
+            return submit.CommandResult(
+                0, json.dumps({"states": [], "runs": runs, "head": None}) + "\n", "")
+
+        resolved = {
+            "entries": [submit.ResolvedPath("python", sys.executable, "--python")],
+            "workdir": str(tmp),
+            "data_dir": str(tmp),
+        }
+        with self.assertRaises(submit.SubmitError) as ctx:
+            submit.check_saved_runs(spec, resolved, ssh_runner=ssh)
+        lines = ctx.exception.output
+        self.assertIn("/campaign/run-before", lines)
+        self.assertIn("/campaign/run-after", lines)
+
+
 class BeforeAfterRealRehearsalTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
@@ -775,6 +871,16 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
         rc, text = self._cli()
         self.assertEqual(rc, 1, text)
         self.assertIn("thread rows changed", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_missing_paired_record_hint_names_make_record_not_single_revision_rehearsal(self):
+        self.record_path.unlink()
+        self._write_chain()
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("make_record", text)
+        self.assertIn("upstream", text)
+        self.assertNotIn("record_run <profile> <suite> --rehearse-only", text)
         self.assertEqual(self.fake_slurm.calls, [])
 
     def test_rehearsal_override_exports_override_to_every_job(self):

@@ -519,7 +519,10 @@ def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Run
         raise SubmitError(f"cannot read the saved runs under {scan_dir} on {spec.host or 'local host'}: {exc}") from exc
     if details is not None:
         details["head"] = head
-    rev = (spec.rev or head or "").lower() or None
+    if spec.revisions:
+        revs = [str(value).lower() for _, value in spec.revisions if value]
+    else:
+        revs = [(spec.rev or head or "").lower() or None]
     matches = [record for record in states if saved_run_matches(spec, record)]
     if spec.cells:
         # A refusal for a different measured cell must not stop an exact cell submission.
@@ -527,7 +530,15 @@ def check_saved_runs(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Run
         by_dir = {run["run_dir"]: run for run in runs if run["rows"]}
         matches = [record for record in matches if record["run_dir"] not in by_dir
                    or measured_cells(spec, by_dir[record["run_dir"]], None)]
-    repeated = [(run, label) for run in runs for label in measured_cells(spec, run, rev)]
+    repeated = []
+    seen_repeated = set()
+    for run in runs:
+        for rev in revs:
+            for label in measured_cells(spec, run, rev):
+                key = (run["run_dir"], label)
+                if key not in seen_repeated:
+                    seen_repeated.add(key)
+                    repeated.append((run, label))
     if not matches and not repeated:
         return []
     lines = [f"[saved] measured-not-accepted: {m['run_dir']}  (suite {m.get('suite_id')}, arm {m.get('arm')}, "
@@ -839,11 +850,23 @@ def check_rehearsal(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runn
     verdict["override_reason"] = reason or None
     verdict["lines"] = lines
     if not verdict["ok"] and not reason:
+        if getattr(spec, "revisions", ()):
+            wanted = ", ".join(f"{name}={value}" for name, value in spec.revisions)
+            hint = (
+                "Create a paired rehearsal record on the target host with "
+                "`campaign_toolkit.rehearsal.make_record(...)` naming the measured revisions "
+                f"({wanted}); include `upstream` when the campaign has an upstream checkout. "
+                "record_run --rehearse-only records only `library` and cannot satisfy a paired "
+                "record. Alternatively pass --rehearsal-job with a `rehearsal:` block, "
+                "or pass --rehearsal-override \"<reason>\"."
+            )
+        else:
+            hint = ("Rehearse again on the target host with "
+                    "`record_run <profile> <suite> --rehearse-only`, "
+                    "or pass --rehearsal-override \"<reason>\".")
         message = ("the rehearsal record is not valid for this submission:\n"
                    + "\n".join(f"  - {diff}" for diff in verdict["diffs"])
-                   + "\nRehearse again on the target host with "
-                     "`record_run <profile> <suite> --rehearse-only`, "
-                     "or pass --rehearsal-override \"<reason>\".")
+                   + "\n" + hint)
         raise SubmitError(message, exit_code=1)
     return verdict
 

@@ -24,11 +24,9 @@ from . import rehearsal
 from .submit import (
     SHORT_JOB_MAX_SECONDS,
     SubmitError,
-    _rehearsal_job_specs,
     format_dry_run_report,
     parse_slurm_time,
     preflight_submit,
-    rehearsal_declarations,
     run_submit,
     validate_caller_sbatch_args,
     validate_dependencies,
@@ -248,6 +246,8 @@ def _load_before_after(path, data, spec, args):
         for side, rev in (("before", before), ("after", after)):
             if not isinstance(rev, str) or not _REV_RE.fullmatch(rev):
                 raise ValueError(f"revisions.{side} must be 7 to 40 hex digits, got {rev!r}")
+        if rehearsal.same_commit(before, after):
+            raise ValueError(f"revisions.before and revisions.after must differ, got {before!r}")
         rounds = _validate_rounds(data.get("rounds", 3), "rounds")
         default_time = (
             args.time if args.time is not None
@@ -544,11 +544,11 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
             exit_code=2,
         )
     if (spec.script or spec.wrap or spec.sbatch_args or spec.threads or spec.cells or
-            spec.rev or spec.error or spec.export or
+            spec.rev or spec.error or spec.output or spec.export or
             any(key.startswith("SBATCH_") for key in os.environ)):
         raise SubmitError(
             "before_after chains manage payload, dependencies, threads, cell selectors, "
-            "revisions, stderr and Slurm options themselves",
+            "revisions, stderr, output and Slurm options themselves",
             exit_code=2,
         )
     if spec.rehearsal_job and spec.rehearsal_override is not None:
@@ -561,6 +561,14 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
     cfg = _load_before_after(Path(args.chain), data, spec, args)
     # Validate placeholders early before touching any remote host.
     _prepare_before_after_payloads(cfg, spec.python)
+    if spec.rehearsal_job and cfg["rehearsal"] is None:
+        raise SubmitError(
+            "before_after --rehearsal-job requires a 'rehearsal:' block in the chain file: "
+            "record_run --rehearse-only records only HEAD (after), not the paired before/after "
+            "revisions; create a paired record with campaign_toolkit.rehearsal.make_record, "
+            "or pass --rehearsal-override \"<reason>\"",
+            exit_code=2,
+        )
 
     all_threads = tuple(sorted({job["threads"] for job in cfg["jobs"]}))
     base_spec = replace(
@@ -592,7 +600,6 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
         is_submit=bool(args.submit),
         ssh_runner=ssh_runner,
         require_rehearsal=not use_rehearsal_job,
-        check_rehearsal_head=bool(use_rehearsal_job and cfg["rehearsal"] is None),
         require_binary=bool(base_spec.binary),
     )
 
@@ -608,21 +615,14 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
     # Check every job's wrap directives before submitting anything.
     rehearsal_specs = []
     if use_rehearsal_job:
-        if rehearsal_payload is not None:
-            rehearsal_specs = [replace(
-                base_spec,
-                dependency=None, after_foreign=(), foreign_reason=None,
-                time=cfg["rehearsal"]["time"],
-                job_name=f"{cfg['job_name']}-{cfg['rehearsal']['name']}",
-                wrap=wrap_for("--run-paired-build", rehearsal_payload),
-                rehearsal_job=False, rehearsal_override=None,
-            )]
-        else:
-            rehearsal_specs = _rehearsal_job_specs(
-                replace(base_spec, python=target_python),
-                rehearsal_declarations(base_spec, preflight["resolved"], ssh_runner=ssh_runner),
-            )
-            rehearsal_specs = [replace(item, exclusive=True) for item in rehearsal_specs]
+        rehearsal_specs = [replace(
+            base_spec,
+            dependency=None, after_foreign=(), foreign_reason=None,
+            time=cfg["rehearsal"]["time"],
+            job_name=f"{cfg['job_name']}-{cfg['rehearsal']['name']}",
+            wrap=wrap_for("--run-paired-build", rehearsal_payload),
+            rehearsal_job=False, rehearsal_override=None,
+        )]
 
     build_wrap = wrap_for("--run-paired-build", build_payload)
     cell_wraps = [wrap_for("--run-paired-job", payload) for payload in job_payloads]
@@ -634,22 +634,74 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
     foreign_pending = bool(spec.dependency)
     rehearsal_results = []
     rehearsal_ids = []
-    for idx, reh_spec in enumerate(rehearsal_specs, 1):
-        reh_dep_parts = []
+    submitted_jobs = []
+    build_dep = None
+    build_res = None
+    build_id = "<build>"
+    cell_results = []
+    try:
+        for idx, reh_spec in enumerate(rehearsal_specs, 1):
+            reh_dep_parts = []
+            if rehearsal_ids:
+                reh_dep_parts.append(f"afterok:{rehearsal_ids[-1]}")
+            if foreign_pending and spec.dependency:
+                reh_dep_parts.append(spec.dependency)
+            reh_dep = ",".join(reh_dep_parts) or None
+            reh_job = replace(
+                reh_spec,
+                dependency=reh_dep,
+                after_foreign=tuple(spec.after_foreign) if foreign_pending else (),
+                foreign_reason=spec.foreign_reason if foreign_pending else None,
+            )
+            foreign_pending = False
+            res = run_submit(
+                reh_job,
+                submit=bool(args.submit),
+                wait=False,
+                ssh_runner=ssh_runner,
+                sbatch_runner=sbatch_runner,
+                require_rehearsal=False,
+                require_binary=False,
+                preflight=preflight,
+                known_chain_ids=tuple(rehearsal_ids),
+            )
+            if args.submit:
+                reh_id = res.get("job_id") or ""
+                if not re.fullmatch(r"[1-9][0-9]*", reh_id):
+                    raise SubmitError(f"rehearsal job submission returned no job id: {reh_id!r}")
+                submitted_jobs.append({"role": "rehearsal", "name": reh_job.job_name, "job_id": reh_id})
+            else:
+                reh_id = f"<rehearsal-{idx}>" if len(rehearsal_specs) > 1 else "<rehearsal>"
+            rehearsal_ids.append(reh_id)
+            rehearsal_results.append({
+                "name": reh_job.job_name,
+                "time": reh_job.time,
+                "job_id": res.get("job_id") if args.submit else None,
+                "placeholder_id": reh_id,
+                "sbatch_argv": res["sbatch_argv"],
+                "sbatch_exec_argv": res["sbatch_exec_argv"],
+                "sbatch_line": res["sbatch_line"],
+            })
+
+        build_dep_parts = []
         if rehearsal_ids:
-            reh_dep_parts.append(f"afterok:{rehearsal_ids[-1]}")
+            build_dep_parts.append("afterok:" + ":".join(rehearsal_ids))
         if foreign_pending and spec.dependency:
-            reh_dep_parts.append(spec.dependency)
-        reh_dep = ",".join(reh_dep_parts) or None
-        reh_job = replace(
-            reh_spec,
-            dependency=reh_dep,
+            build_dep_parts.append(spec.dependency)
+        build_dep = ",".join(build_dep_parts) or None
+        build_spec = replace(
+            base_spec,
+            dependency=build_dep,
             after_foreign=tuple(spec.after_foreign) if foreign_pending else (),
             foreign_reason=spec.foreign_reason if foreign_pending else None,
+            rehearsal_job=False,
+            time=cfg["build"]["time"],
+            job_name=f"{cfg['job_name']}-{cfg['build']['name']}",
+            wrap=build_wrap,
         )
         foreign_pending = False
-        res = run_submit(
-            reh_job,
+        build_res = run_submit(
+            build_spec,
             submit=bool(args.submit),
             wait=False,
             ssh_runner=ssh_runner,
@@ -660,107 +712,95 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
             known_chain_ids=tuple(rehearsal_ids),
         )
         if args.submit:
-            reh_id = res.get("job_id") or ""
-            if not re.fullmatch(r"[1-9][0-9]*", reh_id):
-                raise SubmitError(f"rehearsal job submission returned no job id: {reh_id!r}")
+            build_id = build_res.get("job_id") or ""
+            if not re.fullmatch(r"[1-9][0-9]*", build_id):
+                raise SubmitError(f"build job submission returned no job id: {build_id!r}")
+            submitted_jobs.append({"role": "build", "name": build_spec.job_name, "job_id": build_id})
         else:
-            reh_id = f"<rehearsal-{idx}>" if len(rehearsal_specs) > 1 else "<rehearsal>"
-        rehearsal_ids.append(reh_id)
-        rehearsal_results.append({
-            "name": reh_job.job_name,
-            "time": reh_job.time,
-            "job_id": res.get("job_id") if args.submit else None,
-            "placeholder_id": reh_id,
-            "sbatch_argv": res["sbatch_argv"],
-            "sbatch_exec_argv": res["sbatch_exec_argv"],
-            "sbatch_line": res["sbatch_line"],
-        })
+            build_id = "<build>"
 
-    build_dep_parts = []
-    if rehearsal_ids:
-        build_dep_parts.append("afterok:" + ":".join(rehearsal_ids))
-    if foreign_pending and spec.dependency:
-        build_dep_parts.append(spec.dependency)
-    build_dep = ",".join(build_dep_parts) or None
-    build_spec = replace(
-        base_spec,
-        dependency=build_dep,
-        after_foreign=tuple(spec.after_foreign) if foreign_pending else (),
-        foreign_reason=spec.foreign_reason if foreign_pending else None,
-        rehearsal_job=False,
-        time=cfg["build"]["time"],
-        job_name=f"{cfg['job_name']}-{cfg['build']['name']}",
-        wrap=build_wrap,
-    )
-    foreign_pending = False
-    build_res = run_submit(
-        build_spec,
-        submit=bool(args.submit),
-        wait=False,
-        ssh_runner=ssh_runner,
-        sbatch_runner=sbatch_runner,
-        require_rehearsal=False,
-        require_binary=False,
-        preflight=preflight,
-        known_chain_ids=tuple(rehearsal_ids),
-    )
-    if args.submit:
-        build_id = build_res.get("job_id") or ""
-        if not re.fullmatch(r"[1-9][0-9]*", build_id):
-            raise SubmitError(f"build job submission returned no job id: {build_id!r}")
-    else:
-        build_id = "<build>"
-
-    cell_results = []
-    prev_cell_id = None
-    for idx, (job_cfg, cell_wrap) in enumerate(zip(cfg["jobs"], cell_wraps), 1):
-        dep_parts = [f"afterok:{build_id}"]
-        if prev_cell_id is not None:
-            dep_parts.append(f"afterany:{prev_cell_id}")
-        cell_dep = ",".join(dep_parts)
-        known_ids = tuple(item for item in (build_id, prev_cell_id) if item)
-        cell_spec = replace(
-            base_spec,
-            dependency=cell_dep,
-            after_foreign=(),
-            foreign_reason=None,
-            rehearsal_job=False,
-            threads=(job_cfg["threads"],),
-            time=job_cfg["time"],
-            job_name=f"{cfg['job_name']}-{job_cfg['name']}",
-            wrap=cell_wrap,
-        )
-        cell_res = run_submit(
-            cell_spec,
-            submit=bool(args.submit),
-            wait=False,
-            ssh_runner=ssh_runner,
-            sbatch_runner=sbatch_runner,
-            require_rehearsal=False,
-            require_binary=False,
-            preflight=preflight,
-            known_chain_ids=known_ids,
-        )
-        if args.submit:
-            cell_id = cell_res.get("job_id") or ""
-            if not re.fullmatch(r"[1-9][0-9]*", cell_id):
-                raise SubmitError(f"cell job {job_cfg['name']!r} submission returned no job id: {cell_id!r}")
-        else:
-            cell_id = f"<cell-{idx}>"
-        prev_cell_id = cell_id
-        cell_results.append({
-            "name": job_cfg["name"],
-            "threads": job_cfg["threads"],
-            "rounds": job_cfg["rounds"],
-            "steps": [step["name"] for step in job_cfg["steps"]],
-            "time": job_cfg["time"],
-            "dependency": cell_dep,
-            "job_id": cell_res.get("job_id") if args.submit else None,
-            "placeholder_id": cell_id,
-            "sbatch_argv": cell_res["sbatch_argv"],
-            "sbatch_exec_argv": cell_res["sbatch_exec_argv"],
-            "sbatch_line": cell_res["sbatch_line"],
-        })
+        prev_cell_id = None
+        for idx, (job_cfg, cell_wrap) in enumerate(zip(cfg["jobs"], cell_wraps), 1):
+            dep_parts = [f"afterok:{build_id}"]
+            if prev_cell_id is not None:
+                dep_parts.append(f"afterany:{prev_cell_id}")
+            cell_dep = ",".join(dep_parts)
+            known_ids = tuple(item for item in (build_id, prev_cell_id) if item)
+            cell_spec = replace(
+                base_spec,
+                dependency=cell_dep,
+                after_foreign=(),
+                foreign_reason=None,
+                rehearsal_job=False,
+                threads=(job_cfg["threads"],),
+                time=job_cfg["time"],
+                job_name=f"{cfg['job_name']}-{job_cfg['name']}",
+                wrap=cell_wrap,
+            )
+            cell_res = run_submit(
+                cell_spec,
+                submit=bool(args.submit),
+                wait=False,
+                ssh_runner=ssh_runner,
+                sbatch_runner=sbatch_runner,
+                require_rehearsal=False,
+                require_binary=False,
+                preflight=preflight,
+                known_chain_ids=known_ids,
+            )
+            if args.submit:
+                cell_id = cell_res.get("job_id") or ""
+                if not re.fullmatch(r"[1-9][0-9]*", cell_id):
+                    raise SubmitError(f"cell job {job_cfg['name']!r} submission returned no job id: {cell_id!r}")
+                submitted_jobs.append({"role": "cell", "name": job_cfg["name"], "job_id": cell_id})
+            else:
+                cell_id = f"<cell-{idx}>"
+            prev_cell_id = cell_id
+            cell_results.append({
+                "name": job_cfg["name"],
+                "threads": job_cfg["threads"],
+                "rounds": job_cfg["rounds"],
+                "steps": [step["name"] for step in job_cfg["steps"]],
+                "time": job_cfg["time"],
+                "dependency": cell_dep,
+                "job_id": cell_res.get("job_id") if args.submit else None,
+                "placeholder_id": cell_id,
+                "sbatch_argv": cell_res["sbatch_argv"],
+                "sbatch_exec_argv": cell_res["sbatch_exec_argv"],
+                "sbatch_line": cell_res["sbatch_line"],
+            })
+    except SubmitError as exc:
+        message = exc.message
+        if submitted_jobs:
+            ids = ", ".join(
+                f"{item['role']} {item['name']}={item['job_id']}" for item in submitted_jobs)
+            message = f"{message}\nAlready submitted jobs are still queued in Slurm: {ids}"
+        if args.json:
+            partial = {
+                "kind": "before_after",
+                "dry_run": not bool(args.submit),
+                "submitted": bool(args.submit),
+                "host": spec.host,
+                "revisions": {"before": cfg["before"], "after": cfg["after"]},
+                "rounds": cfg["rounds"],
+                "rehearsal": preflight["rehearsal_result"],
+                "rehearsal_jobs": rehearsal_results,
+                "jobs": cell_results,
+                "submitted_jobs": submitted_jobs,
+                "error": exc.message,
+            }
+            if build_res is not None:
+                partial["build"] = {
+                    "name": cfg["build"]["name"],
+                    "time": cfg["build"]["time"],
+                    "dependency": build_dep,
+                    "job_id": build_res.get("job_id") if args.submit else None,
+                    "sbatch_argv": build_res["sbatch_argv"],
+                    "sbatch_exec_argv": build_res["sbatch_exec_argv"],
+                    "sbatch_line": build_res["sbatch_line"],
+                }
+            print(json.dumps(partial, indent=2), file=out, flush=True)
+        raise SubmitError(message, exit_code=exc.exit_code, output=exc.output) from exc
 
     if args.json:
         summary = {
