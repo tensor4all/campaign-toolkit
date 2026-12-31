@@ -54,7 +54,7 @@ def _installed_git_commit(root):
 
 
 def _checkout_head_without_git(root):
-    """Read HEAD of a plain Git checkout when the `git` executable is not on PATH."""
+    """Read HEAD of a Git checkout (including a linked worktree) when `git` is not on PATH."""
     root = pathlib.Path(root)
     git_dir = root / ".git"
     if git_dir.is_file():
@@ -71,20 +71,29 @@ def _checkout_head_without_git(root):
     if not head.startswith("ref: "):
         return None
     ref = head.split(" ", 1)[1].strip()
-    for candidate in (git_dir / ref, git_dir / "packed-refs"):
-        try:
-            lines = candidate.read_text().splitlines()
-        except OSError:
-            continue
-        if candidate.name != "packed-refs":
-            value = lines[0].strip() if lines else ""
-            if re.fullmatch(r"[0-9a-fA-F]{40}", value):
-                return value
-        else:
-            for line in lines:
-                parts = line.split()
-                if len(parts) == 2 and parts[1] == ref and re.fullmatch(r"[0-9a-fA-F]{40}", parts[0]):
-                    return parts[0]
+    # A linked worktree keeps its HEAD here but shares refs with the main repository,
+    # whose git dir is named by `commondir` (usually `../..`).
+    try:
+        commondir = (git_dir / "commondir").read_text().strip()
+    except OSError:
+        commondir = ""
+    common_dir = (git_dir / commondir).resolve() if commondir else git_dir
+    bases = (git_dir,) if common_dir == git_dir else (git_dir, common_dir)
+    for base in bases:
+        for candidate in (base / ref, base / "packed-refs"):
+            try:
+                lines = candidate.read_text().splitlines()
+            except OSError:
+                continue
+            if candidate.name != "packed-refs":
+                value = lines[0].strip() if lines else ""
+                if re.fullmatch(r"[0-9a-fA-F]{40}", value):
+                    return value
+            else:
+                for line in lines:
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1] == ref and re.fullmatch(r"[0-9a-fA-F]{40}", parts[0]):
+                        return parts[0]
     return None
 
 
