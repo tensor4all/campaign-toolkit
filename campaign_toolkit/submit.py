@@ -1383,12 +1383,9 @@ def find_script_dependency_directive(text: str, *, script_path: str = "<script>"
 
 _SELF_LOCATION_PATTERNS = (
     re.compile(r"\bBASH_SOURCE\b"),
-    re.compile(r"\bdirname\b[^;|&]*\$(?:0(?![0-9])|\{0\})"),
-    re.compile(r"\b(?:readlink|realpath)\b[^;|&]*\$(?:0(?![0-9])|\{0\})"),
-    re.compile(r"\$\{0[%#/:+-]"),
-    re.compile(r"\$\([^)]*\$(?:0(?![0-9])|\{0\})"),
-    re.compile(r"\$(?:0(?![0-9])|\{0\})[^\s;|&]*/"),
-    re.compile(r"\bcd\b[^;|&]*\$(?:0(?![0-9])|\{0\})"),
+    re.compile(r"\b(?:dirname|readlink|realpath|cd)\b[^;|&]*(?:\$0(?![0-9])|\$\{0\})"),
+    re.compile(r"\$\{0%"),
+    re.compile(r"\$(?:0(?![0-9])|\{0\})[\"']?\)?/"),
 )
 
 
@@ -1428,6 +1425,16 @@ def find_script_self_location(text: str) -> tuple[int, str] | None:
     return None
 
 
+def _refuse_self_location(located: tuple[int, str], subject: str) -> None:
+    lineno, line = located
+    raise SubmitError(
+        f'{subject} line {lineno} locates itself through $0/BASH_SOURCE ({line}); '
+        'Slurm runs a spool copy: start the script with cd "$SLURM_SUBMIT_DIR" '
+        "and use paths from there",
+        exit_code=2,
+    )
+
+
 def verify_script_directives(
     spec: JobSpec,
     resolved: dict[str, Any],
@@ -1436,6 +1443,10 @@ def verify_script_directives(
 ) -> None:
     """Read the batch script on the target host and refuse forbidden directives or self-location."""
     if not spec.script:
+        if spec.wrap:
+            located = find_script_self_location(spec.wrap)
+            if located is not None:
+                _refuse_self_location(located, "--wrap payload")
         return
     entries: list[ResolvedPath] = resolved.get("entries") or []
     script_entry = next((e for e in entries if e.role == "script"), None)
@@ -1467,13 +1478,7 @@ def verify_script_directives(
         )
     located = find_script_self_location(res.stdout)
     if located is not None:
-        lineno, line = located
-        raise SubmitError(
-            f'batch script {script_path} line {lineno} locates itself through $0/BASH_SOURCE ({line}); '
-            'Slurm runs a spool copy: start the script with cd "$SLURM_SUBMIT_DIR" '
-            "and use paths from there",
-            exit_code=2,
-        )
+        _refuse_self_location(located, f"batch script {script_path}")
 
 
 def parse_boundary_protocol(text: str) -> tuple[str, int] | None:
