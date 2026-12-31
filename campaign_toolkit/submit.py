@@ -1381,13 +1381,60 @@ def find_script_dependency_directive(text: str, *, script_path: str = "<script>"
     return None
 
 
+_SELF_LOCATION_PATTERNS = (
+    re.compile(r"\bBASH_SOURCE\b"),
+    re.compile(r"\bdirname\b[^;|&]*\$(?:0(?![0-9])|\{0\})"),
+    re.compile(r"\b(?:readlink|realpath)\b[^;|&]*\$(?:0(?![0-9])|\{0\})"),
+    re.compile(r"\$\{0[%#/:+-]"),
+    re.compile(r"\$\([^)]*\$(?:0(?![0-9])|\{0\})"),
+    re.compile(r"\$(?:0(?![0-9])|\{0\})[^\s;|&]*/"),
+    re.compile(r"\bcd\b[^;|&]*\$(?:0(?![0-9])|\{0\})"),
+)
+
+
+def _strip_shell_comment(line: str) -> str:
+    """Drop an unquoted shell comment, leaving ``#`` inside quotes untouched."""
+    quote = None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+        elif quote == '"':
+            if ch == "\\":
+                i += 1
+            elif ch == '"':
+                quote = None
+        else:
+            if ch == "\\":
+                i += 1
+            elif ch in "'\"":
+                quote = ch
+            elif ch == "#" and (i == 0 or line[i - 1].isspace() or line[i - 1] in ";|&()<>"):
+                return line[:i]
+        i += 1
+    return line
+
+
+def find_script_self_location(text: str) -> tuple[int, str] | None:
+    """Return ``(lineno, stripped_line)`` for active code locating itself via ``$0``/``BASH_SOURCE``."""
+    for lineno, raw_line in enumerate(text.splitlines(), 1):
+        code = _strip_shell_comment(raw_line)
+        if not code.strip():
+            continue
+        if any(pattern.search(code) for pattern in _SELF_LOCATION_PATTERNS):
+            return lineno, raw_line.strip()
+    return None
+
+
 def verify_script_directives(
     spec: JobSpec,
     resolved: dict[str, Any],
     *,
     ssh_runner: Runner = default_runner,
 ) -> None:
-    """Read the batch script on the target host and refuse any ``#SBATCH`` dependency directive."""
+    """Read the batch script on the target host and refuse forbidden directives or self-location."""
     if not spec.script:
         return
     entries: list[ResolvedPath] = resolved.get("entries") or []
@@ -1416,6 +1463,15 @@ def verify_script_directives(
         raise SubmitError(
             f"batch script {script_path} line {lineno} sets a Slurm dependency ({line}); "
             "use --chain for afterok/afterany; pass other dependencies via --dependency",
+            exit_code=2,
+        )
+    located = find_script_self_location(res.stdout)
+    if located is not None:
+        lineno, line = located
+        raise SubmitError(
+            f'batch script {script_path} line {lineno} locates itself through $0/BASH_SOURCE ({line}); '
+            'Slurm runs a spool copy: start the script with cd "$SLURM_SUBMIT_DIR" '
+            "and use paths from there",
             exit_code=2,
         )
 
