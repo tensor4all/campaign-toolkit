@@ -174,7 +174,7 @@ def _validate_env_map(value, label):
     for k, v in value.items():
         if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
             raise ValueError(f"{label} has invalid variable name {k!r}")
-        if v is not None and not isinstance(v, (str, int, float)):
+        if isinstance(v, bool) or (v is not None and not isinstance(v, (str, int, float))):
             raise ValueError(f"{label}.{k} must be a string, number or null")
         out[k] = None if v is None else str(v)
     return out
@@ -305,7 +305,11 @@ def _load_before_after(path, data, spec, args):
         if not isinstance(raw_jobs, list) or not raw_jobs:
             raise ValueError("jobs must be a nonempty list")
         jobs = []
-        seen_names = set()
+        seen_names = {build["name"]}
+        if rehearsal_cfg is not None:
+            if rehearsal_cfg["name"] in seen_names:
+                raise ValueError(f"duplicate job name {rehearsal_cfg['name']!r} (collides with build.name)")
+            seen_names.add(rehearsal_cfg["name"])
         for idx, raw_job in enumerate(raw_jobs, 1):
             label = f"jobs[{idx - 1}]"
             if isinstance(raw_job, int) and not isinstance(raw_job, bool):
@@ -340,7 +344,7 @@ def _load_before_after(path, data, spec, args):
                 if not isinstance(raw_job_steps, list) or not raw_job_steps:
                     raise ValueError(f"{label}.steps must be a nonempty list")
                 job_steps = [
-                    _parse_step(item, s_idx, job_rounds, _STEP_KEYS, f"{label}.steps[{s_idx - 1}]")
+                    _parse_step(item, s_idx, job_rounds, _CELL_KEYS, f"{label}.steps[{s_idx - 1}]")
                     for s_idx, item in enumerate(raw_job_steps, 1)
                 ]
             elif shared_steps is not None:
@@ -547,6 +551,10 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
             "revisions, stderr and Slurm options themselves",
             exit_code=2,
         )
+    if spec.rehearsal_job and spec.rehearsal_override is not None:
+        raise SubmitError("--rehearsal-job and --rehearsal-override are mutually exclusive", exit_code=2)
+    if spec.rehearsal_override is not None and not spec.rehearsal_override.strip():
+        raise SubmitError("a rehearsal override requires a written reason", exit_code=2)
     validate_caller_sbatch_args(spec)
     foreign_records = _validate_chain_foreign_dependency(spec)
 
@@ -1261,8 +1269,11 @@ def _worker(receipt, argv):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--run-paired-build":
-        sys.exit(_run_paired_build(sys.argv[2]))
-    if len(sys.argv) == 3 and sys.argv[1] == "--run-paired-job":
-        sys.exit(_run_paired_job(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] in ("--run-paired-build", "--run-paired-job"):
+        try:
+            runner = _run_paired_build if sys.argv[1] == "--run-paired-build" else _run_paired_job
+            sys.exit(runner(sys.argv[2]))
+        except SubmitError as exc:
+            print(f"ERROR: {exc.message}", file=sys.stderr)
+            sys.exit(exc.exit_code)
     sys.exit(_worker(sys.argv[1], sys.argv[2:]))

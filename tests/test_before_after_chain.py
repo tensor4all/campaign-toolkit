@@ -505,6 +505,15 @@ class BeforeAfterChainTests(unittest.TestCase):
             ("bad before rev", {**base, "revisions": {"before": "main", "after": AFTER_REV}}, "7 to 40 hex"),
             ("bad after rev", {**base, "revisions": {"before": BEFORE_REV, "after": "HEAD"}}, "7 to 40 hex"),
             ("duplicate job name", {**base, "jobs": [1, 1]}, "duplicate job name"),
+            ("job name collides with build", {**base, "jobs": [{"threads": 1, "name": "build"}]}, "duplicate job name"),
+            ("rehearsal name collides with build", {
+                **base, "rehearsal": {"name": "build", "command": ["echo", "reh"]},
+            }, "duplicate job name"),
+            ("bool env value", {**base, "build": {"command": ["echo"], "env": {"FLAG": True}}}, "string, number or null"),
+            ("per-job step threads key", {
+                **base, "cell": None,
+                "jobs": [{"threads": 1, "steps": [{"name": "s", "threads": [1], "command": ["echo"]}]}],
+            }, "unknown key"),
             ("job matches 0 steps", {
                 **base, "cell": None, "steps": [{"name": "only16", "threads": [16], "command": ["echo"]}],
                 "jobs": [1, 16],
@@ -544,6 +553,17 @@ class BeforeAfterChainTests(unittest.TestCase):
             rc, out, err = self._cli(*bad_args)
             self.assertEqual(rc, 2, out + err)
             self.assertEqual(self.fake_slurm.calls, [])
+
+        # --rehearsal-job and --rehearsal-override are mutually exclusive; empty override is refused.
+        rc, out, err = self._cli("--rehearsal-job", "--rehearsal-override", "already rehearsed")
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("mutually exclusive", err)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+        rc, out, err = self._cli("--rehearsal-override", "   ")
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("written reason", err)
+        self.assertEqual(self.fake_slurm.calls, [])
 
         # Foreign afterok is refused; foreign after:<id> + --after-foreign + --reason attaches to build only.
         rc, out, err = self._cli("--dependency", "afterok:99", "--after-foreign", "99", "--reason", "wait")
