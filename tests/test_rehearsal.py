@@ -998,5 +998,37 @@ class RehearsalTest(unittest.TestCase):
         self.assertTrue(acceptance["published"])
 
 
+class CheckoutHeadWithoutGitTest(unittest.TestCase):
+    def test_linked_worktree_on_branch_resolves_head_without_git(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="linked-worktree-")).resolve()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        env = dict(
+            os.environ,
+            HOME=str(tmp),
+            GIT_AUTHOR_NAME="fixture",
+            GIT_AUTHOR_EMAIL="fixture@example.invalid",
+            GIT_COMMITTER_NAME="fixture",
+            GIT_COMMITTER_EMAIL="fixture@example.invalid",
+        )
+        main = tmp / "main"
+        main.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=main, env=env, check=True)
+        (main / "file").write_text("fixture\n")
+        subprocess.run(["git", "add", "file"], cwd=main, env=env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "fixture"], cwd=main, env=env, check=True)
+        worktree = tmp / "linked"
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "feature", str(worktree)],
+                       cwd=main, env=env, check=True)
+        expected = subprocess.run(["git", "rev-parse", "HEAD"], cwd=worktree, env=env,
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        self.assertTrue((worktree / ".git").is_file())
+        empty_bin = tmp / "empty-bin"
+        empty_bin.mkdir()
+        with mock.patch.dict(os.environ, {"PATH": str(empty_bin)}):
+            self.assertEqual(run_state._checkout_head_without_git(worktree), expected)
+            with mock.patch.object(run_state, "TOOLKIT_ROOT", worktree):
+                self.assertEqual(run_state.toolkit_commit(), expected)
+
+
 if __name__ == "__main__":
     unittest.main()
