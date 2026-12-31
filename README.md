@@ -55,8 +55,10 @@ A job therefore records its arms directly, one invocation per arm, with the same
 for arm in mkl aocl; do python3 scripts/record_run.py "$profile" "$suite" --vendor "$arm" --job-arms mkl,aocl || exit; done
 ```
 
-`--rehearse-only` is optional: it checks the one arm it names, without timing or recording anything,
-for example `python3 scripts/record_run.py <profile> <suite> --vendor mkl --rehearse-only`.
+`--rehearse-only` publishes no measurement: it checks the one arm it names and writes the
+rehearsal record that `campaign-submit` requires, for example
+`python3 scripts/record_run.py <profile> <suite> --vendor mkl --rehearse-only`. It is optional
+only for a direct `record_run` call, which preflights the job's selected arms itself.
 
 **Rehearsal records and the submission gate.** A passed rehearsal writes a JSON record under
 `<campaign>/target/rehearsals/<profile>/<suite>/<arm>/<revision>.json` (`none` / `no-revision`
@@ -65,11 +67,16 @@ the campaign descriptor and the campaign scripts (build, collector and protocol 
 included), the toolkit revision, the measured revisions, the arms, the thread rows, the host
 and the time. `campaign-submit` and managed chains refuse to submit unless every named suite and
 arm has a record on the target host that matches the current files, the target host name, the
-submitted thread rows and the measured revision; the comparison names every changed item, and
-the report line names the host and time of the rehearsal (`[rehearsal] passed on <host> at
-<time>`). A missing or stale record is refused; `--rehearsal-override "<reason>"` overrides it
-only with a non-blank written reason, which is exported to the job as
-`CAMPAIGN_REHEARSAL_OVERRIDE` and stored with the run as `<run_dir>/rehearsal-override.json`.
+submitted thread rows, the measured revisions and the toolkit revision (both the target toolkit
+and the submitting toolkit are compared); the comparison names every changed item, and the
+report line names the host and time of the rehearsal (`[rehearsal] passed on <host> at
+<time>`). The gate matches records to the suites named by `--suite` (or by
+`benchmarks/submit.yaml`), so a submission that names no suite is refused. `campaign-submit`
+searches `target/rehearsals/` unless `--rehearsal-record PATH` names a record on the target host
+(a relative path is resolved against the campaign root). A missing or stale record is refused;
+`--rehearsal-override "<reason>"` overrides it only with a non-blank written reason, which is
+exported to the job as `CAMPAIGN_REHEARSAL_OVERRIDE` and stored with the run as
+`<run_dir>/rehearsal-override.json`.
 
 A suite whose profile belongs to another host (for example an `evo2-zen5-16c` suite on `evo`)
 cannot be faithfully rehearsed elsewhere: its CPU sets name CPUs the other host does not have,
@@ -904,11 +911,15 @@ Without `--submit`, a managed chain previews its first submission only.
 
 ### Single jobs
 
-`campaign-submit` (`python3 scripts/submit.py` / `python3 -m campaign_toolkit.submit`) first
-requires a passed rehearsal record on the target host (see above; `--rehearsal-override` and
-`--rehearsal-job` are the two ways past a missing or stale record), then runs a fail-closed
-target-host preflight by default and submits nothing unless `--submit` is explicitly passed (`--dry-run` is accepted and equivalent to a plain call; `--submit` runs the exact same
-preflight first and submits only after every check passes):
+`campaign-submit` (`python3 scripts/submit.py` / `python3 -m campaign_toolkit.submit`) runs a
+fail-closed target-host preflight on every call, dry run and `--submit` alike, and submits
+nothing unless `--submit` is explicitly passed (`--dry-run` is accepted and equivalent to a
+plain call; `--submit` runs the exact same preflight first and submits only after every check
+passes). The preflight checks, in order: target-host path resolution and remote existence
+verification, script directives, `pinned.sh` boundary protocol and saved runs; then the
+rehearsal record on the target host (see above; `--rehearsal-override` and `--rehearsal-job`
+are the two ways past a missing or stale record); then binary dependencies and the link
+preflight; then prints the exact `sbatch` line:
 
 1. **Target-host path resolution**: resolves every job path inside the target execution host's
    environment (not the submit host's) — the Python interpreter, MKL (`MKLROOT` /
@@ -919,7 +930,8 @@ preflight first and submits only after every check passes):
    the target host via `ssh -o BatchMode=yes` over the configured SSH route (`--host` /
    `--ssh-route`, e.g. `evo2` on LAN or `evo2_vpn` over VPN with `--ssh-identity <key>`). Any
    missing path fails at once (non-zero, no partial OK).
-3. **Boundary-protocol verification (`BatchMode=yes`)**: reads the target checkout's
+3. **Script directives, boundary protocol and saved runs (`BatchMode=yes`)**: reads the target
+   batch script and refuses any `#SBATCH` dependency directive; reads the target checkout's
    `benchmarks/scripts/pinned.sh` on the target host over the same `BatchMode=yes` route, parses
    its `# boundary-protocol: b<N>` header, and compares it against the toolkit's own
    `benchmarks/scripts/pinned.sh` header (`b1`). A missing header or older protocol
@@ -929,14 +941,17 @@ preflight first and submits only after every check passes):
    dry run; an explicit `--submit` fails closed on any of these before link preflight or `sbatch`
    assembly with `record_run`'s message, naming both versions and the checkout path:
    `ERROR: <checkout>/benchmarks/scripts/pinned.sh: requires boundary protocol b1; update this script in its owning repository before measuring (found b0, required b1; checkout <checkout>)`.
-4. **Link preflight**: under the resolved job environment on the target, runs `ldd` on the
-   configured benchmark binary and checks that Python starts and the binary answers a version
-   probe: `--version` (exit 0), or `info` (exit 0) when `--version` is rejected as an unknown
-   flag (exit 2 with a usage/unrecognized-argument marker). A binary that supports `--version`
-   but fails it, a missing binary, a permission error and a timeout all still fail.
-   If configured, `campaign_toolkit.link_preflight` also runs the build probes and prints
-   `[link] preflight PASS (0 missing)`.
-5. **Exact `sbatch` preview**: prints `[would submit] env K=V ... sbatch --time=...` when exported environment overrides are present (otherwise `[would submit] sbatch --time=...`) and exits `0` without
+   The saved-run check described above runs here as well, before the rehearsal record.
+4. **Rehearsal record**: requires a passed record on the target host for every named suite and
+   arm (see above), unless `--rehearsal-override` or `--rehearsal-job` replaces it.
+5. **Binary dependencies and link preflight**: under the resolved job environment on the target,
+   checks the configured benchmark binary with `ldd`, checks that Python starts and that the
+   binary answers a version probe: `--version` (exit 0), or `info` (exit 0) when `--version` is
+   rejected as an unknown flag (exit 2 with a usage/unrecognized-argument marker). A binary that
+   supports `--version` but fails it, a missing binary, a permission error and a timeout all
+   still fail. If configured, `campaign_toolkit.link_preflight` also runs the build probes and
+   prints `[link] preflight PASS (0 missing)`.
+6. **Exact `sbatch` preview**: prints `[would submit] env K=V ... sbatch --time=...` when exported environment overrides are present (otherwise `[would submit] sbatch --time=...`) and exits `0` without
    submitting. Time limits of 60 minutes or less (`<= 60m`, default `--time=00:30:00`) omit
    `--partition` (using the default `perf` partition); longer limits include
    `--partition=<partition>` (default `bench`).
@@ -947,6 +962,7 @@ From a slot that is not the measuring host, commit the target route and job fiel
 python3 scripts/submit.py --campaign my-campaign --dry-run --ssh-route evo2 \
   --toolkit-root '$HOME/work/campaign-toolkit' \
   --profile evo2-zen5-16c \
+  --suite <suite> \
   --binary bin/benchbin \
   --ld-library-path '$MKLROOT/lib' \
   --arm mkl \
