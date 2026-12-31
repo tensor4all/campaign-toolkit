@@ -582,3 +582,26 @@ class SubmitChainRealRehearsalTest(unittest.TestCase):
         self.assertEqual(rc, 0, text)
         self.assertIn('[rehearsal] passed', text)
         self.assertEqual(len(self.calls), 3)
+
+    def test_overridden_pilot_resumes_after_the_pilot_refreshes_its_record(self):
+        self.outcomes.append((0, True, ''))
+        rc, text = self.cli('--run-pilot', '--rehearsal-override', 'first smoke on the new host')
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(len(self.calls), 1)
+
+        # The pilot's own rehearsal refreshes the record's path, host and time.
+        rehearsal.make_record(
+            self.root, profile=self.profile, suite_id=self.suite, arm=self.arm,
+            threads=[1, 2], revisions={'library': self.rev},
+            toolkit_commit=run_state.toolkit_commit(), host=self.host,
+            recorded_at='2026-12-30T00:01:00+00:00')
+
+        self.outcomes.extend([(0, True, ''), (0, True, '')])
+        rc, text = self.cli('--pilot-job-id', '101', '--rehearsal-override', 'first smoke on the new host')
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(len(self.calls), 3)
+
+        rc, text = self.cli('--pilot-job-id', '101', '--rehearsal-override', 'a different reason')
+        self.assertEqual(rc, 2, text)
+        self.assertIn('chain requires a completed matching pilot', text)
+        self.assertEqual(len(self.calls), 3)

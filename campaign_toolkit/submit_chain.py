@@ -15,6 +15,7 @@ from pathlib import Path
 
 import yaml
 
+from . import rehearsal
 from .submit import SubmitError, run_submit, validate_dependencies
 
 _AXES = {"shape", "dtype", "threads"}
@@ -81,6 +82,34 @@ def _write(path, data):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(data))
     temporary.replace(path)
+
+
+def _stable_effective_command(command):
+    """Drop the matched record's metadata from the exported rehearsal override.
+
+    The pilot's own rehearsal refreshes the record's path, host and time, which must not
+    change the identity a resume compares; the override reason and every other exported
+    value stay in the hash.
+    """
+    prefix = rehearsal.OVERRIDE_ENV + "="
+    record_fields = {"record_path", "record_host", "record_time"}
+
+    def stable(token):
+        if not token.startswith(prefix):
+            return token
+        info = rehearsal.decode_override(token[len(prefix):])
+        if not isinstance(info, dict):
+            return token
+        canonical = {key: value for key, value in info.items() if key not in record_fields}
+        return prefix + rehearsal.encode_override(canonical)
+
+    out = []
+    for token in command:
+        if token.startswith("--export="):
+            out.append(",".join(stable(part) for part in token.split(",")))
+        else:
+            out.append(stable(token))
+    return out
 
 
 def _pilot_command(raw):
@@ -210,7 +239,7 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
             nonlocal effective
             dynamic = {f"--wrap={job.wrap}", f"--dependency={dependency}", f"--error={errors}"}
             filtered = []
-            for value in command:
+            for value in _stable_effective_command(command):
                 if value in dynamic:
                     continue
                 text = str(value)
