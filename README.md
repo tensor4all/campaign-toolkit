@@ -55,10 +55,13 @@ A job therefore records its arms directly, one invocation per arm, with the same
 for arm in mkl aocl; do python3 scripts/record_run.py "$profile" "$suite" --vendor "$arm" --job-arms mkl,aocl || exit; done
 ```
 
-`--rehearse-only` publishes no measurement: it checks the one arm it names and writes the
-rehearsal record that `campaign-submit` requires, for example
-`python3 scripts/record_run.py <profile> <suite> --vendor mkl --rehearse-only`. It is optional
-only for a direct `record_run` call, which preflights the job's selected arms itself.
+`--rehearse-only` publishes no measurement: it checks the one arm it names and writes a
+single-revision rehearsal record (`revisions.library`) for single-revision `campaign-submit`
+jobs, for example
+`python3 scripts/record_run.py <profile> <suite> --vendor mkl --rehearse-only`. It cannot
+satisfy a paired `before_after` chain, whose record must name both `before` and `after`
+revisions (see the paired before/after section). It is optional only for a direct
+`record_run` call, which preflights the job's selected arms itself.
 
 **Rehearsal records and the submission gate.** A passed rehearsal writes a JSON record under
 `<campaign>/target/rehearsals/<profile>/<suite>/<arm>/<revision>.json` (`none` / `no-revision`
@@ -85,6 +88,8 @@ and the record names the host it ran on. Pass `--rehearsal-job` to `campaign-sub
 chain with `--run-pilot`): it submits one short `record_run --rehearse-only` job per requested
 suite and arm on the target host (`--time=00:15:00`) and makes the first real job depend on
 them with `afterok` (`--kill-on-invalid-dep=yes`), so a failed rehearsal cancels the real job.
+For a paired `before_after` chain, `--rehearsal-job` requires a `rehearsal:` block; without it
+the chain is refused, because `record_run --rehearse-only` rehearses only `after` (HEAD).
 The target-host-only checks - path resolution and existence, `pinned.sh` boundary protocol,
 link preflight, saved-run and dependency checks - stay in the preflight of `campaign-submit`.
 In a managed chain the pilot and the following cells share one identity hash over the whole
@@ -914,6 +919,94 @@ measurement discarded by the post-run idle check, breaks the streak. A missing
 receipt counts as no receipt / no row and does not accumulate toward the
 three-stop. Receipts and stderr are kept in `target/campaign-submit/`.
 Without `--submit`, a managed chain previews its first submission only.
+
+#### Paired before/after chains (`kind: before_after`)
+
+For a paired before/after run (one build job for both revisions, followed by one
+exclusive job per thread count running all cells of that thread count with
+`before` and `after` alternating in mirrored ABBA order), pass a `--chain` file
+with `kind: before_after`:
+
+```yaml
+kind: before_after
+profile: evo2-zen5-16c
+suite: fft-cubes
+revisions:
+  before: 007a9f120b63b2818297a179ea79026d8cded4f6
+  after: 6520d13685561715af6cd42a776a68e33c71f83d
+rounds: 3          # ABBA outer rounds (>= 3)
+time: "00:50:00"   # every job <= 60 minutes (default perf partition)
+build:
+  command: ["bash", "scripts/build_paired.sh", "{before}", "{after}"]
+  time: "00:45:00"
+steps:
+  - name: fft_cubes-4k
+    env: {GLIBC_TUNABLES: null}
+    command: ["{python}", "scripts/run_pass.py", "--suite", "fft_cubes",
+              "--page-mode", "4k", "--threads", "{threads}",
+              "--side", "{side}", "--rev", "{rev}", "--round", "{round}"]
+  - name: fft_cubes-2m
+    env: {GLIBC_TUNABLES: "glibc.malloc.hugetlb=1"}
+    command: ["{python}", "scripts/run_pass.py", "--suite", "fft_cubes",
+              "--page-mode", "2m", "--threads", "{threads}",
+              "--side", "{side}", "--rev", "{rev}", "--round", "{round}"]
+  - name: strided_width-4k
+    threads: [1, 16]
+    command: ["{python}", "scripts/run_pass.py", "--suite", "strided_width",
+              "--page-mode", "4k", "--threads", "{threads}",
+              "--side", "{side}", "--rev", "{rev}", "--round", "{round}"]
+jobs:
+  - threads: 1
+  - threads: 8
+  - threads: 16
+```
+
+```sh
+campaign-submit --local --chain paired.yaml --class A --dry-run
+campaign-submit --local --chain paired.yaml --class A --submit
+```
+
+`before_after` chains work both with `--local` and over `--ssh-route <host>`.
+Before enqueueing anything, `campaign-submit` runs the target-host preflight
+once for the chain (covering all requested thread counts and both `before` and
+`after` revisions against the rehearsal record, and checking saved runs at both
+revisions). `revisions.before` and `revisions.after` must differ. Every job gets
+`--exclusive`, its class `--nice` / prefix (`--class A|B|C`), and a walltime
+`<= 60` minutes; the default walltime is validated even when every job sets its
+own `time`. `--output` is refused because every job would share one output file.
+The build job runs first; every cell job depends `afterok:<build>` with
+`--kill-on-invalid-dep=yes` (so a failed build cancels every waiting cell
+immediately), and cell jobs depend `afterany` on the preceding cell job. Inside
+each cell job, the toolkit worker runs each matching step in mirrored ABBA order
+(`before r1`, `after r1`, `after r2`, `before r2`, `before r3`, `after r3`, …;
+at least 3 outer rounds), exports `CAMPAIGN_PAIRED_{SIDE,REV,BEFORE,AFTER,ROUND,ROUNDS,SEQ,THREADS,JOB,STEP}`,
+and writes a JSON receipt under `target/campaign-submit/`. A failing pass ends
+that cell job immediately: its remaining passes and steps do not run, while the
+following thread job still starts (`afterany`). Single-step chains may use
+`cell:` in place of `steps:`.
+
+A paired chain requires a rehearsal record whose `revisions` names both `before`
+and `after` (and `upstream` as well when the campaign has an upstream checkout).
+`record_run --rehearse-only` records only `library` and cannot satisfy it. Create
+the paired record on the target host with `campaign_toolkit.rehearsal.make_record`,
+for example:
+
+```python
+from campaign_toolkit import rehearsal, run_state
+rehearsal.make_record(
+    ".", profile="evo2-zen5-16c", suite_id="fft-cubes", arm="mkl",
+    threads=[1, 8, 16],
+    revisions={"before": "007a9f120b63b2818297a179ea79026d8cded4f6",
+               "after": "6520d13685561715af6cd42a776a68e33c71f83d"},
+    toolkit_commit=run_state.toolkit_commit(),
+)
+```
+
+Add `"upstream": "<commit>"` to `revisions` when the campaign has an upstream
+checkout. Alternatively pass `--rehearsal-job` together with a `rehearsal:` block
+in the chain file to run a short paired rehearsal as an `afterok` parent of the
+build job (`--rehearsal-job` without a `rehearsal:` block is refused), or pass
+`--rehearsal-override "<reason>"`.
 
 ### Submission classes
 

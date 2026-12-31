@@ -158,6 +158,10 @@ def _record_revision(record):
         library = revisions.get("library")
         if isinstance(library, str) and library:
             return library
+        before = revisions.get("before")
+        after = revisions.get("after")
+        if isinstance(before, str) and before and isinstance(after, str) and after:
+            return f"{before[:12]}..{after[:12]}"
     return "no-revision"
 
 
