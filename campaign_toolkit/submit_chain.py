@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from .submit import SubmitError, run_submit
+from .submit import SubmitError, run_submit, validate_dependencies
 
 _AXES = {"shape", "dtype", "threads"}
 _MEASUREMENT_ENV_EXACT = frozenset({
@@ -95,11 +95,24 @@ def _pilot_command(raw):
 
 
 def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
-    if (spec.host or spec.script or spec.wrap or spec.dependency or spec.sbatch_args or
+    if (spec.host or spec.script or spec.wrap or spec.sbatch_args or
             spec.threads or spec.cells or spec.error or spec.export or args.json or
             any(key.startswith("SBATCH_") for key in os.environ)):
         raise SubmitError("managed chains require --local and manage payload, dependencies, "
                           "cell selectors, stderr and Slurm options themselves", exit_code=2)
+    if spec.dependency:
+        clauses = [c.strip().lstrip("?") for c in re.split(r"[,?]", spec.dependency)
+                   if c.strip().lstrip("?")]
+        for clause in clauses:
+            kind, sep, _ = clause.partition(":")
+            if not sep or kind != "after":
+                raise SubmitError(
+                    "managed chains manage afterok/afterany themselves; only "
+                    "--dependency after:<job id> for a foreign job (with --after-foreign) is allowed",
+                    exit_code=2)
+    if spec.dependency or spec.after_foreign:
+        validate_dependencies(spec, ())
+    foreign_pending = bool(spec.dependency)
     base, fixed, pilot, cells = _load(Path(args.chain))
     identity_args = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     identity_args.add_argument("--vendor")
@@ -139,7 +152,11 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
             [python, "-m", "campaign_toolkit.record_run", *base, "--rehearse-only"])
         pilot_selector = json.dumps([{**fixed, **pilot}], sort_keys=True)
         rehearsal_job = replace(
-            spec, parsable=True, dependency=None, error=str(attempt / "rehearsal.err"),
+            spec, parsable=True,
+            dependency=spec.dependency if foreign_pending else None,
+            error=str(attempt / "rehearsal.err"),
+            after_foreign=tuple(spec.after_foreign) if foreign_pending else (),
+            foreign_reason=spec.foreign_reason if foreign_pending else None,
             profile=base[0], suites=(base[1],), vendor=vendor or spec.vendor,
             threads=(int(pilot["threads"]),), cells=(pilot_selector,),
             wrap=rehearsal_wrap, time="00:15:00",
@@ -155,6 +172,7 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
         rehearsal_job_id = result.get("job_id") or ""
         if not re.fullmatch(r"[1-9][0-9]*", rehearsal_job_id):
             raise SubmitError(f"rehearsal job submission returned no job id: {rehearsal_job_id!r}")
+        foreign_pending = False
 
     streak = 0
     last = None
@@ -165,21 +183,45 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
         selector = json.dumps([{**fixed, **cell}], sort_keys=True)
         argv = [*base, f"--cell={selector}"]
         if args.run_pilot:
-            dependency = f"afterok:{rehearsal_job_id}" if rehearsal_job_id else None
+            dependency_parts = []
+            if rehearsal_job_id:
+                dependency_parts.append(f"afterok:{rehearsal_job_id}")
+            if foreign_pending and spec.dependency:
+                dependency_parts.append(spec.dependency)
+            dependency = ",".join(dependency_parts) or None
         else:
-            dependency = f"{'afterok' if n == 1 else 'afterany'}:{previous}"
+            dependency_parts = [f"{'afterok' if n == 1 else 'afterany'}:{previous}"]
+            if foreign_pending and spec.dependency:
+                dependency_parts.append(spec.dependency)
+            dependency = ",".join(dependency_parts)
+        job_after_foreign = tuple(spec.after_foreign) if foreign_pending else ()
+        job_foreign_reason = spec.foreign_reason if foreign_pending else None
         job = replace(spec, parsable=True, dependency=dependency, error=str(errors),
+                      after_foreign=job_after_foreign, foreign_reason=job_foreign_reason,
                       rehearsal_job=False,
                       profile=base[0], suites=(base[1],),
                       vendor=vendor or spec.vendor, threads=(int(cell["threads"]),), cells=(selector,),
                       wrap="exec " + shlex.join([python, "-m", "campaign_toolkit.submit_chain",
                                                  str(receipt), *argv]))
+        foreign_pending = False
         effective = None
 
         def checked_submit(command):
             nonlocal effective
             dynamic = {f"--wrap={job.wrap}", f"--dependency={dependency}", f"--error={errors}"}
-            effective = hashlib.sha256(json.dumps([v for v in command if v not in dynamic]).encode()).hexdigest()
+            filtered = []
+            for value in command:
+                if value in dynamic:
+                    continue
+                text = str(value)
+                if text.startswith("--begin=") or text.startswith("CAMPAIGN_AFTER_FOREIGN="):
+                    continue
+                if text.startswith("--export="):
+                    parts = [p for p in text[len("--export="):].split(",")
+                             if not p.startswith("CAMPAIGN_AFTER_FOREIGN=")]
+                    text = "--export=" + ",".join(parts)
+                filtered.append(text)
+            effective = hashlib.sha256(json.dumps(filtered).encode()).hexdigest()
             if proof is not None and proof.get("effective") != effective:
                 refuse_pilot()
             return sbatch_runner(command)

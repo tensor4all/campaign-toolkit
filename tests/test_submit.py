@@ -1424,6 +1424,7 @@ class SubmitDryRunTest(unittest.TestCase):
             suites=("fixture-kernels",),
             threads=(1,),
             time="00:15:00",
+            job_class="A",
             sbatch_bin=str(fake_sbatch),
             script="job.sbatch",
         )
@@ -1513,6 +1514,7 @@ class SubmitDryRunTest(unittest.TestCase):
             suites=("fixture-kernels",),
             threads=(1,),
             time="00:15:00",
+            job_class="A",
             sbatch_bin=str(fake_sbatch),
             script="job.sbatch",
         )
@@ -2096,6 +2098,154 @@ class SubmitClassTest(unittest.TestCase):
         self.assertIn("[foreign] after 141: the chain from another campaign", result["text"])
         self.assertTrue(any(arg.startswith("CAMPAIGN_AFTER_FOREIGN=")
                             for arg in result["sbatch_exec_argv"]))
+
+
+    def test_job_spec_without_class_is_refused_and_config_class_is_accepted(self):
+        spec = submit.JobSpec(job_name="x", time="00:10:00", script="job.sbatch")
+        with self.assertRaisesRegex(submit.SubmitError, "--class A\\|B\\|C is required"):
+            submit.build_sbatch_argv(spec, {"entries": [], "workdir": "/w"})
+
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = tmp / "submit.yaml"
+        cfg.write_text("class: B\n")
+        args = submit.build_parser().parse_args(
+            ["--config", str(cfg), "--local", "--wrap", "true", "--no-mkl"])
+        self.assertEqual(submit.spec_from_args(args).job_class, "B")
+
+    def test_restricted_option_abbreviations_two_token_nice_and_reserved_args(self):
+        cases = (
+            (("--sbatch-arg=--nic=0",), "--nice"),
+            (("--sbatch-arg=--ni=0",), "--nice"),
+            (("--sbatch-arg=--comm=first",), "--comment=first"),
+            (("--sbatch-arg=--nice", "--sbatch-arg=20000"), "two-token --nice"),
+            (("--sbatch-arg=--job-name=x",), "--job-name"),
+            (("--sbatch-arg=--job-name", "--sbatch-arg=x"), "--job-name"),
+            (("--sbatch-arg=--time=00:10:00",), "--time"),
+            (("--sbatch-arg=--time", "--sbatch-arg=00:10:00"), "--time"),
+            (("--sbatch-arg=--ti=00:10:00",), "--time"),
+            (("--sbatch-arg=-Jx",), "--job-name"),
+            (("--sbatch-arg=-t00:10:00",), "--time"),
+        )
+        for options, needle in cases:
+            with self.subTest(options=options):
+                fake = FakeCluster()
+                err = io.StringIO()
+                code = submit.main(["--dry-run", *base_cli_args(*options)],
+                                   ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner,
+                                   stderr=err)
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertIn(needle, err.getvalue())
+                self.assertEqual(fake.ssh_calls, [])
+                self.assertEqual(fake.sbatch_calls, [])
+
+    def test_wrap_payload_sbatch_directives_are_checked(self):
+        args = self._without(base_cli_args(), "--script")
+        for payload, needle in (
+            ("#SBATCH --comment=first\necho hi", "--comment=first"),
+            ("#SBATCH --comm=first\necho hi", "--comment=first"),
+            ("#SBATCH --nice=500\necho hi", "--nice"),
+            ("#SBATCH --nice 20000\necho hi", "--nice"),
+            ("#SBATCH --dependency=afterany:141\necho hi", "use --chain"),
+        ):
+            with self.subTest(payload=payload):
+                fake = FakeCluster()
+                err = io.StringIO()
+                code = submit.main(
+                    ["--dry-run", *args, "--wrap", payload],
+                    ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner,
+                    stdout=io.StringIO(), stderr=err)
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertIn("--wrap payload line 1", err.getvalue())
+                self.assertIn(needle, err.getvalue())
+                self.assertEqual(fake.sbatch_calls, [])
+
+    def test_profile_path_slurm_settings_are_used_and_bad_profile_fails(self):
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        workdir = tmp / "work"
+        (workdir / "bin").mkdir(parents=True)
+        (workdir / "bin" / "bench").write_text("")
+        (workdir / "job.sbatch").write_text("#!/bin/sh\n")
+        profile_file = workdir / "myhost.yaml"
+        profile_file.write_text(yaml.safe_dump({
+            "name": "myhost",
+            "slurm": {"class_bases": {"A": 12000}},
+        }))
+        spec = submit.JobSpec(
+            host=None, workdir=str(workdir), python=sys.executable, check_mkl=False,
+            binary="bin/bench", profile=str(profile_file), time="00:10:00",
+            script="job.sbatch", job_class="A",
+        )
+
+        def local_runner(cmd):
+            proc = subprocess.run(cmd, text=True, capture_output=True)
+            return submit.CommandResult(returncode=proc.returncode,
+                                        stdout=proc.stdout, stderr=proc.stderr)
+
+        resolved = submit.resolve_target_paths(spec, ssh_runner=local_runner)
+        self.assertEqual(resolved["profile_data"]["slurm"]["class_bases"]["A"], 12000)
+        argv = submit.build_sbatch_argv(
+            spec, resolved, now=datetime.datetime(2026, 12, 31, 12, 0, 0))
+        self.assertIn("--nice=13000", argv)
+
+        profile_file.write_text("slurm: [unclosed\n")
+        with self.assertRaises(submit.SubmitError) as caught:
+            submit.resolve_target_paths(spec, ssh_runner=local_runner)
+        self.assertEqual(caught.exception.exit_code, 1)
+        self.assertIn("failed to parse YAML profile", caught.exception.message)
+
+        profile_file.write_text(yaml.safe_dump({"name": "myhost"}))
+        (workdir / "benchmarks").mkdir()
+        (workdir / "benchmarks" / "profiles.yaml").write_text("overrides: [bad\n")
+        with self.assertRaises(submit.SubmitError) as caught2:
+            submit.resolve_target_paths(spec, ssh_runner=local_runner)
+        self.assertEqual(caught2.exception.exit_code, 1)
+        self.assertIn("failed to parse YAML profile", caught2.exception.message)
+
+    def test_slurm_dependency_suffix_and_or_syntax_are_parsed(self):
+        args = self._without(base_cli_args(), "--dependency", "--after-foreign", "--reason")
+        fake = FakeCluster()
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(
+            ["--dry-run", "--json", *args, "--dependency", "after:141+5",
+             "--after-foreign", "141", "--reason", "foreign"],
+            ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner,
+            stdout=out, stderr=err)
+        self.assertEqual(code, 0, err.getvalue())
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["foreign_dependencies"], [{"job": "141", "reason": "foreign"}])
+        self.assertIn("--dependency=after:141+5", result["sbatch_argv"])
+
+        fake2 = FakeCluster()
+        out2, err2 = io.StringIO(), io.StringIO()
+        code2 = submit.main(
+            ["--dry-run", "--json", *args, "--dependency", "afterok:1?afterok:2",
+             "--after-foreign", "1", "--after-foreign", "2", "--reason", "foreign"],
+            ssh_runner=fake2.ssh_runner, sbatch_runner=fake2.sbatch_runner,
+            stdout=out2, stderr=err2)
+        self.assertEqual(code2, 0, err2.getvalue())
+        result2 = json.loads(out2.getvalue())
+        self.assertEqual([item["job"] for item in result2["foreign_dependencies"]], ["1", "2"])
+
+    def test_after_foreign_matching_no_dependency_is_refused(self):
+        args = self._without(base_cli_args(), "--dependency", "--after-foreign", "--reason")
+        fake = FakeCluster()
+        err = io.StringIO()
+        code = submit.main(
+            ["--dry-run", *args, "--after-foreign", "99", "--reason", "foreign"],
+            ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner, stderr=err)
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("matches no dependency", err.getvalue())
+        self.assertEqual(fake.ssh_calls, [])
+
+        fake2 = FakeCluster()
+        err2 = io.StringIO()
+        code2 = submit.main(
+            ["--dry-run", *args, "--dependency", "after:141",
+             "--after-foreign", "99", "--reason", "foreign"],
+            ssh_runner=fake2.ssh_runner, sbatch_runner=fake2.sbatch_runner, stderr=err2)
+        self.assertEqual(code2, 2, err2.getvalue())
+        self.assertIn("matches no dependency", err2.getvalue())
+        self.assertEqual(fake2.ssh_calls, [])
 
 
 if __name__ == "__main__":

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Slurm measurement job submission runner — dry-run by default, explicit ``--submit``.
 
-    python3 scripts/submit.py --campaign my-campaign --dry-run
-    campaign-submit --campaign my-campaign --binary bin/benchbin --profile evo2-zen5-16c
-    campaign-submit --campaign my-campaign --binary bin/benchbin --profile evo2-zen5-16c --submit
+    python3 scripts/submit.py --campaign my-campaign --class A --dry-run
+    campaign-submit --campaign my-campaign --class A --binary bin/benchbin --profile evo2-zen5-16c
+    campaign-submit --campaign my-campaign --class A --binary bin/benchbin --profile evo2-zen5-16c --submit
 
 Every plain invocation (and explicit ``--dry-run``) runs the full preflight on
 the target execution host and submits nothing:
@@ -53,6 +53,7 @@ import argparse
 import base64
 import dataclasses
 import datetime
+import inspect
 import json
 import os
 import pathlib
@@ -196,6 +197,113 @@ def class_job_name(job_class: str, base: str | None) -> str:
     return text if text.startswith(prefix) else f"{prefix}{text}"
 
 
+def _profile_read_mapping(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        return None, f"failed to read profile {path!r}: {exc}"
+    if str(path).endswith(".toml"):
+        try:
+            import tomllib
+            data = tomllib.loads(text)
+        except Exception as exc:
+            return None, f"failed to parse TOML profile {path!r}: {exc}"
+    else:
+        try:
+            import yaml
+        except Exception as exc:
+            return None, f"PyYAML is unavailable while reading profile {path!r}: {exc}"
+        try:
+            data = yaml.safe_load(text)
+        except Exception as exc:
+            return None, f"failed to parse YAML profile {path!r}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"invalid profile {path!r}: expected a mapping"
+    return data, None
+
+
+def resolve_profile_data(profile_arg, workdir, profile_path=None, toolkit_root=None,
+                         extra_profile_dirs=None):
+    """Resolve one hardware profile (name or path) and apply campaign overrides.
+
+    Shared by target-host path resolution (submit and chains) and reclass.
+    Returns (profile_mapping_or_None, error_message_or_None); unreadable or
+    malformed profile/override files are errors, never silently defaulted.
+    """
+    if not profile_arg:
+        return None, None
+    arg = str(profile_arg).strip()
+    if not arg:
+        return None, None
+    base = str(workdir) if workdir else os.getcwd()
+    path_form = ("/" in arg or arg.startswith(("~", "$"))
+                 or arg.endswith((".yaml", ".yml", ".toml")))
+    campaign_profiles = os.path.normpath(os.path.join(base, "benchmarks", "profiles.yaml"))
+    campaign_data = None
+    overrides = None
+    if os.path.isfile(campaign_profiles):
+        campaign_data, err = _profile_read_mapping(campaign_profiles)
+        if err:
+            return None, err
+        raw_overrides = campaign_data.get("overrides")
+        if raw_overrides is not None:
+            if not isinstance(raw_overrides, dict):
+                return None, f"invalid {campaign_profiles}: 'overrides' must be a mapping"
+            overrides = raw_overrides
+    data = None
+    if path_form:
+        path = profile_path
+        if not path:
+            path = os.path.expandvars(os.path.expanduser(arg))
+            if not os.path.isabs(path):
+                path = os.path.join(base, path)
+            path = os.path.normpath(path)
+        if not os.path.isfile(path):
+            return None, f"profile file not found: {path}"
+        data, err = _profile_read_mapping(path)
+        if err:
+            return None, err
+    else:
+        if isinstance(campaign_data, dict):
+            entries = campaign_data.get("profiles")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("name") == arg:
+                        data = dict(entry)
+                        break
+        if data is None:
+            dirs = []
+            if toolkit_root:
+                dirs.append(os.path.join(str(toolkit_root), "campaign_toolkit", "profiles"))
+            for directory in extra_profile_dirs or []:
+                if directory:
+                    dirs.append(str(directory))
+            dirs.append(os.path.join(base, "benchmarks", "profiles"))
+            found = None
+            for directory in dirs:
+                candidate = os.path.join(directory, arg + ".yaml")
+                if os.path.isfile(candidate):
+                    found = candidate
+                    break
+            if found is None:
+                return None, None
+            data, err = _profile_read_mapping(found)
+            if err:
+                return None, err
+    if isinstance(overrides, dict):
+        name = arg
+        if path_form and isinstance(data, dict) and isinstance(data.get("name"), str):
+            name = data["name"]
+        override = overrides.get(name)
+        if override is not None:
+            if not isinstance(override, dict):
+                return None, (f"invalid override for profile {name!r} in "
+                              f"{campaign_profiles}: expected a mapping")
+            data = {**data, **override}
+    return data, None
+
+
 class SubmitError(RuntimeError):
     """Raised when dry-run resolution, verification, link preflight, or submission fails."""
 
@@ -281,7 +389,7 @@ class JobSpec:
     rehearsal_record: str | None = None
     rehearsal_override: str | None = None
     rehearsal_job: bool = False
-    job_class: str | None = "A"
+    job_class: str | None = None
     after_foreign: tuple[str, ...] = ()
     foreign_reason: str | None = None
 
@@ -731,9 +839,14 @@ def check_rehearsal(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runn
     return verdict
 
 
+# The profile resolver is shared between the target-host probe and local reclass.
+_PROFILE_RESOLUTION_SOURCE = "\n".join(
+    inspect.getsource(fn) for fn in (_profile_read_mapping, resolve_profile_data)
+)
+
 # Executed on the TARGET host (inside `bash -lc`), never on the submit host.
 # Reads a single base64-encoded JSON spec from argv[1] and prints a JSON result.
-_REMOTE_RESOLVE_SCRIPT = r"""
+_REMOTE_RESOLVE_SCRIPT = _PROFILE_RESOLUTION_SOURCE + r"""
 import base64, glob, json, os, re, shutil, sys
 
 VAR_RE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
@@ -1176,23 +1289,18 @@ if req.get("profile"):
 profile_data = None
 if req.get("profile"):
     prof_entry = next((item for item in resolved if item.get("role") == "profile"), None)
-    if prof_entry and os.path.isfile(prof_entry["path"]):
-        pdata, perr = load_yaml_file(prof_entry["path"])
-        if not perr and isinstance(pdata, dict):
-            if pdata.get("name") == req["profile"]:
-                profile_data = dict(pdata)
-            elif isinstance(pdata.get("profiles"), list):
-                for item in pdata["profiles"]:
-                    if isinstance(item, dict) and item.get("name") == req["profile"]:
-                        profile_data = dict(item)
-                        break
-            if profile_data is not None:
-                overrides_file = os.path.normpath(os.path.join(workdir, "benchmarks", "profiles.yaml"))
-                odata, oerr = load_yaml_file(overrides_file)
-                if not oerr and isinstance(odata, dict):
-                    ov = (odata.get("overrides") or {}).get(req["profile"])
-                    if isinstance(ov, dict):
-                        profile_data.update(ov)
+    prof_path = prof_entry["path"] if prof_entry else None
+    extra_profile_dirs = [os.path.dirname(prof_path)] if prof_path else []
+    profile_data, prof_err = resolve_profile_data(
+        req["profile"], workdir, profile_path=prof_path,
+        toolkit_root=toolkit_root, extra_profile_dirs=extra_profile_dirs)
+    if prof_err:
+        errors.append({
+            "role": "profile",
+            "raw": req["profile"],
+            "source": f"--profile {req['profile']!r}",
+            "message": prof_err,
+        })
 
 # 6. Record directory (optional)
 if req.get("record_dir"):
@@ -1479,52 +1587,97 @@ def _is_dependency_sbatch_arg(arg: str) -> bool:
     return False
 
 
+def _matches_long_option(opt: str, full: str) -> bool:
+    """Whether ``opt`` is a getopt_long unique-prefix spelling of ``full``."""
+    return opt.startswith("--") and len(opt) > 2 and full.startswith(opt)
+
+
 def _check_restricted_options(tokens: Sequence[str], subject: str) -> None:
-    """Refuse a caller-supplied --nice below 10000 and --comment=first."""
+    """Refuse a caller-supplied --nice (including abbreviations/two-token) and --comment=first."""
     i = 0
     while i < len(tokens):
         token = str(tokens[i])
         opt = None
         value = None
-        if token.startswith("--nice="):
-            opt, value = "nice", token.split("=", 1)[1]
-        elif token == "--nice":
-            opt = "nice"
-            if i + 1 < len(tokens) and not str(tokens[i + 1]).startswith("-"):
-                value = str(tokens[i + 1])
-                i += 1
-        elif token.startswith("--comment="):
-            opt, value = "comment", token.split("=", 1)[1]
-        elif token == "--comment":
-            opt = "comment"
-            if i + 1 < len(tokens) and not str(tokens[i + 1]).startswith("-"):
-                value = str(tokens[i + 1])
-                i += 1
-        if opt == "nice":
+        has_eq = False
+        if token.startswith("--"):
+            opt = token.split("=", 1)[0]
+            has_eq = "=" in token
+            value = token.split("=", 1)[1] if has_eq else None
+        if opt is not None and _matches_long_option(opt, "--nice"):
+            if not has_eq:
+                raise SubmitError(
+                    f"{subject} uses {token} without '=N'; the two-token --nice form is refused "
+                    "(the class supplies the nice value)",
+                    exit_code=2,
+                )
             try:
-                nice = int(str(value).strip()) if value is not None else None
+                nice = int(str(value).strip())
             except ValueError:
                 nice = None
             if nice is None or nice < 10000:
                 raise SubmitError(
-                    f"{subject} sets --nice={value}; a caller --nice below 10000 is refused "
+                    f"{subject} sets {token} (--nice={value}); a caller --nice below 10000 is refused "
                     "(the class supplies the nice value)",
                     exit_code=2,
                 )
-        elif opt == "comment" and str(value or "").strip().strip("\"'") == "first":
-            raise SubmitError(f"{subject} sets --comment=first; --comment=first is refused", exit_code=2)
+        elif opt is not None and _matches_long_option(opt, "--comment"):
+            if not has_eq:
+                if i + 1 < len(tokens) and not str(tokens[i + 1]).startswith("-"):
+                    value = str(tokens[i + 1])
+                    i += 1
+                else:
+                    value = ""
+            if str(value or "").strip().strip("\"'") == "first":
+                raise SubmitError(
+                    f"{subject} sets --comment=first (from {token}); --comment=first is refused",
+                    exit_code=2,
+                )
         i += 1
+
+
+def _check_reserved_sbatch_args(tokens: Sequence[str], subject: str) -> None:
+    """Refuse raw sbatch --job-name/--time that would override the class prefix or nice value."""
+    for raw in tokens:
+        token = str(raw)
+        if token.startswith("--"):
+            opt = token.split("=", 1)[0]
+            if _matches_long_option(opt, "--job-name"):
+                raise SubmitError(
+                    f"{subject} sets {token}; --job-name is supplied from the class prefix "
+                    "(use the --job-name option instead)",
+                    exit_code=2,
+                )
+            if _matches_long_option(opt, "--time"):
+                raise SubmitError(
+                    f"{subject} sets {token}; --time is used to compute the class nice value "
+                    "(use the --time option instead)",
+                    exit_code=2,
+                )
+        elif token.startswith("-") and len(token) >= 2:
+            if "J" in token[1:] or "t" in token[1:]:
+                raise SubmitError(
+                    f"{subject} sets {token}; --job-name/-J and --time/-t are supplied from "
+                    "the class rules (use the --job-name and --time options instead)",
+                    exit_code=2,
+                )
 
 
 def validate_caller_sbatch_args(spec: JobSpec) -> None:
     """Validate raw caller sbatch arguments before touching a target host."""
-    _check_restricted_options(list(spec.sbatch_args), "sbatch argument")
+    tokens = list(spec.sbatch_args)
+    _check_restricted_options(tokens, "sbatch argument")
+    _check_reserved_sbatch_args(tokens, "sbatch argument")
 
 
 def dependency_job_ids(dependency: str | None) -> list[str]:
-    """Every job id named by a Slurm dependency expression, in order."""
+    """Every job id named by a Slurm dependency expression, in order.
+
+    Handles comma (AND) and question-mark (OR) separators and strips an optional
+    ``+N`` task-count suffix (``after:141+5`` names job 141).
+    """
     ids: list[str] = []
-    for clause in (dependency or "").split(","):
+    for clause in re.split(r"[,?]", dependency or ""):
         clause = clause.strip().lstrip("?")
         if not clause:
             continue
@@ -1534,7 +1687,9 @@ def dependency_job_ids(dependency: str | None) -> list[str]:
         for part in parts[1:]:
             part = part.strip()
             if part:
-                ids.append(part)
+                base = part.split("+", 1)[0].strip()
+                if base:
+                    ids.append(base)
     return ids
 
 
@@ -1546,8 +1701,17 @@ def validate_dependencies(spec: JobSpec, known_chain_ids: Sequence[str] = ()) ->
         raise SubmitError("--after-foreign requires a written --reason", exit_code=2)
     known = {str(item) for item in known_chain_ids if str(item)}
     allowed_set = set(allowed)
+    dependency_ids = dependency_job_ids(spec.dependency)
+    dependency_set = set(dependency_ids)
+    for foreign_id in allowed:
+        if foreign_id not in dependency_set:
+            raise SubmitError(
+                f"--after-foreign {foreign_id} matches no dependency; "
+                f"add --dependency after:{foreign_id}",
+                exit_code=2,
+            )
     records: list[dict[str, str]] = []
-    for job_id in dependency_job_ids(spec.dependency):
+    for job_id in dependency_ids:
         if job_id in known:
             continue
         if job_id not in allowed_set:
@@ -1666,6 +1830,14 @@ def verify_script_directives(
     """Read the batch script on the target host and refuse forbidden directives or self-location."""
     if not spec.script:
         if spec.wrap:
+            found = find_script_dependency_directive(spec.wrap, script_path="--wrap payload")
+            if found is not None:
+                lineno, line = found
+                raise SubmitError(
+                    f"--wrap payload line {lineno} sets a Slurm dependency ({line}); "
+                    "use --chain for afterok/afterany; pass other dependencies via --dependency",
+                    exit_code=2,
+                )
             located = find_script_self_location(spec.wrap)
             if located is not None:
                 _refuse_self_location(located, "--wrap payload")
@@ -2368,7 +2540,8 @@ def _rehearsal_job_specs(spec: JobSpec, declared: dict[str, Any] | None = None) 
             if len(arms) > 1 and arm:
                 name = f"{name or 'job'}-{arm}"
             specs.append(dataclasses.replace(
-                spec, dependency=None, wrap=wrap, script=None, script_args=(), parsable=True,
+                spec, dependency=None, after_foreign=(), foreign_reason=None,
+                wrap=wrap, script=None, script_args=(), parsable=True,
                 time="00:15:00", job_name=(f"{name}-rehearsal" if name else "rehearsal"),
                 rehearsal_job=False, rehearsal_override=None,
             ))

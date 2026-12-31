@@ -25,39 +25,35 @@ from .submit import (
     default_runner,
     parse_job_class,
     parse_slurm_time,
+    resolve_profile_data,
     slurm_settings,
 )
 
 Runner = Callable[[list[str]], CommandResult]
 
 
-def _profile_from_name_or_path(name: str) -> dict[str, Any]:
-    path = pathlib.Path(name)
-    if path.is_file():
-        data = yaml.safe_load(path.read_text())
-    else:
-        candidate = descriptor.profiles_dir() / f"{name}.yaml"
-        if not candidate.is_file():
-            raise SubmitError(f"profile not found: {name}", exit_code=2)
-        data = yaml.safe_load(candidate.read_text())
-    if not isinstance(data, dict):
-        raise SubmitError(f"profile {name} does not hold a mapping", exit_code=2)
-    return data
-
-
 def load_profile(profile_arg: str | None, cwd: pathlib.Path | None = None) -> dict[str, Any] | None:
-    """Load the profile for reclass: --profile, else the cwd submit.yaml's profile, else defaults."""
+    """Load the profile for reclass via the same resolution as submit/submit_chain."""
+    root = pathlib.Path(cwd) if cwd is not None else pathlib.Path.cwd()
     name = profile_arg
     if not name:
-        config = (cwd or pathlib.Path.cwd()) / "benchmarks" / "submit.yaml"
+        config = root / "benchmarks" / "submit.yaml"
         if config.is_file():
             try:
                 data = yaml.safe_load(config.read_text())
-            except (OSError, yaml.YAMLError):
-                data = None
+            except (OSError, yaml.YAMLError) as exc:
+                raise SubmitError(f"failed to read submission config {config}: {exc}", exit_code=2) from exc
             if isinstance(data, dict) and data.get("profile"):
                 name = str(data["profile"])
-    return _profile_from_name_or_path(name) if name else None
+    if not name:
+        return None
+    data, err = resolve_profile_data(
+        name, str(root), extra_profile_dirs=[str(descriptor.profiles_dir())])
+    if err:
+        raise SubmitError(err, exit_code=2)
+    if data is None:
+        raise SubmitError(f"profile not found: {name}", exit_code=2)
+    return data
 
 
 def _parse_show_job(output: str) -> dict[str, str]:

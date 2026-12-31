@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import datetime
 import io
+import pathlib
+import tempfile
 import unittest
+
+import yaml
 
 from campaign_toolkit import reclass, submit
 
@@ -113,6 +117,59 @@ class ReclassTest(unittest.TestCase):
             user="fixture", uid=1000, profile_data={})
         self.assertEqual(code, 1)
         self.assertIn("ERROR:", err.getvalue())
+
+
+    def test_load_profile_uses_campaign_override_and_inline_profiles(self):
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = tmp / "campaign"
+        (root / "benchmarks").mkdir(parents=True)
+        (root / "benchmarks" / "submit.yaml").write_text(yaml.safe_dump({"profile": "inline-host"}))
+        (root / "benchmarks" / "profiles.yaml").write_text(yaml.safe_dump({
+            "schema_version": 1,
+            "profiles": [
+                {"name": "inline-host", "cpu": "Fixture CPU", "logical_cpus": 8},
+                {"name": "inline-plain", "cpu": "Fixture CPU", "logical_cpus": 8,
+                 "slurm": {"class_bases": {"A": 14000}}},
+            ],
+            "overrides": {
+                "inline-host": {"slurm": {"class_bases": {"A": 15000}}},
+            },
+        }))
+        data = reclass.load_profile(None, cwd=root)
+        self.assertEqual(data["slurm"]["class_bases"]["A"], 15000)
+        plain = reclass.load_profile("inline-plain", cwd=root)
+        self.assertEqual(plain["slurm"]["class_bases"]["A"], 14000)
+
+        runner, _ = self.runner(SHOW_PENDING.replace("00:30:00", "00:10:00"))
+        result = reclass.reclass_job(
+            "4242", "A", scontrol_runner=runner, profile_data=data,
+            now=datetime.datetime(2026, 12, 31, 12, 0, 0), user="fixture", uid=1000)
+        self.assertEqual(result["nice"], 16000)
+
+        host_file = root / "host.yaml"
+        host_file.write_text(yaml.safe_dump({
+            "name": "host",
+            "slurm": {"class_bases": {"A": 12000}},
+        }))
+        loaded = reclass.load_profile(str(host_file), cwd=root)
+        self.assertEqual(loaded["slurm"]["class_bases"]["A"], 12000)
+
+    def test_load_profile_read_errors_fail_instead_of_falling_back(self):
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = tmp / "campaign"
+        (root / "benchmarks").mkdir(parents=True)
+        (root / "benchmarks" / "profiles.yaml").write_text("overrides: [bad\n")
+        with self.assertRaisesRegex(submit.SubmitError, "failed to parse YAML profile"):
+            reclass.load_profile("anything", cwd=root)
+
+        bad_profile = root / "bad.yaml"
+        bad_profile.write_text("slurm: [bad\n")
+        with self.assertRaisesRegex(submit.SubmitError, "failed to parse YAML profile"):
+            reclass.load_profile(str(bad_profile), cwd=root)
+
+        (root / "benchmarks" / "submit.yaml").write_text("profile: [bad\n")
+        with self.assertRaisesRegex(submit.SubmitError, "failed to read submission config"):
+            reclass.load_profile(None, cwd=root)
 
 
 if __name__ == "__main__":

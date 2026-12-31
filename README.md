@@ -900,8 +900,8 @@ cells:
 ```
 
 ```sh
-campaign-submit --local --chain chain.yaml --run-pilot --submit
-campaign-submit --local --chain chain.yaml --pilot-job-id 1234 --submit
+campaign-submit --local --chain chain.yaml --class A --run-pilot --submit
+campaign-submit --local --chain chain.yaml --class A --pilot-job-id 1234 --submit
 ```
 
 Use the same submission options for both commands. Keep the pilot separate from
@@ -928,12 +928,16 @@ name (`A-...`), and is recorded in the run manifest as `job_class`:
 | B | decides what is built next | `--nice=<20000 + 100 × minutes>` |
 | C | everything else | `--nice=<30000 + 100 × minutes>` and `--begin=22:00` outside 22:00–08:00 |
 
-Without `--class` the submission is refused with this table. A caller-supplied `--nice` below
-10000 (in `--sbatch-arg` or a `#SBATCH` directive) and `--comment=first` are refused. A
-dependency on a job outside the same chain is refused; `--after-foreign <job id> --reason
-"<text>"` allows it and stores the reason in the report, the job environment and the run
-manifest (`foreign_dependencies`). The class bases and the C begin/end window are settings of
-the hardware profile (`slurm.class_bases`, `slurm.c_begin`, `slurm.c_end`), with the defaults
+Without `--class` (or `class: A|B|C` in `benchmarks/submit.yaml` / `--config`) the submission
+is refused with this table. A caller-supplied `--nice` below 10000 (including abbreviations and
+the two-token form, in `--sbatch-arg` or a `#SBATCH` directive) and `--comment=first` are
+refused; raw `--sbatch-arg` values for `--job-name` and `--time` are refused because they would
+override the class prefix or the nice value. A dependency on a job outside the same chain is
+refused; `--after-foreign <job id> --reason "<text>"` with a matching `--dependency
+after:<job id>` allows it and stores the reason in the report, the job environment and the run
+manifest (`foreign_dependencies`); an `--after-foreign` id that matches no dependency is
+refused. In a managed chain the foreign dependency applies to the first job. The class bases
+and the C begin/end window are settings of the hardware profile (`slurm.class_bases`, `slurm.c_begin`, `slurm.c_end`), with the defaults
 above, so another host can change them without changing the code. The operating rule that
 assigns work to the classes lives in the operations repository, not here.
 
@@ -941,7 +945,9 @@ To change a waiting job of the calling user, use `reclass <job id> <class>` (als
 `campaign-reclass`): it reads the job's time limit and owner with `scontrol show job`, refuses
 a job that is not pending or not owned by the caller, and runs `scontrol update jobid=<id>
 nice=<value> starttime=<time>` (`now` for A/B and for C inside 22:00–08:00, otherwise the next
-class C begin time). `--profile` selects the profile for the class settings.
+class C begin time). `--profile` selects the profile for the class settings. `reclass` changes
+only the waiting job's nice value and start time; the Slurm job name and any recorded `run.yaml`
+keep the old class.
 
 ### Single jobs
 
@@ -993,7 +999,7 @@ preflight; then prints the exact `sbatch` line:
 From a slot that is not the measuring host, commit the target route and job fields in `benchmarks/submit.yaml` (loaded by default; or pass `--config PATH`); the route comes from that repository config, never the slot's environment or hostname, and `--local` only checks the calling host.
 
 ```bash
-python3 scripts/submit.py --campaign my-campaign --dry-run --ssh-route evo2 \
+python3 scripts/submit.py --campaign my-campaign --class A --dry-run --ssh-route evo2 \
   --toolkit-root '$HOME/work/campaign-toolkit' \
   --profile evo2-zen5-16c \
   --suite <suite> \
