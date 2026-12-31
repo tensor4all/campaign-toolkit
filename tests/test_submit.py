@@ -2040,6 +2040,28 @@ class SubmitClassTest(unittest.TestCase):
                 self.assertIn(needle, err.getvalue())
                 self.assertEqual(fake.sbatch_calls, [])
 
+    def test_after_foreign_allows_an_afterok_dependency_on_that_job(self):
+        args = self._without(base_cli_args(), "--after-foreign", "--reason")
+        i = args.index("--dependency")
+        args[i + 1] = "afterok:141"
+        err = io.StringIO()
+        code = submit.main(["--dry-run", *args], ssh_runner=FakeCluster().ssh_runner,
+                           sbatch_runner=FakeCluster().sbatch_runner, stderr=err)
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("use --chain for afterok/afterany", err.getvalue())
+
+        fake = FakeCluster()
+        out, err = io.StringIO(), io.StringIO()
+        code = submit.main(["--dry-run", *args, "--after-foreign", "141",
+                            "--reason", "depends on the foreign chain's last job"],
+                           ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner,
+                           stdout=out, stderr=err)
+        self.assertEqual(code, 0, err.getvalue())
+        line = next(row for row in out.getvalue().splitlines() if row.startswith("[would submit] "))
+        self.assertIn("--dependency=afterok:141", line)
+        self.assertIn("--kill-on-invalid-dep=yes", line)
+        self.assertIn("[foreign] after 141: depends on the foreign chain's last job", out.getvalue())
+
     def test_dependency_on_a_foreign_job_is_refused_unless_after_foreign_with_reason(self):
         args = self._without(base_cli_args(), "--after-foreign", "--reason")
         fake = FakeCluster()

@@ -1497,7 +1497,7 @@ def _check_restricted_options(tokens: Sequence[str], subject: str) -> None:
             opt, value = "comment", token.split("=", 1)[1]
         elif token == "--comment":
             opt = "comment"
-            if i + 1 < len(tokens):
+            if i + 1 < len(tokens) and not str(tokens[i + 1]).startswith("-"):
                 value = str(tokens[i + 1])
                 i += 1
         if opt == "nice":
@@ -2881,8 +2881,10 @@ def main(
                 raise SubmitError(f"chain state: {exc}") from exc
         if args.run_pilot or args.pilot_job_id:
             raise SubmitError("pilot options require --chain", exit_code=2)
-        if (re.search(r"(?:^|[,?])\s*(?:afterok|afterany)(?=[:\s,?]|$)", spec.dependency or "")
-                or any(_is_dependency_sbatch_arg(arg) for arg in spec.sbatch_args)):
+        has_managed_dep = bool(
+            re.search(r"(?:^|[,?])\s*(?:afterok|afterany)(?=[:\s,?]|$)", spec.dependency or ""))
+        if (has_managed_dep and not spec.after_foreign) or any(
+                _is_dependency_sbatch_arg(arg) for arg in spec.sbatch_args):
             raise SubmitError("use --chain for afterok/afterany; pass other dependencies via --dependency",
                               exit_code=2)
         result = run_submit(
