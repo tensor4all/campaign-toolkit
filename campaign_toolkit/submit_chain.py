@@ -147,7 +147,8 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
             rehearsal_job=False, rehearsal_override=None)
         result = run_submit(rehearsal_job, submit=args.submit, wait=False,
                             ssh_runner=ssh_runner, sbatch_runner=sbatch_runner,
-                            require_rehearsal=False, check_rehearsal_head=True)
+                            require_rehearsal=False, check_rehearsal_head=True,
+                            known_chain_ids=())
         print(result["text"], file=out, flush=True)
         if not args.submit:
             return 0
@@ -183,9 +184,11 @@ def run_chain(args, spec, raw, ssh_runner, sbatch_runner, out):
                 refuse_pilot()
             return sbatch_runner(command)
 
+        chain_ids = tuple(str(item) for item in (previous, rehearsal_job_id) if item)
         result = run_submit(job, submit=args.submit, wait=True,
                             ssh_runner=ssh_runner, sbatch_runner=checked_submit,
-                            require_rehearsal=not bool(rehearsal_job_id))
+                            require_rehearsal=not bool(rehearsal_job_id),
+                            known_chain_ids=chain_ids)
         print(result["text"], file=out, flush=True)
         if not args.submit:
             # The rest of the commands depend on job IDs not yet allocated.

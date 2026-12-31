@@ -122,6 +122,24 @@
       "minimum": 1,
       "description": "Optional floor for the measured CPUs' effective frequency during a cell (#119, #153). A sample below it is recorded (`frequency_below_floor: true`, offending cell and round, single stderr WARNING) without failing the cell, altering exit code or `accepted`, or blocking `--dest` copy / publication. Absent means no floor check: samples are still recorded."
     },
+    "slurm": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional Slurm submission class settings for this host: class nice bases and the class C begin/end quiet window (HH:MM, local time). Defaults: A/B/C = 10000/20000/30000, C begin 22:00, C end 08:00.",
+      "properties": {
+        "class_bases": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "A": { "type": "integer", "minimum": 0 },
+            "B": { "type": "integer", "minimum": 0 },
+            "C": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "c_begin": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" },
+        "c_end": { "type": "string", "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$" }
+      }
+    },
     "quiet_cell": {
       "type": "object",
       "additionalProperties": false,

@@ -80,7 +80,7 @@ class SubmitChainTests(unittest.TestCase):
 
     def cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
-        rc = submit.main(['--local', '--chain', str(self.path), '--submit', *args],
+        rc = submit.main(['--local', '--chain', str(self.path), '--submit', '--class', 'A', *args],
                          sbatch_runner=self.sbatch, stdout=out, stderr=err)
         return rc, out.getvalue() + err.getvalue()
 
@@ -95,6 +95,25 @@ class SubmitChainTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn('no passed rehearsal record', text)
         self.assertEqual(self.calls, [])
+
+    def test_chain_requires_a_class_and_uses_it_for_every_job(self):
+        out, err = io.StringIO(), io.StringIO()
+        rc = submit.main(['--local', '--chain', str(self.path), '--submit', '--run-pilot'],
+                         sbatch_runner=self.sbatch, stdout=out, stderr=err)
+        self.assertEqual(rc, 2, out.getvalue() + err.getvalue())
+        self.assertIn('--class A|B|C is required', err.getvalue())
+        self.assertIn('blocks a merge or a release', err.getvalue())
+        self.assertEqual(self.calls, [])
+
+        self.outcomes.append((0, True, ''))
+        out, err = io.StringIO(), io.StringIO()
+        rc = submit.main(['--local', '--chain', str(self.path), '--submit', '--class', 'B', '--run-pilot'],
+                         sbatch_runner=self.sbatch, stdout=out, stderr=err)
+        self.assertEqual(rc, 0, out.getvalue() + err.getvalue())
+        self.assertEqual(len(self.calls), 1)
+        call = self.calls[0]
+        self.assertIn('--nice=23000', call)
+        self.assertTrue(any(arg.startswith('--job-name=B-') for arg in call), call)
 
     def test_rehearsal_job_is_short_and_pilot_depends_on_it_afterok(self):
         self.outcomes.append((0, True, ''))
@@ -127,7 +146,9 @@ class SubmitChainTests(unittest.TestCase):
         self.config('none')
         rc, text = self.cli('--pilot-job-id=101')
         self.assertEqual(rc, 2)
-        self.assertIn('campaign-submit --local --chain chain.yaml --run-pilot --submit', text)
+        self.assertIn('--class A', text)
+        self.assertIn('campaign-submit --local --chain chain.yaml', text)
+        self.assertIn('--run-pilot --submit', text)
         self.assertEqual(len(self.calls), 1)
 
     def test_pilot_requires_a_valid_row(self):
@@ -253,7 +274,7 @@ class SubmitChainTests(unittest.TestCase):
         def run_cli(*extra):
             out, err = io.StringIO(), io.StringIO()
             rc = submit.main(
-                ['--local', '--python', sys.executable, '--chain', str(self.path), '--submit', *extra],
+                ['--local', '--python', sys.executable, '--chain', str(self.path), '--submit', '--class', 'A', *extra],
                 sbatch_runner=real_sbatch, stdout=out, stderr=err,
             )
             return rc, out.getvalue() + err.getvalue()
@@ -467,7 +488,7 @@ class SubmitChainRealRehearsalTest(unittest.TestCase):
 
     def cli(self, *args):
         out, err = io.StringIO(), io.StringIO()
-        rc = submit.main(['--local', '--chain', str(self.path), '--submit', *args],
+        rc = submit.main(['--local', '--chain', str(self.path), '--submit', '--class', 'A', *args],
                          ssh_runner=self.ssh, sbatch_runner=self.sbatch, stdout=out, stderr=err)
         return rc, out.getvalue() + err.getvalue()
 

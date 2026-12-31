@@ -49,6 +49,12 @@ thread_rows:
   - {threads: 16, measured: "0-15", observer: ""}
 # Slurm job-side quiet-cell staging configuration (PR #139): RAM staging root,
 # tmpfs byte ceiling (8 GiB), and user systemd units stopped during quieted cells.
+# Slurm submission classes for this host (campaign-submit --class). The defaults
+# are the same in every profile; a second host can override them here.
+slurm:
+  class_bases: {A: 10000, B: 20000, C: 30000}
+  c_begin: "22:00"
+  c_end: "08:00"
 quiet_cell:
   ram_root: /bench-ram
   max_bytes: 8589934592

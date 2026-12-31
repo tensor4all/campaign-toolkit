@@ -165,7 +165,7 @@ Console entry points (`campaign-record-run`, `campaign-validate-run`,
 `campaign-validate-declarations`, `campaign-union-index`, `campaign-sync-pins`,
 `campaign-stack-status`, `campaign-trend`, `campaign-check-generated`,
 `campaign-check-pin-recorded`, `campaign-link-preflight`, `campaign-quiet-cell`,
-`campaign-submit`, `campaign-check-suites`) are declared in
+`campaign-submit`, `campaign-check-suites`, `reclass`, `campaign-reclass`) are declared in
 `pyproject.toml`.
 
 ## Static check of suites
@@ -439,7 +439,9 @@ unaffected by a later profile edit. When a campaign needs campaign-local fields
 per top-level field; fields not overridden come from the shipped file; unknown
 profile names and unknown override keys are refused).
 
-A profile may also declare `smt` (how SMT siblings are numbered) and `thread_rows` (per
+A profile may also declare `slurm` (class nice bases and the class C begin/end window used by
+`campaign-submit` and `reclass`; defaults A/B/C = 10000/20000/30000, C begin 22:00, end 08:00),
+`smt` (how SMT siblings are numbered) and `thread_rows` (per
 thread count, the measured CPUs and the observer's CPUs). `zen5-cpu`, `zen2-cpu` (EPYC
 7702P, 64C/128T, measurement role) and `xeon9242-cpu` (Xeon Platinum 9242, 96C, 4 NUMA nodes,
 measurement role) do. A multi-node profile also states its NUMA conditions in `numa`: how a row
@@ -913,6 +915,33 @@ measurement discarded by the post-run idle check, breaks the streak. A missing
 receipt counts as no receipt / no row and does not accumulate toward the
 three-stop. Receipts and stderr are kept in `target/campaign-submit/`.
 Without `--submit`, a managed chain previews its first submission only.
+
+### Submission classes
+
+`campaign-submit` and managed chains (`--chain`) require `--class A|B|C`. The class sets the
+Slurm priority (`--nice`) from the job's time limit, puts the class at the start of the job
+name (`A-...`), and is recorded in the run manifest as `job_class`:
+
+| Class | Meaning | Added to `sbatch` |
+|---|---|---|
+| A | blocks a merge or a release | `--nice=<10000 + 100 × minutes of the time limit>` |
+| B | decides what is built next | `--nice=<20000 + 100 × minutes>` |
+| C | everything else | `--nice=<30000 + 100 × minutes>` and `--begin=22:00` outside 22:00–08:00 |
+
+Without `--class` the submission is refused with this table. A caller-supplied `--nice` below
+10000 (in `--sbatch-arg` or a `#SBATCH` directive) and `--comment=first` are refused. A
+dependency on a job outside the same chain is refused; `--after-foreign <job id> --reason
+"<text>"` allows it and stores the reason in the report, the job environment and the run
+manifest (`foreign_dependencies`). The class bases and the C begin/end window are settings of
+the hardware profile (`slurm.class_bases`, `slurm.c_begin`, `slurm.c_end`), with the defaults
+above, so another host can change them without changing the code. The operating rule that
+assigns work to the classes lives in the operations repository, not here.
+
+To change a waiting job of the calling user, use `reclass <job id> <class>` (also
+`campaign-reclass`): it reads the job's time limit and owner with `scontrol show job`, refuses
+a job that is not pending or not owned by the caller, and runs `scontrol update jobid=<id>
+nice=<value> starttime=<time>` (`now` for A/B and for C inside 22:00–08:00, otherwise the next
+class C begin time). `--profile` selects the profile for the class settings.
 
 ### Single jobs
 
