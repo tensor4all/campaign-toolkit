@@ -190,6 +190,10 @@ descriptor schema, profiles, engines and vendor arms, `{vendor}` in `measured.bu
 external collectors, feature names, populations, regimes, shapes, dtypes, orders, thread
 budgets against the profile, `verify` grids/arm paths, and the campaign paths that must exist.
 
+Every campaign repository runs this check in CI on every suite; a repository that keeps more
+than one descriptor runs it once per descriptor (`CAMPAIGN_DESCRIPTOR=benchmarks/campaign-<name>.yaml`).
+No suite is excluded from the check.
+
 ## Recording a run
 
 Campaign briefs and measurement reviews follow the [measurement-acceptance rule](docs/measurement-acceptance.md).
