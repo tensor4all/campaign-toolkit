@@ -185,10 +185,25 @@ CAMPAIGN_DESCRIPTOR=benchmarks/campaign-b.yaml campaign-check-suites /path/to/ca
 
 It reports every problem of every suite with its file and key, and exits non-zero if any
 fails. The same static functions run in `record_run` before it builds or times anything, so a
-suite the check accepts is not refused by the recorder for a file-only reason: suite and
-descriptor schema, profiles, engines and vendor arms, `{vendor}` in `measured.build_argv`,
-external collectors, feature names, populations, regimes, shapes, dtypes, orders, thread
-budgets against the profile, `verify` grids/arm paths, and the campaign paths that must exist.
+suite the check accepts is not refused by the recorder for a file-only reason, with one
+deliberate exception: a suite with a measured engine and an external collector but no vendor
+entry passes the check (a collector run is accepted), while a default non-collector
+`record_run` still refuses it for the missing vendor; a collector-only suite selects its
+collector automatically. The shared rules cover suite and descriptor schema, profiles, engines
+and vendor arms, `{vendor}` in `measured.build_argv`, external collectors, feature names,
+populations, regimes, shapes, dtypes, orders, thread budgets against the profile, `verify`
+grids/arm paths, and the campaign paths that must exist.
+
+CI requirement: a campaign repository must run this check on every suite, once per descriptor.
+A repository with several descriptors names each one with `CAMPAIGN_DESCRIPTOR` (usually
+`benchmarks/campaign-<name>.yaml`; cpueinsum-benchmark keeps `benchmarks/<name>/campaign.yaml`).
+Wired today: colmat-benchmark, tlinalg-benchmark, tcontract-benchmark (all four descriptors)
+and strided-rs-benchmark-suite. Not wired yet (tracked in #243): cpueinsum-benchmark (5
+descriptors, 16 suites; its CI runs only `campaign_toolkit.declarations` at pin e3d315ec),
+pencil-benchmark (2 suites, pin 6f2135c9) and tenferro-benchmark (no campaign-toolkit
+descriptor; #726 was closed unmerged). tcontract-benchmark's
+`benchmarks/suites/{per-shape,tcbench}.yaml` are in no descriptor's `suites_dir` and are not
+checked (v1 evidence frozen).
 
 ## Recording a run
 
@@ -1001,6 +1016,9 @@ rehearsal.make_record(
     toolkit_commit=run_state.toolkit_commit(),
 )
 ```
+
+`rehearsal.make_record` hashes the current files and takes no evidence that a rehearsal ran,
+and a passing paired `--rehearsal-job` writes only a job receipt; that gap is tracked in #244.
 
 Add `"upstream": "<commit>"` to `revisions` when the campaign has an upstream
 checkout. Alternatively pass `--rehearsal-job` together with a `rehearsal:` block
