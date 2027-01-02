@@ -555,9 +555,13 @@ hardware profile name, the work root and notes. No network address belongs in th
 `python3 -m campaign_toolkit.hosts --host <name> <field>` prints one field
 (`ssh_route` resolves the environment override, and `--check-hostname OBSERVED` checks the
 hostname). `campaign-submit` uses `--host <name>` to select an entry (the default is `evo2`),
-`--ssh-route` to override its route, its work root for the `~/work/<campaign>` default, and its
-hardware profile when `--profile` is omitted. A rehearsal record or comparison from another host
-is refused.
+`--ssh-route` to override its route, and its work root for the `~/work/<campaign>` default. The
+table's `hardware_profile` is descriptive: a profile is never injected implicitly, so pass
+`--profile` (or set `profile:` in the config/chain YAML) explicitly. Route precedence is CLI
+`--ssh-route` > CLI `--host` > config `ssh_route`. The target hostname from the path-resolution
+read is checked against the table on every submission, including a route-only `--ssh-route` or
+config route that names a table entry. A rehearsal record or comparison from another host is
+refused.
 
 To add a bench host, in this order:
 
@@ -569,16 +573,22 @@ To add a bench host, in this order:
    the repository.
 3. Keep the existing hardware profile name for a second machine of the same type (for example
    `evo2-zen5-16c-smt-off`); the hostname recorded in each row tells the machines apart. Add a
-   profile only when the hardware itself differs.
+   profile only when the hardware itself differs, and pass it with `--profile` (or in the
+   config/chain YAML); the table's `hardware_profile` is descriptive and is not injected.
 4. Check the table and hostname on the new machine:
    `python3 -m campaign_toolkit.hosts --host <name> --check-hostname "$(ssh <route> hostname)"`.
 5. Rehearse on the new host (`record_run <profile> <suite> --rehearse-only`, or
    `campaign-submit --host <name> --rehearsal-job`): a rehearsal record from another host is
    refused, so the new machine needs its own passed record.
 6. Run the first-run smoke comparison on both machines:
-   `python3 scripts/new_host_smoke.py --host-a evo2 --host-b <name>`. It runs the same GEMM, QR
-   and small-operation cells at 1, 8 and 16 threads, five launches each, and prints the median
-   and the ratio per cell; `--rehearse` checks the program locally without contacting a host.
+   `python3 scripts/new_host_smoke.py --host-a evo2 --host-b <name>`. It submits one short
+   `--exclusive` Slurm job per host on the default `perf` partition (through the toolkit's
+   `sbatch` argv builder, at most 60 minutes). Inside the job it compiles the self-contained C
+   program in a temporary directory and runs the same GEMM, QR and small-operation cells at 1, 8
+   and 16 threads, five separate launches each, pinned with `taskset` behind an idle gate. Every
+   row records the hostname, CPU MHz, nproc, boost state and governor; the output prints those
+   per host plus the median and the ratio per cell. `--rehearse` checks the program locally
+   without contacting a host or Slurm.
 7. Keep weekly runs on `evo2` so their history stays comparable; give the new host new jobs.
    This repository installs and changes nothing on any host: Slurm, accounts and keys of a new
    machine are configured separately.

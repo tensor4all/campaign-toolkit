@@ -1,8 +1,9 @@
 /* Small first-run comparison program for a new bench host.
  *
- * Usage: new_host_smoke CELL THREADS LAUNCHES
+ * Usage: new_host_smoke CELL THREADS LAUNCH
  *   CELL: gemm | qr | small_ops
- * Prints one CSV line per launch: cell,threads,launch,ms
+ * Runs one launch in this process and prints: cell,threads,launch,ms
+ * The caller starts a fresh process for every launch (five separate launches).
  *
  * Self-contained (OpenMP only) so both machines run the same code with the
  * same compiler flags and no benchmark library setup.
@@ -113,14 +114,14 @@ static void small_ops(int n, double *x, double *y, double *z) {
 
 int main(int argc, char **argv) {
     if (argc != 4) {
-        fprintf(stderr, "usage: %s CELL THREADS LAUNCHES\n", argv[0]);
+        fprintf(stderr, "usage: %s CELL THREADS LAUNCH\n", argv[0]);
         return 2;
     }
     const char *cell = argv[1];
     int threads = atoi(argv[2]);
-    int launches = atoi(argv[3]);
-    if (threads < 1 || launches < 1) {
-        fprintf(stderr, "threads and launches must be positive\n");
+    int launch = atoi(argv[3]);
+    if (threads < 1 || launch < 1) {
+        fprintf(stderr, "threads and launch must be positive\n");
         return 2;
     }
 #ifdef _OPENMP
@@ -131,13 +132,11 @@ int main(int argc, char **argv) {
         double *a = alloc_matrix(n, 1u);
         double *b = alloc_matrix(n, 2u);
         double *c = alloc_matrix(n, 3u);
-        for (int launch = 0; launch < launches; launch++) {
-            double t0 = now_ms();
-            gemm(n, a, b, c);
-            double t1 = now_ms();
-            sink = c[(size_t)(launch % n) * n + (launch % n)];
-            printf("gemm,%d,%d,%.6f\n", threads, launch + 1, t1 - t0);
-        }
+        double t0 = now_ms();
+        gemm(n, a, b, c);
+        double t1 = now_ms();
+        sink = c[(size_t)(launch % n) * n + (launch % n)];
+        printf("gemm,%d,%d,%.6f\n", threads, launch, t1 - t0);
         free(a);
         free(b);
         free(c);
@@ -145,14 +144,12 @@ int main(int argc, char **argv) {
         const int n = 256;
         double *base = alloc_matrix(n, 4u);
         double *a = alloc_matrix(n, 5u);
-        for (int launch = 0; launch < launches; launch++) {
-            memcpy(a, base, (size_t)n * (size_t)n * sizeof(double));
-            double t0 = now_ms();
-            qr(n, a);
-            double t1 = now_ms();
-            sink = a[(size_t)(launch % n) * n + (launch % n)];
-            printf("qr,%d,%d,%.6f\n", threads, launch + 1, t1 - t0);
-        }
+        memcpy(a, base, (size_t)n * (size_t)n * sizeof(double));
+        double t0 = now_ms();
+        qr(n, a);
+        double t1 = now_ms();
+        sink = a[(size_t)(launch % n) * n + (launch % n)];
+        printf("qr,%d,%d,%.6f\n", threads, launch, t1 - t0);
         free(base);
         free(a);
     } else if (strcmp(cell, "small_ops") == 0) {
@@ -168,13 +165,11 @@ int main(int argc, char **argv) {
             x[i] = (double)(i % 97) * 0.01;
             y[i] = (double)(i % 89) * 0.01;
         }
-        for (int launch = 0; launch < launches; launch++) {
-            double t0 = now_ms();
-            small_ops(n, x, y, z);
-            double t1 = now_ms();
-            sink = z[launch % n];
-            printf("small_ops,%d,%d,%.6f\n", threads, launch + 1, t1 - t0);
-        }
+        double t0 = now_ms();
+        small_ops(n, x, y, z);
+        double t1 = now_ms();
+        sink = z[launch % n];
+        printf("small_ops,%d,%d,%.6f\n", threads, launch, t1 - t0);
         free(x);
         free(y);
         free(z);

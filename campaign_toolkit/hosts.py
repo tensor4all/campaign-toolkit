@@ -17,7 +17,6 @@ import dataclasses
 import json
 import os
 import pathlib
-import platform
 import sys
 
 import yaml
@@ -183,7 +182,7 @@ def main(argv=None) -> int:
     ap.add_argument("--list", action="store_true", help="print the host short names, one per line")
     ap.add_argument("--json", action="store_true", help="print the selected entry as JSON")
     ap.add_argument("--check-hostname", metavar="OBSERVED", default=None,
-                    help="check OBSERVED against the expected hostname (default: this machine)")
+                    help="check OBSERVED against the expected hostname")
     args = ap.parse_args(argv)
     try:
         if args.list:
@@ -191,7 +190,7 @@ def main(argv=None) -> int:
             return 0
         host = resolve_host(args.host)
         if args.check_hostname is not None:
-            check_hostname(host, args.check_hostname or platform.node())
+            check_hostname(host, args.check_hostname)
             print(f"{host.name}: hostname {host.hostname}")
             return 0
         if args.field == "all":

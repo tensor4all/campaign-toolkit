@@ -1,20 +1,23 @@
 """The bench host table: default evo2 identity, a second host, and host checks."""
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 import yaml
 
-from campaign_toolkit import compare_runs, hosts, new_host_smoke, submit
+from campaign_toolkit import compare_runs, hosts, new_host_smoke, submit, submit_chain
 from tests import test_submit
 
 
@@ -35,6 +38,11 @@ def _without(args, flag):
     idx = out.index(flag)
     del out[idx:idx + 2]
     return out
+
+
+def _cluster_for(hostname="EVO-X2", **kwargs):
+    return test_submit.FakeCluster(
+        resolve_payload=test_submit.make_resolve_payload({"hostname": hostname}), **kwargs)
 
 
 def _run_submit(args, *, env=None, fake=None):
@@ -79,7 +87,16 @@ class HostTableTest(unittest.TestCase):
             self.assertEqual(out.getvalue().strip(), "$HOME/bench-work")
             self.assertEqual(hosts.main(["--host", "evo3", "--check-hostname", "EVO-X3"]), 0)
             self.assertEqual(hosts.main(["--host", "evo3", "--check-hostname", "EVO-X2"]), 2)
+            self.assertEqual(hosts.main(["--host", "evo3", "--check-hostname", ""]), 2)
         self.assertIn("hostname mismatch", err.getvalue())
+        self.assertIn("cannot determine the hostname", err.getvalue())
+
+    def test_unknown_host_error_names_ssh_route(self):
+        args = [*_without(test_submit.base_cli_args(), "--host"), "--host", "evo2_vpn"]
+        code, text, _ = _run_submit(args)
+        self.assertEqual(code, 2, text)
+        self.assertIn("unknown bench host 'evo2_vpn'", text)
+        self.assertIn("--ssh-route", text)
 
 
 class DefaultEvo2IdentityTest(unittest.TestCase):
@@ -126,6 +143,18 @@ class DefaultEvo2IdentityTest(unittest.TestCase):
             "--vendor mkl --rehearse-only",
         )
 
+    def test_no_profile_on_evo2_does_not_inject_the_host_hardware_profile(self):
+        args = [*_without(test_submit.base_cli_args(), "--profile"),
+                "--rehearsal-override", "no profile requested"]
+        code, text, fake = _run_submit(args)
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("evo2-zen5-16c-smt-off", text)
+        spec = submit.spec_from_args(submit.build_parser().parse_args(["--class", "A", *args]))
+        self.assertIsNone(spec.profile)
+        resolve_calls = [cmd for cmd in fake.ssh_calls if "__ctk_py=" in " ".join(cmd)]
+        self.assertTrue(resolve_calls)
+        self.assertIsNone(_resolve_request(resolve_calls[0])["profile"])
+
     def test_evo2_ssh_environment_override_changes_only_the_route(self):
         code, text, fake = _run_submit(test_submit.base_cli_args(),
                                        env={"EVO2_SSH": "evo2_vpn"})
@@ -135,24 +164,41 @@ class DefaultEvo2IdentityTest(unittest.TestCase):
             self.assertEqual(ssh_cmd[:4], ["ssh", "-o", "BatchMode=yes", "evo2_vpn"])
         self.assertIn("[ssh evo2_vpn] existence", text)
 
+    def test_route_only_config_is_checked_against_the_host_table(self):
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = tmp / "submit.yaml"
+        cfg.write_text(yaml.safe_dump({"ssh_route": "evo2"}))
+        args = [*_without(test_submit.base_cli_args(), "--host"), "--config", str(cfg)]
+        code, text, _ = _run_submit(args, fake=_cluster_for("EVO-X3"))
+        self.assertEqual(code, 1, text)
+        self.assertIn("hostname mismatch on 'evo2'", text)
+        self.assertIn("expected 'EVO-X2'", text)
+        self.assertIn("observed 'EVO-X3'", text)
+
+    def test_route_only_ssh_route_is_checked_against_the_host_table(self):
+        args = [*_without(test_submit.base_cli_args(), "--host"), "--ssh-route", "evo2"]
+        code, text, _ = _run_submit(args, fake=_cluster_for("EVO-X3"))
+        self.assertEqual(code, 1, text)
+        self.assertIn("hostname mismatch on 'evo2'", text)
+
 
 class SecondHostTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(hosts.HOSTS, {"evo3": _second_host()}))
 
-    def test_submission_uses_the_second_host_route_profile_and_work_folder(self):
+    def test_submission_uses_the_second_host_route_work_folder_and_no_implicit_profile(self):
         args = test_submit.base_cli_args()
         args = _without(args, "--host")
         args = _without(args, "--profile")
-        args = [*args, "--host", "evo3"]
-        code, text, fake = _run_submit(args)
+        args = [*args, "--host", "evo3", "--rehearsal-override", "no profile requested"]
+        code, text, fake = _run_submit(args, fake=_cluster_for("EVO-X3"))
         self.assertEqual(code, 0, text)
         for ssh_cmd in fake.ssh_calls:
             self.assertEqual(ssh_cmd[:4], ["ssh", "-o", "BatchMode=yes", "evo3"])
         self.assertIn("[ssh evo3] existence", text)
         spec = submit.spec_from_args(submit.build_parser().parse_args(["--class", "A", *args]))
         self.assertEqual(spec.host_name, "evo3")
-        self.assertEqual(spec.profile, "evo2-zen5-16c-smt-off")
+        self.assertIsNone(spec.profile)
 
         seen = {}
 
@@ -160,7 +206,7 @@ class SecondHostTest(unittest.TestCase):
             req = _resolve_request(cmd)
             seen.update(req)
             return submit.CommandResult(
-                0, json.dumps({"workdir": req["workdir"], "resolved": [], "errors": []}) + "\n", "")
+                0, json.dumps({"hostname": "EVO-X3", "workdir": req["workdir"], "resolved": [], "errors": []}) + "\n", "")
 
         resolved = submit.resolve_target_paths(spec, ssh_runner=fake_ssh)
         self.assertEqual(seen["workdir"], "$HOME/bench-work/campaign-152")
@@ -169,25 +215,56 @@ class SecondHostTest(unittest.TestCase):
 
     def test_second_host_ssh_environment_override(self):
         args = [*_without(test_submit.base_cli_args(), "--host"), "--host", "evo3"]
-        code, text, fake = _run_submit(args, env={"EVO3_SSH": "evo3_vpn"})
+        code, text, fake = _run_submit(args, env={"EVO3_SSH": "evo3_vpn"},
+                                       fake=_cluster_for("EVO-X3"))
         self.assertEqual(code, 0, text)
         for ssh_cmd in fake.ssh_calls:
             self.assertEqual(ssh_cmd[:4], ["ssh", "-o", "BatchMode=yes", "evo3_vpn"])
         self.assertIn("[ssh evo3_vpn] existence", text)
+
+    def test_config_ssh_route_does_not_override_cli_host(self):
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = tmp / "submit.yaml"
+        cfg.write_text(yaml.safe_dump({"ssh_route": "evo2"}))
+        args = [*_without(test_submit.base_cli_args(), "--host"), "--host", "evo3", "--config", str(cfg)]
+        code, text, fake = _run_submit(args, fake=_cluster_for("EVO-X3"))
+        self.assertEqual(code, 0, text)
+        self.assertTrue(fake.ssh_calls)
+        for ssh_cmd in fake.ssh_calls:
+            self.assertEqual(ssh_cmd[:4], ["ssh", "-o", "BatchMode=yes", "evo3"])
+        spec = submit.spec_from_args(submit.build_parser().parse_args(["--class", "A", *args]))
+        self.assertEqual(spec.host, "evo3")
+        self.assertEqual(spec.host_name, "evo3")
+
+    def test_cli_ssh_route_overrides_cli_host_and_config_route(self):
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = tmp / "submit.yaml"
+        cfg.write_text(yaml.safe_dump({"ssh_route": "evo2"}))
+        args = [*_without(test_submit.base_cli_args(), "--host"), "--host", "evo3",
+                "--ssh-route", "evo3_vpn", "--config", str(cfg)]
+        code, text, fake = _run_submit(args, fake=_cluster_for("EVO-X3"))
+        self.assertEqual(code, 0, text)
+        for ssh_cmd in fake.ssh_calls:
+            self.assertEqual(ssh_cmd[:4], ["ssh", "-o", "BatchMode=yes", "evo3_vpn"])
+        spec = submit.spec_from_args(submit.build_parser().parse_args(["--class", "A", *args]))
+        self.assertEqual(spec.host, "evo3_vpn")
+        self.assertEqual(spec.host_name, "evo3")
 
     def test_second_host_hostname_check_refuses_a_mismatched_target(self):
         payload = test_submit.make_rehearsal_payload(
             profile="evo2-zen5-16c", hostname="EVO-X3")
         payload["hostname"] = "EVO-X2"
         args = [*_without(test_submit.base_cli_args(), "--host"), "--host", "evo3"]
-        code, text, _ = _run_submit(args, fake=test_submit.FakeCluster(rehearsal_payload=payload))
+        code, text, _ = _run_submit(
+            args, fake=_cluster_for("EVO-X2", rehearsal_payload=payload))
         self.assertEqual(code, 1, text)
         self.assertIn("hostname mismatch on 'evo3'", text)
         self.assertIn("expected 'EVO-X3'", text)
         self.assertIn("observed 'EVO-X2'", text)
 
         payload["hostname"] = "EVO-X3"
-        code, text, _ = _run_submit(args, fake=test_submit.FakeCluster(rehearsal_payload=payload))
+        code, text, _ = _run_submit(
+            args, fake=_cluster_for("EVO-X3", rehearsal_payload=payload))
         self.assertEqual(code, 0, text)
 
     def test_rehearsal_record_from_another_host_is_refused_on_the_second_host(self):
@@ -196,12 +273,54 @@ class SecondHostTest(unittest.TestCase):
         payload["hostname"] = "EVO-X3"
         payload["records"][0]["current"]["host"]["hostname"] = "EVO-X3"
         args = [*_without(test_submit.base_cli_args(), "--host"), "--host", "evo3"]
-        code, text, _ = _run_submit(args, fake=test_submit.FakeCluster(rehearsal_payload=payload))
+        code, text, _ = _run_submit(
+            args, fake=_cluster_for("EVO-X3", rehearsal_payload=payload))
         self.assertEqual(code, 1, text)
         self.assertIn("host changed", text)
         self.assertIn("EVO-X2", text)
         self.assertIn("EVO-X3", text)
         self.assertNotIn("[would submit]", text)
+
+    def test_preflight_checks_hostname_even_when_no_rehearsal_read_runs(self):
+        spec = submit.JobSpec(
+            campaign="campaign-152", host="evo3", host_name="evo3",
+            rehearsal_job=True, wrap="true", job_class="A",
+        )
+        with mock.patch.object(submit, "resolve_target_paths", return_value={
+                "hostname": "EVO-X2", "entries": [], "workdir": "/target/work/campaign-152"}), \
+                mock.patch.object(submit, "verify_target_paths", return_value=[]), \
+                mock.patch.object(submit, "verify_script_directives"), \
+                mock.patch.object(submit, "verify_boundary_protocol", return_value={}), \
+                mock.patch.object(submit, "check_saved_runs", return_value=[]), \
+                mock.patch.object(submit, "run_remote_link_preflight", return_value={}):
+            with self.assertRaises(submit.SubmitError) as ctx:
+                submit.preflight_submit(spec, is_submit=False, require_rehearsal=False,
+                                        require_binary=False)
+        self.assertIn("hostname mismatch on 'evo3'", str(ctx.exception))
+        self.assertIn("expected 'EVO-X3'", str(ctx.exception))
+
+    def test_chain_yaml_profile_is_used_when_cli_and_host_omit_it(self):
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        chain_path = tmp / "chain.yaml"
+        data = {
+            "kind": "before_after",
+            "profile": "chain-profile",
+            "revisions": {"before": "a" * 40, "after": "b" * 40},
+            "rounds": 3,
+            "build": {"command": ["echo", "build"]},
+            "cell": {"command": ["echo", "{side}"]},
+            "jobs": [1],
+        }
+        chain_path.write_text(yaml.safe_dump(data, sort_keys=False))
+        args = test_submit.base_cli_args()
+        args = _without(args, "--host")
+        args = _without(args, "--profile")
+        args = [*args, "--host", "evo3"]
+        spec = submit.spec_from_args(submit.build_parser().parse_args(["--class", "A", *args]))
+        self.assertIsNone(spec.profile)
+        cfg = submit_chain._load_before_after(
+            chain_path, data, spec, argparse.Namespace(time=None))
+        self.assertEqual(cfg["profile"], "chain-profile")
 
 
 class MixedHostComparisonTest(unittest.TestCase):
@@ -238,25 +357,42 @@ class NewHostSmokeTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(hosts.HOSTS, {"evo3": _second_host()}))
 
-    def _fake_runner(self, times):
+    def _fake_runner(self, times, launches=2):
         calls = []
+        sbatch_calls = []
+        outputs = {}
+        hostnames = {"evo2": "EVO-X2", "evo3": "EVO-X3"}
 
         def runner(cmd):
             calls.append(cmd)
-            route = cmd[3]
-            if cmd[-1] == "hostname":
-                return new_host_smoke.SmokeResult(0, "EVO-X2\n" if route == "evo2" else "EVO-X3\n")
-            lines = []
-            factor = times[route]
-            for cell in new_host_smoke.DEFAULT_CELLS:
-                for threads in new_host_smoke.DEFAULT_THREADS:
-                    for launch in range(1, 3):
-                        lines.append(f"{cell},{threads},{launch},{factor * threads:.3f}")
-            return new_host_smoke.SmokeResult(0, "\n".join(lines) + "\n")
-        return runner, calls
+            joined = " ".join(cmd)
+            route = cmd[3] if len(cmd) > 3 else None
+            if len(cmd) >= 5 and cmd[4] == "hostname":
+                return new_host_smoke.SmokeResult(0, hostnames[route] + "\n")
+            if "sbatch" in joined:
+                sbatch_calls.append(cmd)
+                match = re.search(r"SMOKE_OUT=([^,\s']+)", joined)
+                outputs[match.group(1)] = route
+                return new_host_smoke.SmokeResult(0, "501\n")
+            if len(cmd) >= 4 and cmd[-3] == "cat" and cmd[-2] == "--":
+                path = shlex.split(cmd[-1])[0]
+                route = outputs[path]
+                lines = []
+                factor = times[route]
+                for cell in new_host_smoke.DEFAULT_CELLS:
+                    for threads in new_host_smoke.DEFAULT_THREADS:
+                        for launch in range(1, launches + 1):
+                            lines.append(
+                                f"{cell},{threads},{launch},{factor * threads:.3f},"
+                                f"{hostnames[route]},3200,32,0,performance")
+                return new_host_smoke.SmokeResult(0, "\n".join(lines) + "\n")
+            if "rm -f" in joined:
+                return new_host_smoke.SmokeResult(0)
+            raise AssertionError(f"unexpected smoke command: {cmd!r}")
+        return runner, calls, sbatch_calls
 
-    def test_smoke_runs_both_hosts_and_prints_ratio_per_cell(self):
-        runner, calls = self._fake_runner({"evo2": 10.0, "evo3": 20.0})
+    def test_smoke_runs_both_hosts_through_slurm_and_prints_metadata_and_ratio(self):
+        runner, calls, sbatch_calls = self._fake_runner({"evo2": 10.0, "evo3": 20.0}, launches=2)
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = new_host_smoke.main(
@@ -264,12 +400,22 @@ class NewHostSmokeTest(unittest.TestCase):
         self.assertEqual(code, 0, err.getvalue())
         text = out.getvalue()
         self.assertIn("# new-host smoke: evo2 vs evo3", text)
+        self.assertIn("# evo2: hostname=EVO-X2 mhz=3200 nproc=32 boost=0 governor=performance", text)
+        self.assertIn("# evo3: hostname=EVO-X3 mhz=3200 nproc=32 boost=0 governor=performance", text)
         self.assertIn("| gemm | 1 | 10.000 | 20.000 | 2.000 |", text)
         self.assertIn("| qr | 16 | 160.000 | 320.000 | 2.000 |", text)
         self.assertIn("| small_ops | 8 | 80.000 | 160.000 | 2.000 |", text)
-        self.assertEqual(len(calls), 4)
-        self.assertEqual([c[-1] == "hostname" for c in calls], [True, True, False, False])
-        self.assertEqual([c[3] for c in calls], ["evo2", "evo3", "evo2", "evo3"])
+        self.assertEqual(len(sbatch_calls), 2)
+        self.assertEqual([cmd[3] for cmd in sbatch_calls], ["evo2", "evo3"])
+        for cmd in sbatch_calls:
+            joined = " ".join(cmd)
+            self.assertIn("--exclusive", joined)
+            self.assertIn("--wait", joined)
+            self.assertNotIn("--partition=", joined)
+            self.assertIn("taskset -c", joined)
+            self.assertIn("for launch in $(seq 1 2)", joined)
+            self.assertIn("SMOKE_OUT", joined)
+        self.assertEqual([c[-1] == "hostname" for c in calls[:2]], [True, True])
 
     def test_smoke_refuses_a_hostname_mismatch_before_running_cells(self):
         calls = []
@@ -296,10 +442,28 @@ class NewHostSmokeTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("dry run: evo2 vs evo3", out.getvalue())
         self.assertIn("expect hostname EVO-X3", out.getvalue())
+        self.assertIn("default perf partition", out.getvalue())
+
+    def test_remote_script_launches_five_separate_processes(self):
+        script = new_host_smoke._remote_script("int main(void) { return 0; }", ("gemm",), (1,), 5)
+        self.assertIn("for launch in $(seq 1 5)", script)
+        self.assertIn("taskset -c", script)
+        self.assertIn("/proc/stat", new_host_smoke._CPUS_HELPER)
+        self.assertIn("meta_mhz", script)
+        self.assertIn("meta_boost", script)
+        self.assertIn("meta_governor", script)
+        source = new_host_smoke._source()
+        self.assertNotIn("int launches", source)
+        self.assertNotIn("launch < launches", source)
 
     def test_local_rehearsal_runs_the_cells(self):
         if shutil.which("cc") is None:
             self.skipTest("no C compiler for the local rehearsal")
+        probe = subprocess.run(
+            ["cc", "-fopenmp", "-x", "c", "-", "-o", os.devnull],
+            input="int main(void) { return 0; }\n", text=True, capture_output=True)
+        if probe.returncode != 0:
+            self.skipTest("cc lacks -fopenmp (macOS clang): local rehearsal skipped")
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = new_host_smoke.main(

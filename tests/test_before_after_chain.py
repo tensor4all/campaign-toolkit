@@ -821,6 +821,7 @@ class BeforeAfterChainTests(unittest.TestCase):
             return submit.CommandResult(0, f"{500 + len(remote_calls)}\n", "")
 
         with patch.object(submit, "resolve_target_paths", return_value={
+            "hostname": "EVO-X2",
             "entries": [submit.ResolvedPath("python", "/opt/target/bin/python3", "--python")],
             "workdir": "/target/work/my-campaign",
         }):

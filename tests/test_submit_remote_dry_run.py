@@ -179,7 +179,12 @@ class RemoteDryRunTest(unittest.TestCase):
                 env["HOME"] = {str(self.home)!r}
                 proc = subprocess.run(shell_argv, env=env, text=True,
                                       capture_output=True)
-                sys.stdout.write(proc.stdout)
+                out = proc.stdout
+                if out.startswith("{{") and '"profile_data"' in out and '"resolved"' in out:
+                    data = json.loads(out)
+                    data["hostname"] = "EVO-X2"
+                    out = json.dumps(data) + "\\n"
+                sys.stdout.write(out)
                 sys.stderr.write(proc.stderr)
                 sys.exit(proc.returncode)
             sys.stderr.write("fake ssh: unsupported command %r\\n" % (rest,))

@@ -822,11 +822,6 @@ def _remote_rehearsal_call(
             f"cannot read the rehearsal record under {campaign_root} on "
             f"{spec.host or 'local host'}: {exc}"
         ) from exc
-    if spec.host_name and isinstance(remote, dict) and remote.get("hostname"):
-        try:
-            hosts.check_hostname(spec.host_name, remote["hostname"])
-        except hosts.HostError as exc:
-            raise SubmitError(f"target host check failed: {exc}", exit_code=1) from exc
     return remote, campaign_root
 
 
@@ -898,7 +893,7 @@ _PROFILE_RESOLUTION_SOURCE = "\n".join(
 # Executed on the TARGET host (inside `bash -lc`), never on the submit host.
 # Reads a single base64-encoded JSON spec from argv[1] and prints a JSON result.
 _REMOTE_RESOLVE_SCRIPT = _PROFILE_RESOLUTION_SOURCE + r"""
-import base64, glob, json, os, re, shutil, sys
+import base64, glob, json, os, platform, re, shutil, socket, sys
 
 VAR_RE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 
@@ -1458,6 +1453,7 @@ if camp_path and os.path.isfile(camp_path):
         upstream_dir, _ = resolve_path(upstream_cfg["extern_dir"], camp_root, env_map)
 
 out = {
+    "hostname": socket.gethostname() or platform.node(),
     "cwd": cwd,
     "workdir": workdir if req.get("workdir") else None,
     "campaign_root": camp_root,
@@ -2612,6 +2608,25 @@ def _rehearsal_job_specs(spec: JobSpec, declared: dict[str, Any] | None = None) 
     return specs
 
 
+def _check_target_hostname(spec: JobSpec, resolved: dict[str, Any]) -> None:
+    """Check the target hostname against the bench host table once per preflight.
+
+    A route-only specification (``--ssh-route`` or config ``ssh_route``) is matched
+    against the table's routes with ``find_host``; a route that names no table host
+    cannot be checked.
+    """
+    try:
+        host_entry = hosts.resolve_host(spec.host_name) if spec.host_name else hosts.find_host(spec.host)
+    except hosts.HostError:
+        host_entry = None
+    if host_entry is None:
+        return
+    try:
+        hosts.check_hostname(host_entry, resolved.get("hostname"))
+    except hosts.HostError as exc:
+        raise SubmitError(f"target host check failed: {exc}", exit_code=1) from exc
+
+
 def preflight_submit(
     spec: JobSpec,
     *,
@@ -2623,6 +2638,7 @@ def preflight_submit(
 ) -> dict[str, Any]:
     """Run target-host preflight checks once for a job or managed chain."""
     resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
+    _check_target_hostname(spec, resolved)
     entries: list[ResolvedPath] = resolved["entries"]
     verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
     verify_script_directives(spec, resolved, ssh_runner=ssh_runner)
@@ -3055,33 +3071,43 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
     if args.local:
         host = None
     else:
-        route_override = args.ssh_route if args.ssh_route is not None else cfg.get("ssh_route")
-        legacy_host = cfg.get("host") if args.host is None else None
-        route_from_legacy = None
+        cli_route = args.ssh_route if args.ssh_route is not None and str(args.ssh_route).strip() else None
+        cfg_route_raw = cfg.get("ssh_route")
+        cfg_route = str(cfg_route_raw) if cfg_route_raw is not None and str(cfg_route_raw).strip() else None
+        cfg_host = cfg.get("host")
+        legacy_route = None
         if args.host is not None:
             try:
                 host_entry = hosts.resolve_host(args.host)
             except hosts.HostError as exc:
-                raise SubmitError(str(exc), exit_code=2) from exc
-        elif legacy_host is not None:
+                raise SubmitError(
+                    f"{exc}; for an SSH route (for example evo2_vpn) pass --ssh-route <route>",
+                    exit_code=2,
+                ) from exc
+        elif cli_route is not None:
+            host_entry = hosts.find_host(cli_route)
+        elif cfg_route is not None:
+            host_entry = hosts.find_host(cfg_route)
+        elif cfg_host is not None:
             try:
-                host_entry = hosts.resolve_host(legacy_host)
+                host_entry = hosts.resolve_host(cfg_host)
             except hosts.HostError:
-                host_entry = hosts.find_host(legacy_host)
+                host_entry = hosts.find_host(cfg_host)
                 if host_entry is None:
-                    route_from_legacy = str(legacy_host)
-        elif route_override is not None:
-            host_entry = None
+                    legacy_route = str(cfg_host)
         else:
             host_entry = hosts.default_host()
-        if route_override is not None and str(route_override).strip():
-            host = str(route_override)
+        # Route precedence: CLI --ssh-route > CLI --host > config ssh_route > config host > default.
+        if cli_route is not None:
+            host = cli_route
+        elif args.host is not None:
+            host = hosts.ssh_route(host_entry)
+        elif cfg_route is not None:
+            host = cfg_route
         elif host_entry is not None:
             host = hosts.ssh_route(host_entry)
-        elif route_from_legacy:
-            host = route_from_legacy
         else:
-            host = None
+            host = legacy_route
         if not host or not str(host).strip():
             raise SubmitError(
                 "missing target SSH route (set ssh_route in benchmarks/submit.yaml or --config, "
@@ -3106,8 +3132,6 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
     check_mkl = False if args.no_mkl else bool(cfg.get("check_mkl", True))
 
     profile = pick(args.profile, "profile")
-    if profile is None and host_entry is not None:
-        profile = host_entry.hardware_profile
 
     return JobSpec(
         campaign=campaign,

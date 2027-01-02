@@ -59,6 +59,7 @@ def make_resolve_payload(overrides: dict | None = None, *, extra_resolved: list[
     if extra_resolved:
         resolved.extend(extra_resolved)
     return {
+        "hostname": p.get("hostname", "EVO-X2"),
         "workdir": p["workdir"],
         "toolkit_root": p["toolkit_root"],
         "mkl_root": p["mkl"],
