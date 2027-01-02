@@ -676,6 +676,17 @@ for path in paths:
             "revisions": cur_rev,
             "host": current_host,
         }
+        evidence = record.get("evidence") if isinstance(record, dict) else None
+        if isinstance(evidence, dict) and evidence.get("kind") == "paired_rehearsal_job":
+            receipt_path = evidence.get("receipt")
+            if isinstance(receipt_path, str) and receipt_path:
+                rp = receipt_path if os.path.isabs(receipt_path) else os.path.join(root, receipt_path)
+                try:
+                    with open(rp, encoding="utf-8") as fh:
+                        entry["receipt"] = json.load(fh)
+                except Exception as exc:
+                    entry["receipt_error"] = (
+                        f"cannot read paired rehearsal job receipt {receipt_path}: {exc}")
     except Exception as exc:
         entry["error"] = f"cannot read rehearsal record {path}: {exc}"
     records.append(entry)
@@ -853,12 +864,12 @@ def check_rehearsal(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runn
         if getattr(spec, "revisions", ()):
             wanted = ", ".join(f"{name}={value}" for name, value in spec.revisions)
             hint = (
-                "Create a paired rehearsal record on the target host with "
-                "`campaign_toolkit.rehearsal.make_record(...)` naming the measured revisions "
-                f"({wanted}); include `upstream` when the campaign has an upstream checkout. "
+                "Run the chain on the target host with --rehearsal-job and a `rehearsal:` block "
+                f"naming the measured revisions ({wanted}); the passing rehearsal job also records "
+                "the upstream checkout's HEAD when the campaign has one. "
+                "The passing rehearsal job writes the paired record itself. "
                 "record_run --rehearse-only records only `library` and cannot satisfy a paired "
-                "record. Alternatively pass --rehearsal-job with a `rehearsal:` block, "
-                "or pass --rehearsal-override \"<reason>\"."
+                "record. Alternatively pass --rehearsal-override \"<reason>\"."
             )
         else:
             hint = ("Rehearse again on the target host with "

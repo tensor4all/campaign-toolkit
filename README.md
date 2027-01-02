@@ -101,7 +101,12 @@ chain with `--run-pilot`): it submits one short `record_run --rehearse-only` job
 suite and arm on the target host (`--time=00:15:00`) and makes the first real job depend on
 them with `afterok` (`--kill-on-invalid-dep=yes`), so a failed rehearsal cancels the real job.
 For a paired `before_after` chain, `--rehearsal-job` requires a `rehearsal:` block; without it
-the chain is refused, because `record_run --rehearse-only` rehearses only `after` (HEAD).
+the chain is refused, because `record_run --rehearse-only` rehearses only `after` (HEAD). When
+that rehearsal job passes on the target host it writes the paired rehearsal record itself (both
+revisions, the upstream checkout's HEAD when the campaign has one, host, time and file hashes,
+plus the job's evidence and receipt). The submit gate refuses a paired record whose evidence or
+receipt is missing, non-numeric, or disagrees with the record. This evidence guards against
+mistakes (stale or hand-edited records), not against deliberate forgery.
 The target-host-only checks - path resolution and existence, `pinned.sh` boundary protocol,
 link preflight, saved-run and dependency checks - stay in the preflight of `campaign-submit`.
 In a managed chain the pilot and the following cells share one identity hash over the whole
@@ -958,6 +963,7 @@ with `kind: before_after`:
 kind: before_after
 profile: evo2-zen5-16c
 suite: fft-cubes
+vendor: mkl         # optional; when omitted the suite's declared arms are used
 revisions:
   before: 007a9f120b63b2818297a179ea79026d8cded4f6
   after: 6520d13685561715af6cd42a776a68e33c71f83d
@@ -1018,29 +1024,22 @@ following thread job still starts (`afterany`). Single-step chains may use
 
 A paired chain requires a rehearsal record whose `revisions` names both `before`
 and `after` (and `upstream` as well when the campaign has an upstream checkout).
-`record_run --rehearse-only` records only `library` and cannot satisfy it. Create
-the paired record on the target host with `campaign_toolkit.rehearsal.make_record`,
-for example:
-
-```python
-from campaign_toolkit import rehearsal, run_state
-rehearsal.make_record(
-    ".", profile="evo2-zen5-16c", suite_id="fft-cubes", arm="mkl",
-    threads=[1, 8, 16],
-    revisions={"before": "007a9f120b63b2818297a179ea79026d8cded4f6",
-               "after": "6520d13685561715af6cd42a776a68e33c71f83d"},
-    toolkit_commit=run_state.toolkit_commit(),
-)
-```
-
-`rehearsal.make_record` hashes the current files and takes no evidence that a rehearsal ran,
-and a passing paired `--rehearsal-job` writes only a job receipt; that gap is tracked in #244.
-
-Add `"upstream": "<commit>"` to `revisions` when the campaign has an upstream
-checkout. Alternatively pass `--rehearsal-job` together with a `rehearsal:` block
-in the chain file to run a short paired rehearsal as an `afterok` parent of the
-build job (`--rehearsal-job` without a `rehearsal:` block is refused), or pass
-`--rehearsal-override "<reason>"`.
+`record_run --rehearse-only` records only `library` and cannot satisfy it. Pass
+`--rehearsal-job` together with a `rehearsal:` block in the chain file: it runs a
+short paired rehearsal on the target host as an `afterok` parent of the build job
+(`--rehearsal-job` without a `rehearsal:` block is refused). When that rehearsal
+job passes, it writes the paired record under `target/rehearsals/` itself — both
+revisions, the upstream checkout's HEAD when the campaign has one, the file hashes,
+the host, the time, the arms and thread rows, and the job's own evidence plus its
+receipt. The job hashes the suite, descriptor, scripts, toolkit revision and
+upstream HEAD before the rehearsal command and again after it, and fails without
+writing a record if any of them changed while it ran. The arms and thread rows in
+the record are taken from the chain file (or, when the chain names no arm, from the
+suite's declared arms), not observed from the rehearsal command: the rehearsal
+command must cover every arm and thread row the chain will measure. A paired record
+without matching evidence and receipt is refused by the submit gate, and
+`rehearsal.make_record` refuses to create a paired record. The evidence guards
+against mistakes, not forgery. Alternatively pass `--rehearsal-override "<reason>"`.
 
 ### Submission classes
 

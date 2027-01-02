@@ -598,6 +598,16 @@ class RehearsalCoverageTest(unittest.TestCase):
         with self.assertRaisesRegex(submit.SubmitError, "cannot read the suite declaration"):
             submit._rehearsal_job_specs(spec, {})
 
+    def test_record_path_rejects_dot_components(self):
+        for bad in (".", ".."):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    rehearsal.record_path(".", "p", "s", bad)
+                with self.assertRaises(ValueError):
+                    rehearsal.record_path(".", "p", bad)
+                with self.assertRaises(ValueError):
+                    rehearsal.record_path(".", "p", "s", "mkl", bad)
+
     def test_scripts_snapshot_ignores_python_cache_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

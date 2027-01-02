@@ -449,7 +449,8 @@ def _decode_payload(text):
     return data
 
 
-def _prepare_before_after_payloads(cfg, python_bin):
+def _prepare_before_after_payloads(cfg, python_bin, campaign_root=None, descriptor_path=None,
+                                   upstream_dir=None, toolkit_root=None, arms_by_suite=None):
     """Expand fixed placeholders and validate all step templates up front."""
     suite_val = cfg["suites"][0] if len(cfg["suites"]) == 1 else None
     fixed_vars = {
@@ -486,6 +487,27 @@ def _prepare_before_after_payloads(cfg, python_bin):
 
         build_payload = expand_build(cfg["build"], "build")
         rehearsal_payload = expand_build(cfg["rehearsal"], "rehearsal") if cfg["rehearsal"] else None
+        if rehearsal_payload is not None:
+            named_arms = list(dict.fromkeys([
+                *cfg["arms"],
+                *([cfg["vendor"]] if cfg["vendor"] else []),
+            ]))
+            if isinstance(arms_by_suite, dict):
+                resolved_arms = {suite: list(arms_by_suite.get(suite) or [None])
+                                 for suite in cfg["suites"]}
+            else:
+                resolved_arms = {suite: (named_arms or [None]) for suite in cfg["suites"]}
+            rehearsal_payload.update({
+                "campaign_root": campaign_root,
+                "descriptor": descriptor_path,
+                "upstream_dir": upstream_dir,
+                "toolkit_root": toolkit_root,
+                "profile": cfg["profile"],
+                "suites": list(cfg["suites"]),
+                "arms": named_arms,
+                "arms_by_suite": resolved_arms,
+                "threads": sorted({job["threads"] for job in cfg["jobs"]}),
+            })
 
         job_payloads = []
         for job in cfg["jobs"]:
@@ -588,7 +610,7 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
         raise SubmitError(
             "before_after --rehearsal-job requires a 'rehearsal:' block in the chain file: "
             "record_run --rehearse-only records only HEAD (after), not the paired before/after "
-            "revisions; create a paired record with campaign_toolkit.rehearsal.make_record, "
+            "revisions; a passing `rehearsal:` job writes the paired record itself, "
             "or pass --rehearsal-override \"<reason>\"",
             exit_code=2,
         )
@@ -629,7 +651,32 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
     entries = preflight["entries"]
     py_entry = next((e for e in entries if e.role == "python"), None)
     target_python = py_entry.path if py_entry else base_spec.python
-    build_payload, rehearsal_payload, job_payloads = _prepare_before_after_payloads(cfg, target_python)
+    campaign_root = preflight["resolved"].get("campaign_root") or preflight["resolved"].get("workdir")
+    descriptor_path = preflight["resolved"].get("campaign_descriptor")
+    named_arms = list(dict.fromkeys([
+        *cfg["arms"],
+        *([cfg["vendor"]] if cfg["vendor"] else []),
+    ]))
+    arms_by_suite = None
+    if use_rehearsal_job and not named_arms:
+        from .submit import rehearsal_declarations
+        declared = rehearsal_declarations(base_spec, preflight["resolved"], ssh_runner=ssh_runner)
+        arms_by_suite = {}
+        for suite in cfg["suites"]:
+            info = declared.get(suite) if isinstance(declared.get(suite), dict) else {}
+            if "arms" not in info:
+                raise SubmitError(
+                    f"before_after --rehearsal-job cannot read the suite declaration for {suite!r}; "
+                    "name the arm with `vendor`/`arm`/`arms` in the chain or fix the suite on the "
+                    "target host", exit_code=1)
+            declared_arms = info.get("arms")
+            arms_by_suite[suite] = (
+                list(declared_arms) if isinstance(declared_arms, list) and declared_arms else [None])
+    build_payload, rehearsal_payload, job_payloads = _prepare_before_after_payloads(
+        cfg, target_python, campaign_root=campaign_root, descriptor_path=descriptor_path,
+        upstream_dir=preflight["resolved"].get("upstream_dir"),
+        toolkit_root=preflight["resolved"].get("toolkit_root") or base_spec.toolkit_root,
+        arms_by_suite=arms_by_suite)
 
     def wrap_for(flag, payload):
         return "exec " + shlex.join([target_python, "-m", "campaign_toolkit.submit_chain",
@@ -1125,6 +1172,22 @@ def _apply_env(base_env, overrides, values, allowed, label):
     return out
 
 
+def _paired_job_id(role):
+    job_id = (os.environ.get("SLURM_JOB_ID") or "").strip()
+    if not re.fullmatch(r"[1-9][0-9]*", job_id):
+        print(f"ERROR: paired {role} job requires a numeric SLURM_JOB_ID, got {job_id!r}",
+              file=sys.stderr, flush=True)
+        return None
+    return job_id
+
+
+def _paired_receipt_path(payload, name, job_id):
+    receipt_dir = Path(payload.get("receipt_dir") or "target/campaign-submit")
+    if not receipt_dir.is_absolute():
+        receipt_dir = Path.cwd() / receipt_dir
+    return (receipt_dir / f"paired-{_safe_file_token(name)}-{_safe_file_token(job_id)}.json").resolve()
+
+
 def _run_paired_build(payload_b64):
     payload = _decode_payload(payload_b64)
     role = str(payload.get("role") or "build")
@@ -1132,12 +1195,13 @@ def _run_paired_build(payload_b64):
     before = str(payload["before"])
     after = str(payload["after"])
     command = list(payload["command"])
-    job_id = os.environ.get("SLURM_JOB_ID") or "local"
-    receipt_dir = payload.get("receipt_dir") or "target/campaign-submit"
-    receipt_path = Path(receipt_dir) / f"paired-{_safe_file_token(name)}-{_safe_file_token(job_id)}.json"
+    job_id = _paired_job_id(role)
+    if job_id is None:
+        return 1
+    receipt_path = _paired_receipt_path(payload, name, job_id)
     try:
         _, logs_dir, results_dir = _ensure_job_output_dirs(
-            receipt_dir, jobs=payload.get("output_jobs") or ())
+            receipt_path.parent, jobs=payload.get("output_jobs") or ())
     except outputs.OutputDirError as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 1
@@ -1153,6 +1217,29 @@ def _run_paired_build(payload_b64):
     child_env["CAMPAIGN_LOGS_DIR"] = str(logs_dir)
     child_env["CAMPAIGN_RESULTS_DIR"] = str(results_dir)
 
+    root = payload.get("campaign_root") or os.getcwd()
+    profile = payload.get("profile")
+    suites = list(payload.get("suites") or [])
+    arms = list(payload.get("arms") or [])
+    arms_by_suite = payload.get("arms_by_suite")
+    if not isinstance(arms_by_suite, dict):
+        arms_by_suite = {suite: (arms or [None]) for suite in suites}
+    threads = [int(t) for t in (payload.get("threads") or [])]
+    descriptor = payload.get("descriptor")
+    upstream_dir = payload.get("upstream_dir")
+    toolkit_root = payload.get("toolkit_root")
+    before_snapshot = None
+    if role == "rehearsal" and profile and suites:
+        from . import rehearsal as rehearsal_mod
+        before_snapshot = rehearsal_mod.paired_snapshot(
+            root, suites, descriptor_path=descriptor, upstream_dir=upstream_dir,
+            toolkit_root=toolkit_root)
+    revisions = {"before": before, "after": after}
+    if before_snapshot:
+        upstream = before_snapshot[suites[0]].get("upstream")
+        if upstream:
+            revisions["upstream"] = upstream
+
     started_utc = _now_iso()
     started = time.monotonic()
     receipt = {
@@ -1162,6 +1249,7 @@ def _run_paired_build(payload_b64):
         "job_id": job_id,
         "before": before,
         "after": after,
+        "revisions": revisions,
         "command": command,
         "status": "running",
         "started_utc": started_utc,
@@ -1175,11 +1263,59 @@ def _run_paired_build(payload_b64):
         returncode = 126 if isinstance(exc, PermissionError) else 127
         error_msg = str(exc)
         print(f"ERROR: failed to execute {command[0]!r}: {exc}", file=sys.stderr, flush=True)
+    finished_utc = _now_iso()
+    if returncode == 0 and role == "rehearsal":
+        if not profile or not suites:
+            returncode, error_msg = 1, "paired rehearsal record needs profile and suites in payload"
+            print(f"ERROR: {error_msg}", file=sys.stderr, flush=True)
+        else:
+            try:
+                from . import rehearsal as rehearsal_mod
+                host = rehearsal_mod.local_host(profile)
+                after_snapshot = rehearsal_mod.paired_snapshot(
+                    root, suites, descriptor_path=descriptor, upstream_dir=upstream_dir,
+                    toolkit_root=toolkit_root)
+                changes = rehearsal_mod.snapshot_changes(before_snapshot or {}, after_snapshot)
+                if changes:
+                    raise ValueError("campaign files changed during the rehearsal: "
+                                     + "; ".join(changes))
+                evidence = {
+                    "kind": "paired_rehearsal_job",
+                    "job_id": str(job_id),
+                    "name": name,
+                    "command": command,
+                    "receipt": str(receipt_path),
+                    "started_utc": started_utc,
+                    "finished_utc": finished_utc,
+                    "returncode": 0,
+                }
+                written = []
+                for suite_id in suites:
+                    snap = before_snapshot[suite_id]
+                    suite_arms = arms_by_suite.get(suite_id)
+                    if not isinstance(suite_arms, list) or not suite_arms:
+                        suite_arms = [None]
+                    for arm in suite_arms:
+                        written.append(str(rehearsal_mod.record_paired(
+                            root, profile=profile, suite_id=suite_id, arm=arm,
+                            threads=threads, before=before, after=after,
+                            upstream=snap.get("upstream"),
+                            toolkit_commit=snap.get("toolkit_commit"), host=host,
+                            recorded_at=finished_utc, evidence=evidence,
+                            descriptor_path=descriptor,
+                            suite_sha256=snap.get("suite_sha256"),
+                            descriptor_sha256=snap.get("descriptor_sha256"),
+                            scripts_sha256=snap.get("scripts_sha256"))))
+                receipt["rehearsal_records"] = written
+            except Exception as exc:
+                returncode = 1
+                error_msg = f"cannot write paired rehearsal record: {exc}"
+                print(f"ERROR: {error_msg}", file=sys.stderr, flush=True)
     elapsed_s = round(time.monotonic() - started, 3)
     receipt.update({
         "status": "ok" if returncode == 0 else "failed",
         "returncode": returncode,
-        "finished_utc": _now_iso(),
+        "finished_utc": finished_utc,
         "elapsed_s": elapsed_s,
     })
     if error_msg is not None:
@@ -1196,12 +1332,13 @@ def _run_paired_job(payload_b64):
     after = str(payload["after"])
     rounds = int(payload["rounds"])
     steps = list(payload["steps"])
-    job_id = os.environ.get("SLURM_JOB_ID") or "local"
-    receipt_dir = payload.get("receipt_dir") or "target/campaign-submit"
-    receipt_path = Path(receipt_dir) / f"paired-{_safe_file_token(name)}-{_safe_file_token(job_id)}.json"
+    job_id = _paired_job_id("cell")
+    if job_id is None:
+        return 1
+    receipt_path = _paired_receipt_path(payload, name, job_id)
     try:
         _, logs_dir, results_dir = _ensure_job_output_dirs(
-            receipt_dir, jobs=[{"name": name, "steps": [str(step["name"]) for step in steps]}])
+            receipt_path.parent, jobs=[{"name": name, "steps": [str(step["name"]) for step in steps]}])
     except outputs.OutputDirError as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 1
