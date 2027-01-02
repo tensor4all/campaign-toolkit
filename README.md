@@ -33,14 +33,15 @@ duration).
 
 **Output directories before long steps.** Every job script creates its output directories before
 its first long step through `campaign_toolkit.outputs.ensure_output_dirs` (from shell scripts:
-`python3 -m campaign_toolkit.outputs DIR [DIR...]`). The recorder creates the run directory,
-`logs/`, the results directory (`data_dir`) and the published-page directory (`result_dir`) before
-the build (RAM-staged cells keep `data_dir` absent until copy-back); generated `before_after` chain
-jobs create `logs/`, `results/` and each cell's
-`results/<job>/<step>/` before their command or first pass runs. `record_run --rehearse-only` and
-the rehearsal call the same function: an output directory that cannot be created fails at step
-`outputs` before anything is built or timed and writes no rehearsal record, and
-`rehearsal.record_passed` requires the run directory to exist.
+`python3 -m campaign_toolkit.outputs DIR [DIR...]`, which creates them and prints their absolute
+paths). The recorder creates the run directory, `logs/`, the results directory (`data_dir`) and the
+published-page directory (`result_dir`) before the build; RAM-staged cells create only `result_dir`
+and `logs/` before the build and leave `data_dir` absent until copy-back (a rehearsal inside a
+RAM-staged run creates `data_dir` empty). Generated `before_after` chain jobs create `logs/`,
+`results/` and every cell's `results/<job>/<step>/` in the rehearsal and build jobs before their
+command runs, and each cell job checks its own directories before its first pass. `record_run
+--rehearse-only` and the rehearsal call the same function: an output directory that cannot be
+created fails at step `outputs` before anything is built or timed and writes no rehearsal record.
 
 **Several arms in one job.** One invocation records one arm, so before it times anything it
 preflights every other arm of the job: build, verify, cross-implementation comparison and
@@ -1006,8 +1007,12 @@ immediately), and cell jobs depend `afterany` on the preceding cell job. Inside
 each cell job, the toolkit worker runs each matching step in mirrored ABBA order
 (`before r1`, `after r1`, `after r2`, `before r2`, `before r3`, `after r3`, …;
 at least 3 outer rounds), exports `CAMPAIGN_PAIRED_{SIDE,REV,BEFORE,AFTER,ROUND,ROUNDS,SEQ,THREADS,JOB,STEP}`,
-and writes a JSON receipt under `target/campaign-submit/`. A failing pass ends
-that cell job immediately: its remaining passes and steps do not run, while the
+and writes a JSON receipt under `target/campaign-submit/`. The build and rehearsal commands also
+receive the absolute `CAMPAIGN_LOGS_DIR` and `CAMPAIGN_RESULTS_DIR`; each cell pass additionally
+receives `CAMPAIGN_CELL_DIR` (`results/<job>`) and `CAMPAIGN_STEP_DIR` (`results/<job>/<step>`).
+Scripts must write their outputs through these absolute paths rather than relative names such as
+`logs/...`, because a script may `cd` elsewhere (for example into a checkout) before writing. A
+failing pass ends that cell job immediately: its remaining passes and steps do not run, while the
 following thread job still starts (`afterany`). Single-step chains may use
 `cell:` in place of `steps:`.
 

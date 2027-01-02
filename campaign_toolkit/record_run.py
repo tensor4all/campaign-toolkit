@@ -1921,9 +1921,6 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         sys.exit("ERROR: another campaign run holds target/campaign.lock; "
                  "the campaign is one measurement at a time")
 
-    if not rehearsing and not args.rehearse_only:
-        preflight_arms(argv, root, [name for name in job_arms if name != (collector_name or arm)])
-
     checkout = pathlib.Path(args.checkout)
     upstream = pathlib.Path(args.upstream) if d.has_upstream else None
     # A preflight (another arm of the job, or `--rehearse-only` on a cross-checked suite) also runs
@@ -1940,8 +1937,12 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         dest_run_dir = None
     else:
         dest_run_dir = d.data_dir / args.profile / args.suite_id / name
-    # Every output directory exists before the first long step (the build, or the rehearsal's
-    # verify/timing path). A missing directory fails here, not at the job's last line.
+    new_run_dir = (dest_run_dir is not None and not dest_run_dir.exists()
+                   and not rehearsing and not check_only)
+    # Every output directory exists before the first long step (the build, the rehearsal's
+    # verify/timing path, or another arm's preflight). A directory that cannot be created fails
+    # here, not at the job's last line.
+    previous_step = rehearsal.get("step") if rehearsing else None
     if rehearsing:
         rehearsal["step"] = "outputs"
         output_dirs = [dest_run_dir, dest_run_dir / "logs", d.data_dir, d.result_dir, d.root / "logs"]
@@ -1960,11 +1961,28 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             sys.exit(f"ERROR: rehearsal failed at step 'outputs': {exc}; nothing was built or timed")
         sys.exit(f"ERROR: {exc}; nothing was built or timed")
     if rehearsing:
-        pin = rehearsal["pin"]
-    elif collector_name is not None:
-        pin = collector_pin(checkout, d, upstream)
-    else:
-        pin = build(checkout, arm, upstream, build_features(suite, arm, d))
+        rehearsal["step"] = previous_step
+
+    def discard_new_run_dir():
+        if new_run_dir and dest_run_dir is not None and dest_run_dir.is_dir():
+            shutil.rmtree(dest_run_dir, ignore_errors=True)
+
+    if not rehearsing and not args.rehearse_only:
+        try:
+            preflight_arms(argv, root, [name for name in job_arms if name != (collector_name or arm)])
+        except BaseException:
+            discard_new_run_dir()
+            raise
+    try:
+        if rehearsing:
+            pin = rehearsal["pin"]
+        elif collector_name is not None:
+            pin = collector_pin(checkout, d, upstream)
+        else:
+            pin = build(checkout, arm, upstream, build_features(suite, arm, d))
+    except BaseException:
+        discard_new_run_dir()
+        raise
     rev, dirty = pin[pin_env["rev"]], pin[pin_env["dirty"]] == "true"
     if v2 and (dirty or (d.has_upstream and pin[d.upstream['pin_env']['dirty']] == 'true')):
         sys.exit('ERROR: v2 requires clean committed library checkouts')

@@ -117,15 +117,23 @@ def _write(path, data):
     temporary.replace(path)
 
 
-def _ensure_job_output_dirs(receipt_dir, job=None, steps=()):
-    """Create the generated job's output directories before its first long step."""
+def _ensure_job_output_dirs(receipt_dir, jobs=()):
+    """Create the generated job's output directories before its first long step.
+
+    `jobs` names every cell job and its steps, so a rehearsal or build job checks all
+    per-cell directories before the cells run. Returns the absolute base, logs and results
+    directories exported to the job command.
+    """
     base = Path.cwd()
-    dirs = [Path(receipt_dir), base / "logs", base / "results"]
-    if job is not None:
-        cell_dir = base / "results" / job
+    logs_dir = base / "logs"
+    results_dir = base / "results"
+    dirs = [Path(receipt_dir), logs_dir, results_dir]
+    for job in jobs:
+        cell_dir = results_dir / str(job["name"])
         dirs.append(cell_dir)
-        dirs.extend(cell_dir / step for step in steps)
-    return outputs.ensure_output_dirs(dirs)
+        dirs.extend(cell_dir / str(step) for step in job.get("steps") or ())
+    outputs.ensure_output_dirs(dirs)
+    return base, logs_dir, results_dir
 
 
 def _now_iso():
@@ -470,6 +478,10 @@ def _prepare_before_after_payloads(cfg, python_bin):
                 "command": cmd,
                 "env": env,
                 "receipt_dir": cfg["receipt_dir"],
+                "output_jobs": [
+                    {"name": job["name"], "steps": [step["name"] for step in job["steps"]]}
+                    for job in cfg["jobs"]
+                ],
             }
 
         build_payload = expand_build(cfg["build"], "build")
@@ -1124,7 +1136,8 @@ def _run_paired_build(payload_b64):
     receipt_dir = payload.get("receipt_dir") or "target/campaign-submit"
     receipt_path = Path(receipt_dir) / f"paired-{_safe_file_token(name)}-{_safe_file_token(job_id)}.json"
     try:
-        _ensure_job_output_dirs(receipt_dir)
+        _, logs_dir, results_dir = _ensure_job_output_dirs(
+            receipt_dir, jobs=payload.get("output_jobs") or ())
     except outputs.OutputDirError as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 1
@@ -1137,6 +1150,8 @@ def _run_paired_build(payload_b64):
     child_env["CAMPAIGN_PAIRED_ROLE"] = role
     child_env["CAMPAIGN_PAIRED_BEFORE"] = before
     child_env["CAMPAIGN_PAIRED_AFTER"] = after
+    child_env["CAMPAIGN_LOGS_DIR"] = str(logs_dir)
+    child_env["CAMPAIGN_RESULTS_DIR"] = str(results_dir)
 
     started_utc = _now_iso()
     started = time.monotonic()
@@ -1185,10 +1200,12 @@ def _run_paired_job(payload_b64):
     receipt_dir = payload.get("receipt_dir") or "target/campaign-submit"
     receipt_path = Path(receipt_dir) / f"paired-{_safe_file_token(name)}-{_safe_file_token(job_id)}.json"
     try:
-        _ensure_job_output_dirs(receipt_dir, job=name, steps=[str(step["name"]) for step in steps])
+        _, logs_dir, results_dir = _ensure_job_output_dirs(
+            receipt_dir, jobs=[{"name": name, "steps": [str(step["name"]) for step in steps]}])
     except outputs.OutputDirError as exc:
         print(f"ERROR: {exc}", file=sys.stderr, flush=True)
         return 1
+    cell_dir = results_dir / name
     started_utc = _now_iso()
     started = time.monotonic()
     receipt = {
@@ -1251,6 +1268,10 @@ def _run_paired_job(payload_b64):
                 "CAMPAIGN_PAIRED_ROUND": str(round_no),
                 "CAMPAIGN_PAIRED_ROUNDS": str(step_rounds),
                 "CAMPAIGN_PAIRED_SEQ": str(seq_index),
+                "CAMPAIGN_LOGS_DIR": str(logs_dir),
+                "CAMPAIGN_RESULTS_DIR": str(results_dir),
+                "CAMPAIGN_CELL_DIR": str(cell_dir),
+                "CAMPAIGN_STEP_DIR": str(cell_dir / step_name),
             })
             print(
                 f"[paired] job={name} step={step_name} threads={threads}T "

@@ -4,7 +4,7 @@ A script that writes its last artefact into a subdirectory it never created lose
 whole job at the end of its long step (a build that wrote ``logs/build.meta.txt`` after
 twenty minutes without ``logs/``). Every job script calls :func:`ensure_output_dirs`
 before its first long step; the recorder's rehearsal calls the same function and fails
-at step ``outputs`` when a directory is missing.
+at step ``outputs`` when a directory cannot be created.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import sys
 
 
 class OutputDirError(RuntimeError):
-    """An output directory could not be created or is missing."""
+    """An output directory could not be created."""
 
 
 def _as_paths(paths):
@@ -26,7 +26,7 @@ def require_output_dirs(paths):
     missing = [str(path) for path in directories if not path.is_dir()]
     if missing:
         noun = "directory" if len(missing) == 1 else "directories"
-        raise OutputDirError(f"missing output {noun}: {', '.join(missing)}")
+        raise OutputDirError(f"output {noun} does not exist: {', '.join(missing)}")
     return directories
 
 
@@ -52,7 +52,7 @@ def main(argv=None):
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     for directory in directories:
-        print(directory)
+        print(directory.resolve())
     return 0
 
 

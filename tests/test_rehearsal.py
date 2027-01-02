@@ -206,7 +206,7 @@ class RehearsalTest(unittest.TestCase):
         self.assertTrue((self.root / "result").is_dir())
         self.assertTrue((self.root / "data" / "results").is_dir())
 
-    def test_a_missing_output_directory_stops_the_rehearsal_before_the_build(self):
+    def test_an_output_directory_that_cannot_be_created_stops_the_rehearsal_before_the_build(self):
         (self.root / "logs").write_text("not a directory\n")
         code, err = self.record("--rehearse-only")
         self.assertIn("rehearsal failed at step 'outputs'", code)
@@ -215,6 +215,12 @@ class RehearsalTest(unittest.TestCase):
         record_run.build.assert_not_called()
         self.assertEqual(self.calls, [])
         self.assertEqual(list((self.root / "target" / "rehearsals").rglob("*.json")), [])
+
+    def test_a_failed_build_leaves_no_empty_run_directory(self):
+        self.patch(record_run, "build", mock.Mock(side_effect=RuntimeError("build failed")))
+        with self.assertRaises(RuntimeError):
+            self.record("--no-publish")
+        self.assertEqual(self.runs(), [])
 
     def test_rehearse_only_writes_the_rehearsal_record(self):
         import json as _json
