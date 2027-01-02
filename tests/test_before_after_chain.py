@@ -425,6 +425,116 @@ class BeforeAfterChainTests(unittest.TestCase):
         self.assertEqual(r1["threads"], 1)
         self.assertEqual(len(r1["passes"]), 18)
 
+    def test_generated_jobs_create_output_dirs_and_export_absolute_paths_before_commands_run(self):
+        away = self.tmp / "elsewhere"
+        away.mkdir()
+        build_script = self.tmp / "build_dirs.py"
+        build_script.write_text(
+            "import os, pathlib\n"
+            "logs = pathlib.Path(os.environ['CAMPAIGN_LOGS_DIR'])\n"
+            "results = pathlib.Path(os.environ['CAMPAIGN_RESULTS_DIR'])\n"
+            "assert logs.is_absolute() and results.is_absolute(), (logs, results)\n"
+            "assert logs.is_dir() and results.is_dir(), (logs, results)\n"
+            "expected = {\n"
+            "    '1T': ('fft_cubes-4k', 'fft_cubes-2m', 'strided_width-4k'),\n"
+            "    '8T': ('fft_cubes-4k', 'fft_cubes-2m'),\n"
+            "    '16T': ('fft_cubes-4k', 'fft_cubes-2m', 'strided_width-4k'),\n"
+            "}\n"
+            "for job, steps in expected.items():\n"
+            "    for step in steps:\n"
+            "        assert (results / job / step).is_dir(), (job, step)\n"
+            f"os.chdir({str(away)!r})\n"
+            "(logs / 'build.meta.txt').write_text('ok\\n')\n"
+        )
+        pass_script = self.tmp / "pass_dirs.py"
+        pass_script.write_text(
+            "import os, pathlib\n"
+            "logs = pathlib.Path(os.environ['CAMPAIGN_LOGS_DIR'])\n"
+            "results = pathlib.Path(os.environ['CAMPAIGN_RESULTS_DIR'])\n"
+            "cell = pathlib.Path(os.environ['CAMPAIGN_CELL_DIR'])\n"
+            "step = pathlib.Path(os.environ['CAMPAIGN_STEP_DIR'])\n"
+            "job = os.environ['CAMPAIGN_PAIRED_JOB']\n"
+            "step_name = os.environ['CAMPAIGN_PAIRED_STEP']\n"
+            "for p in (logs, results, cell, step):\n"
+            "    assert p.is_absolute(), p\n"
+            "    assert p.is_dir(), p\n"
+            "assert cell == results / job, (cell, job)\n"
+            "assert step == cell / step_name, (step, step_name)\n"
+            f"os.chdir({str(away)!r})\n"
+            "(step / 'pass.txt').write_text('ok\\n')\n"
+        )
+        self._write_chain(self._fft_like_config(
+            build_cmd=["{python}", str(build_script)],
+            pass_script=pass_script,
+        ))
+        rc, out, err = self._cli()
+        self.assertEqual(rc, 0, out + err)
+        self.fake_slurm.drain()
+        self.assertEqual(self.fake_slurm.queued(), [])
+        for jid in self.fake_slurm.order:
+            self.assertEqual(self.fake_slurm.jobs[jid]["state"], "COMPLETED",
+                             self.fake_slurm.jobs[jid]["stderr"])
+        self.assertTrue((self.tmp / "logs" / "build.meta.txt").is_file())
+        self.assertTrue((self.tmp / "results" / "1T" / "fft_cubes-4k" / "pass.txt").is_file())
+        self.assertTrue((self.tmp / "results" / "16T" / "strided_width-4k" / "pass.txt").is_file())
+
+    def test_logs_dir_that_cannot_be_created_fails_rehearsal_job_before_command_runs(self):
+        marker = self.tmp / "ran.txt"
+        script = self.tmp / "mark.py"
+        script.write_text(f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\n")
+        (self.tmp / "logs").write_text("not a directory\n")
+        cfg = self._fft_like_config(build_cmd=["{python}", str(script)], pass_script=script)
+        cfg["rehearsal"] = {"command": ["{python}", str(script)], "time": "00:10:00"}
+        self._write_chain(cfg)
+        rc, out, err = self._cli("--rehearsal-job")
+        self.assertEqual(rc, 0, out + err)
+        self.fake_slurm.drain()
+        rehearsal_id = self.fake_slurm.order[0]
+        self.assertEqual(self.fake_slurm.jobs[rehearsal_id]["state"], "FAILED")
+        self.assertIn("output directory", self.fake_slurm.jobs[rehearsal_id]["stderr"])
+        self.assertIn("logs", self.fake_slurm.jobs[rehearsal_id]["stderr"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.fake_slurm.queued(), [])
+
+    def test_cell_dir_that_cannot_be_created_fails_rehearsal_job_and_build_never_runs(self):
+        marker = self.tmp / "ran.txt"
+        script = self.tmp / "mark.py"
+        script.write_text(f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\n")
+        (self.tmp / "results").mkdir()
+        (self.tmp / "results" / "1T").write_text("not a directory\n")
+        cfg = self._fft_like_config(build_cmd=["{python}", str(script)], pass_script=script)
+        cfg["rehearsal"] = {"command": ["{python}", str(script)], "time": "00:10:00"}
+        self._write_chain(cfg)
+        rc, out, err = self._cli("--rehearsal-job")
+        self.assertEqual(rc, 0, out + err)
+        self.fake_slurm.drain()
+        rehearsal_id, build_id = self.fake_slurm.order[:2]
+        self.assertEqual(self.fake_slurm.jobs[rehearsal_id]["state"], "FAILED")
+        self.assertIn("output directory", self.fake_slurm.jobs[rehearsal_id]["stderr"])
+        self.assertIn("results/1T", self.fake_slurm.jobs[rehearsal_id]["stderr"])
+        self.assertEqual(self.fake_slurm.jobs[build_id]["state"], "CANCELLED")
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.fake_slurm.queued(), [])
+
+    def test_cell_dir_that_cannot_be_created_fails_build_job_before_command_runs(self):
+        marker = self.tmp / "ran.txt"
+        script = self.tmp / "mark.py"
+        script.write_text(f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\n")
+        (self.tmp / "results").mkdir()
+        (self.tmp / "results" / "8T").write_text("not a directory\n")
+        self._write_chain(self._fft_like_config(build_cmd=["{python}", str(script)], pass_script=script))
+        rc, out, err = self._cli()
+        self.assertEqual(rc, 0, out + err)
+        self.fake_slurm.drain()
+        build_id = self.fake_slurm.order[0]
+        self.assertEqual(self.fake_slurm.jobs[build_id]["state"], "FAILED")
+        self.assertIn("output directory", self.fake_slurm.jobs[build_id]["stderr"])
+        self.assertIn("results/8T", self.fake_slurm.jobs[build_id]["stderr"])
+        for cell_id in self.fake_slurm.order[1:]:
+            self.assertEqual(self.fake_slurm.jobs[cell_id]["state"], "CANCELLED")
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.fake_slurm.queued(), [])
+
     def test_cell_failure_does_not_block_subsequent_thread_cells(self):
         build_script = self.tmp / "ok_build.py"
         build_script.write_text("import sys; sys.exit(0)\n")

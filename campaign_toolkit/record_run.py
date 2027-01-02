@@ -47,7 +47,7 @@ import time
 
 import yaml
 
-from . import allocation, declarations, descriptor, diagnostics, hostinfo, observer_audit, frequency, quiet_cell, run_state
+from . import allocation, declarations, descriptor, diagnostics, hostinfo, observer_audit, frequency, outputs, quiet_cell, run_state
 from . import cells as cell_selector
 from . import link_preflight, timing_evidence
 from .campaign import (build_features, canonical_engines, collector_engines, cpu_sets_for,
@@ -1921,17 +1921,72 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         sys.exit("ERROR: another campaign run holds target/campaign.lock; "
                  "the campaign is one measurement at a time")
 
-    if not rehearsing and not args.rehearse_only:
-        preflight_arms(argv, root, [name for name in job_arms if name != (collector_name or arm)])
-
     checkout = pathlib.Path(args.checkout)
     upstream = pathlib.Path(args.upstream) if d.has_upstream else None
+    # A preflight (another arm of the job, or `--rehearse-only` on a cross-checked suite) also runs
+    # the full-grid verify and the cross-arm comparison: a narrowed rehearsal cannot see those.
+    check_only = args.rehearse_only and not rehearsing
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    name = f"{stamp}-{args.label}" if args.label else stamp
     if rehearsing:
-        pin = rehearsal["pin"]
-    elif collector_name is not None:
-        pin = collector_pin(checkout, d, upstream)
+        dest_run_dir = rehearsal["run_dir"]
+    elif check_only and (preflight is not None or verify_arm_plan is not None):
+        (d.root / "target").mkdir(parents=True, exist_ok=True)
+        dest_run_dir = pathlib.Path(tempfile.mkdtemp(prefix="preflight-", dir=d.root / "target"))
+    elif check_only:
+        dest_run_dir = None
     else:
-        pin = build(checkout, arm, upstream, build_features(suite, arm, d))
+        dest_run_dir = d.data_dir / args.profile / args.suite_id / name
+    new_run_dir = (dest_run_dir is not None and not dest_run_dir.exists()
+                   and not rehearsing and not check_only)
+    # Every output directory exists before the first long step (the build, the rehearsal's
+    # verify/timing path, or another arm's preflight). A directory that cannot be created fails
+    # here, not at the job's last line.
+    previous_step = rehearsal.get("step") if rehearsing else None
+    suite_dir = d.data_dir / args.profile / args.suite_id
+    if rehearsing:
+        rehearsal["step"] = "outputs"
+        output_dirs = [dest_run_dir, dest_run_dir / "logs", d.data_dir, d.result_dir, d.root / "logs"]
+    elif check_only and dest_run_dir is None:
+        output_dirs = [d.root / "target", d.root / "target" / "rehearsals",
+                       d.data_dir, suite_dir, d.result_dir, d.root / "logs"]
+    elif check_only:
+        output_dirs = [dest_run_dir, dest_run_dir / "logs", d.data_dir, suite_dir,
+                       d.result_dir, d.root / "logs"]
+    elif use_bench_ram:
+        # RAM staging must leave the on-disk results tree absent until copy-back.
+        output_dirs = [d.result_dir, d.root / "logs"]
+    else:
+        output_dirs = [dest_run_dir, dest_run_dir / "logs", d.data_dir, d.result_dir, d.root / "logs"]
+    try:
+        outputs.ensure_output_dirs(output_dirs)
+    except outputs.OutputDirError as exc:
+        if check_only:
+            sys.exit(f"ERROR: rehearsal failed at step 'outputs': {exc}; nothing was built or timed")
+        sys.exit(f"ERROR: {exc}; nothing was built or timed")
+    if rehearsing:
+        rehearsal["step"] = previous_step
+
+    def discard_new_run_dir():
+        if new_run_dir and dest_run_dir is not None and dest_run_dir.is_dir():
+            shutil.rmtree(dest_run_dir, ignore_errors=True)
+
+    if not rehearsing and not args.rehearse_only:
+        try:
+            preflight_arms(argv, root, [name for name in job_arms if name != (collector_name or arm)])
+        except BaseException:
+            discard_new_run_dir()
+            raise
+    try:
+        if rehearsing:
+            pin = rehearsal["pin"]
+        elif collector_name is not None:
+            pin = collector_pin(checkout, d, upstream)
+        else:
+            pin = build(checkout, arm, upstream, build_features(suite, arm, d))
+    except BaseException:
+        discard_new_run_dir()
+        raise
     rev, dirty = pin[pin_env["rev"]], pin[pin_env["dirty"]] == "true"
     if v2 and (dirty or (d.has_upstream and pin[d.upstream['pin_env']['dirty']] == 'true')):
         sys.exit('ERROR: v2 requires clean committed library checkouts')
@@ -1949,22 +2004,10 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
             "measured_path": pin[up_env["dir"]],
         }
 
-    # A preflight (another arm of the job, or `--rehearse-only` on a cross-checked suite) also runs
-    # the full-grid verify and the cross-arm comparison: a narrowed rehearsal cannot see those.
-    check_only = args.rehearse_only and not rehearsing
-    if check_only and preflight is None and verify_arm_plan is None:
+    if check_only and dest_run_dir is None:
         rehearse(argv, root, pin)
         return 0
 
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    name = f"{stamp}-{args.label}" if args.label else stamp
-    if rehearsing:
-        dest_run_dir = rehearsal["run_dir"]
-    elif check_only:
-        (d.root / "target").mkdir(parents=True, exist_ok=True)
-        dest_run_dir = pathlib.Path(tempfile.mkdtemp(prefix="preflight-", dir=d.root / "target"))
-    else:
-        dest_run_dir = d.data_dir / args.profile / args.suite_id / name
     quiet_session = None
     if use_quiet_session:
         own_stage_root = not bool(os.environ.get("CAMPAIGN_QUIET_RUN_DIRS_FILE"))
@@ -1990,7 +2033,7 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
         run_dir = quiet_session.stage_work_dir
     else:
         run_dir = dest_run_dir
-        run_dir.mkdir(parents=True, exist_ok=True)
+    outputs.ensure_output_dirs([run_dir])
     if link_report is not None:
         # The evidence that the linked libraries were the ones checked, kept with the run.
         (run_dir / "link-preflight.json").write_text(json.dumps(link_report, indent=2) + "\n")
