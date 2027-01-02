@@ -430,7 +430,7 @@ def _decode_payload(text):
     return data
 
 
-def _prepare_before_after_payloads(cfg, python_bin):
+def _prepare_before_after_payloads(cfg, python_bin, campaign_root=None):
     """Expand fixed placeholders and validate all step templates up front."""
     suite_val = cfg["suites"][0] if len(cfg["suites"]) == 1 else None
     fixed_vars = {
@@ -463,6 +463,17 @@ def _prepare_before_after_payloads(cfg, python_bin):
 
         build_payload = expand_build(cfg["build"], "build")
         rehearsal_payload = expand_build(cfg["rehearsal"], "rehearsal") if cfg["rehearsal"] else None
+        if rehearsal_payload is not None:
+            rehearsal_payload.update({
+                "campaign_root": campaign_root,
+                "profile": cfg["profile"],
+                "suites": list(cfg["suites"]),
+                "arms": list(dict.fromkeys([
+                    *cfg["arms"],
+                    *([cfg["vendor"]] if cfg["vendor"] else []),
+                ])),
+                "threads": sorted({job["threads"] for job in cfg["jobs"]}),
+            })
 
         job_payloads = []
         for job in cfg["jobs"]:
@@ -565,7 +576,7 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
         raise SubmitError(
             "before_after --rehearsal-job requires a 'rehearsal:' block in the chain file: "
             "record_run --rehearse-only records only HEAD (after), not the paired before/after "
-            "revisions; create a paired record with campaign_toolkit.rehearsal.make_record, "
+            "revisions; a passing `rehearsal:` job writes the paired record itself, "
             "or pass --rehearsal-override \"<reason>\"",
             exit_code=2,
         )
@@ -606,7 +617,9 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
     entries = preflight["entries"]
     py_entry = next((e for e in entries if e.role == "python"), None)
     target_python = py_entry.path if py_entry else base_spec.python
-    build_payload, rehearsal_payload, job_payloads = _prepare_before_after_payloads(cfg, target_python)
+    campaign_root = preflight["resolved"].get("campaign_root") or preflight["resolved"].get("workdir")
+    build_payload, rehearsal_payload, job_payloads = _prepare_before_after_payloads(
+        cfg, target_python, campaign_root=campaign_root)
 
     def wrap_for(flag, payload):
         return "exec " + shlex.join([target_python, "-m", "campaign_toolkit.submit_chain",
@@ -1146,11 +1159,50 @@ def _run_paired_build(payload_b64):
         returncode = 126 if isinstance(exc, PermissionError) else 127
         error_msg = str(exc)
         print(f"ERROR: failed to execute {command[0]!r}: {exc}", file=sys.stderr, flush=True)
+    finished_utc = _now_iso()
+    if returncode == 0 and role == "rehearsal":
+        root = payload.get("campaign_root") or os.getcwd()
+        profile = payload.get("profile")
+        suites = list(payload.get("suites") or [])
+        arms = list(payload.get("arms") or [])
+        threads = [int(t) for t in (payload.get("threads") or [])]
+        if not profile or not suites:
+            returncode, error_msg = 1, "paired rehearsal record needs profile and suites in payload"
+            print(f"ERROR: {error_msg}", file=sys.stderr, flush=True)
+        else:
+            try:
+                from . import rehearsal as rehearsal_mod
+                from . import run_state
+                host = rehearsal_mod.local_host(profile)
+                toolkit = run_state.toolkit_commit()
+                evidence = {
+                    "kind": "paired_rehearsal_job",
+                    "job_id": str(job_id),
+                    "name": name,
+                    "command": command,
+                    "receipt": str(receipt_path),
+                    "started_utc": started_utc,
+                    "finished_utc": finished_utc,
+                    "returncode": 0,
+                }
+                written = []
+                for suite_id in suites:
+                    for arm in arms or [None]:
+                        written.append(str(rehearsal_mod.record_paired(
+                            root, profile=profile, suite_id=suite_id, arm=arm,
+                            threads=threads, before=before, after=after,
+                            toolkit_commit=toolkit, host=host,
+                            recorded_at=finished_utc, evidence=evidence)))
+                receipt["rehearsal_records"] = written
+            except Exception as exc:
+                returncode = 1
+                error_msg = f"cannot write paired rehearsal record: {exc}"
+                print(f"ERROR: {error_msg}", file=sys.stderr, flush=True)
     elapsed_s = round(time.monotonic() - started, 3)
     receipt.update({
         "status": "ok" if returncode == 0 else "failed",
         "returncode": returncode,
-        "finished_utc": _now_iso(),
+        "finished_utc": finished_utc,
         "elapsed_s": elapsed_s,
     })
     if error_msg is not None:

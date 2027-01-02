@@ -17,8 +17,11 @@ import os
 import pathlib
 import platform
 import re
+import socket
 
 import yaml
+
+from . import hostinfo
 
 SCHEMA_VERSION = 1
 RECORD_DIR = pathlib.Path("target") / "rehearsals"
@@ -244,21 +247,62 @@ def record_passed(root, run_dir):
     return write_record(root, record, path=path)
 
 
+def local_host(profile):
+    """The host block of a rehearsal record written on this host."""
+    return {
+        "hostname": socket.gethostname() or platform.node(),
+        "cpu": hostinfo.cpu_model() or platform.processor() or platform.machine(),
+        "os": f"{platform.system()} {platform.release()}",
+        "arch": platform.machine(),
+        "profile": profile,
+    }
+
+
+def _is_paired_revisions(revisions):
+    return (isinstance(revisions, dict)
+            and isinstance(revisions.get("before"), str) and bool(revisions.get("before"))
+            and isinstance(revisions.get("after"), str) and bool(revisions.get("after")))
+
+
+def record_paired(root, *, profile, suite_id, arm=None, threads=(), before, after,
+                  toolkit_commit=None, host=None, recorded_at=None, evidence=None):
+    """Write the paired record of a passing `rehearsal:` job on the target host."""
+    if not (isinstance(before, str) and before and isinstance(after, str) and after):
+        raise ValueError("a paired rehearsal record needs both before and after revisions")
+    root = pathlib.Path(root).resolve()
+    data = _descriptor_data(root)
+    suite_file = f"{data.get('suites_dir', 'benchmarks/suites')}/{suite_id}.yaml"
+    manifest = {
+        "suite_id": suite_id,
+        "target_profile": profile,
+        "suite_file": suite_file,
+        "threads": {"counts": sorted(int(t) for t in threads)},
+        "revisions": {"before": before, "after": after},
+        "vendor": {"name": arm} if arm else {},
+    }
+    record = build_record(
+        root, manifest, toolkit_commit=toolkit_commit,
+        host=host if host is not None else local_host(profile),
+        recorded_at=recorded_at,
+    )
+    record["arms"] = [arm] if arm else []
+    record["evidence"] = dict(evidence or {})
+    path = record_path(root, profile, suite_id, arm, _record_revision(record))
+    return write_record(root, record, path=path)
+
+
 def make_record(root, *, profile, suite_id, arm=None, threads=(), revisions=None,
                 toolkit_commit=None, host=None, recorded_at=None, suite_file=None):
-    """Build and write a record from the current campaign files (for a test or a tool)."""
+    """Build and write a single-revision record from the current campaign files (test/tool)."""
+    if _is_paired_revisions(revisions):
+        raise ValueError("a paired rehearsal record is written by a passing `rehearsal:` job; "
+                         "make_record cannot create one")
     root = pathlib.Path(root).resolve()
     data = _descriptor_data(root)
     suite_file = suite_file or f"{data.get('suites_dir', 'benchmarks/suites')}/{suite_id}.yaml"
     suite_path = root / suite_file
     desc_path = descriptor_file(root)
-    host_record = host if host is not None else {
-        "hostname": platform.node(),
-        "cpu": platform.processor() or platform.machine(),
-        "os": f"{platform.system()} {platform.release()}",
-        "arch": platform.machine(),
-        "profile": profile,
-    }
+    host_record = host if host is not None else local_host(profile)
     record = {
         "schema_version": SCHEMA_VERSION,
         "suite_id": suite_id,
@@ -378,6 +422,17 @@ def validate_record(record, current, spec, *, local_toolkit_commit=None,
     if not isinstance(rec_revisions, dict):
         diffs.append("record does not hold the measured revisions")
     else:
+        if _is_paired_revisions(rec_revisions):
+            evidence = record.get("evidence")
+            if not isinstance(evidence, dict) or evidence.get("kind") != "paired_rehearsal_job":
+                diffs.append("record does not hold evidence of a passed paired rehearsal job")
+            else:
+                if not isinstance(evidence.get("job_id"), str) or not evidence.get("job_id"):
+                    diffs.append("the paired rehearsal job evidence names no job id")
+                if evidence.get("returncode") != 0:
+                    diffs.append("the paired rehearsal job evidence is not a passed job")
+                if not evidence.get("finished_utc"):
+                    diffs.append("the paired rehearsal job evidence names no completion time")
         for name in sorted(set(rec_revisions) | set(cur_revisions)):
             old, new = rec_revisions.get(name), cur_revisions.get(name)
             if old is None:

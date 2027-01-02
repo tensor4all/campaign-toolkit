@@ -853,12 +853,12 @@ def check_rehearsal(spec: JobSpec, resolved: dict[str, Any], *, ssh_runner: Runn
         if getattr(spec, "revisions", ()):
             wanted = ", ".join(f"{name}={value}" for name, value in spec.revisions)
             hint = (
-                "Create a paired rehearsal record on the target host with "
-                "`campaign_toolkit.rehearsal.make_record(...)` naming the measured revisions "
+                "Run the chain on the target host with --rehearsal-job and a `rehearsal:` block "
+                "naming the measured revisions "
                 f"({wanted}); include `upstream` when the campaign has an upstream checkout. "
+                "The passing rehearsal job writes the paired record itself. "
                 "record_run --rehearse-only records only `library` and cannot satisfy a paired "
-                "record. Alternatively pass --rehearsal-job with a `rehearsal:` block, "
-                "or pass --rehearsal-override \"<reason>\"."
+                "record. Alternatively pass --rehearsal-override \"<reason>\"."
             )
         else:
             hint = ("Rehearse again on the target host with "

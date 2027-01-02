@@ -785,17 +785,11 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
             yaml.safe_dump({"schema_version": 1, "id": self.suite})
         )
         self.host = {"hostname": socket.gethostname(), "cpu": "Fixture CPU", "profile": self.profile}
-        self.record_path = rehearsal.make_record(
-            self.root,
-            profile=self.profile,
-            suite_id=self.suite,
-            arm=self.arm,
-            threads=[1, 8, 16],
-            revisions={"before": BEFORE_REV, "after": AFTER_REV},
-            toolkit_commit=run_state.toolkit_commit(),
-            host=self.host,
-        )
+        self.record_path = rehearsal.record_path(
+            self.root, self.profile, self.suite, self.arm,
+            f"{BEFORE_REV[:12]}..{AFTER_REV[:12]}")
         self.chain_path = Path(directory) / "paired.yaml"
+        self._run_rehearsal_job()
         self.fake_slurm = FakeSlurm()
         self.enterContext(patch.object(submit, "resolve_target_paths", return_value={
             "entries": [submit.ResolvedPath("python", sys.executable, "--python")],
@@ -820,6 +814,25 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
             done = subprocess.run(cmd, capture_output=True, text=True)
             return submit.CommandResult(done.returncode, done.stdout, done.stderr)
         raise AssertionError(f"unexpected ssh call: {cmd!r}")
+
+    def _run_rehearsal_job(self, *, before=BEFORE_REV, after=AFTER_REV, command=None,
+                           suites=None, arms=None, threads=None, job_id="4242"):
+        payload = {
+            "role": "rehearsal",
+            "name": "rehearsal",
+            "before": before,
+            "after": after,
+            "command": command or [sys.executable, "-c", "pass"],
+            "env": {},
+            "receipt_dir": str(self.root / "target" / "campaign-submit"),
+            "campaign_root": str(self.root),
+            "profile": self.profile,
+            "suites": suites if suites is not None else [self.suite],
+            "arms": arms if arms is not None else [self.arm],
+            "threads": threads if threads is not None else [1, 8, 16],
+        }
+        with patch.dict(os.environ, {"SLURM_JOB_ID": job_id}):
+            return submit_chain._run_paired_build(submit_chain._encode_payload(payload))
 
     def _write_chain(self, *, before=BEFORE_REV, after=AFTER_REV, jobs=(1, 8, 16)):
         self.chain_path.write_text(yaml.safe_dump({
@@ -873,15 +886,65 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
         self.assertIn("thread rows changed", text)
         self.assertEqual(self.fake_slurm.calls, [])
 
-    def test_missing_paired_record_hint_names_make_record_not_single_revision_rehearsal(self):
+    def test_missing_paired_record_hint_names_rehearsal_job_not_single_revision_rehearsal(self):
         self.record_path.unlink()
         self._write_chain()
         rc, text = self._cli()
         self.assertEqual(rc, 1, text)
-        self.assertIn("make_record", text)
+        self.assertIn("--rehearsal-job", text)
+        self.assertIn("rehearsal:", text)
         self.assertIn("upstream", text)
+        self.assertNotIn("make_record", text)
         self.assertNotIn("record_run <profile> <suite> --rehearse-only", text)
         self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_paired_rehearsal_job_writes_record_with_hashes_host_time_and_evidence(self):
+        record = json.loads(self.record_path.read_text())
+        self.assertEqual(record["revisions"], {"before": BEFORE_REV, "after": AFTER_REV})
+        self.assertEqual(record["arms"], [self.arm])
+        self.assertEqual(record["threads"], [1, 8, 16])
+        self.assertEqual(record["host"]["hostname"], socket.gethostname())
+        self.assertTrue(record["recorded_at"])
+        self.assertEqual(record["toolkit_commit"], run_state.toolkit_commit())
+        self.assertTrue(record["suite_sha256"])
+        self.assertTrue(record["descriptor_sha256"])
+        self.assertTrue(record["scripts_sha256"] is not None)
+        self.assertEqual(record["evidence"]["kind"], "paired_rehearsal_job")
+        self.assertEqual(record["evidence"]["job_id"], "4242")
+        self.assertEqual(record["evidence"]["returncode"], 0)
+
+    def test_hand_written_paired_record_without_rehearsal_evidence_is_refused(self):
+        record = json.loads(self.record_path.read_text())
+        record.pop("evidence", None)
+        self.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        self._write_chain()
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("evidence of a passed paired rehearsal job", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_failed_paired_rehearsal_job_writes_no_record(self):
+        self.record_path.unlink()
+        rc = self._run_rehearsal_job(
+            command=[sys.executable, "-c", "import sys; sys.exit(1)"], job_id="4243")
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(self.record_path.exists())
+
+    def test_suite_changed_after_paired_rehearsal_is_refused(self):
+        suite_path = self.root / "benchmarks" / "suites" / f"{self.suite}.yaml"
+        suite_path.write_text(yaml.safe_dump({"schema_version": 1, "id": self.suite, "changed": True}))
+        self._write_chain()
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("suite changed", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_make_record_refuses_paired_revisions(self):
+        with self.assertRaises(ValueError):
+            rehearsal.make_record(
+                self.root, profile=self.profile, suite_id=self.suite, arm=self.arm,
+                threads=[1], revisions={"before": BEFORE_REV, "after": AFTER_REV},
+                toolkit_commit=run_state.toolkit_commit(), host=self.host)
 
     def test_rehearsal_override_exports_override_to_every_job(self):
         self._write_chain(after=OTHER_REV)
