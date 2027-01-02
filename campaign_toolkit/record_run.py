@@ -1943,12 +1943,16 @@ def _main(argv=None, root=None, stack=None, ram_active=None, rehearsal=None, pre
     # verify/timing path, or another arm's preflight). A directory that cannot be created fails
     # here, not at the job's last line.
     previous_step = rehearsal.get("step") if rehearsing else None
+    suite_dir = d.data_dir / args.profile / args.suite_id
     if rehearsing:
         rehearsal["step"] = "outputs"
         output_dirs = [dest_run_dir, dest_run_dir / "logs", d.data_dir, d.result_dir, d.root / "logs"]
-    elif dest_run_dir is None:
+    elif check_only and dest_run_dir is None:
         output_dirs = [d.root / "target", d.root / "target" / "rehearsals",
-                       d.data_dir, d.result_dir, d.root / "logs"]
+                       d.data_dir, suite_dir, d.result_dir, d.root / "logs"]
+    elif check_only:
+        output_dirs = [dest_run_dir, dest_run_dir / "logs", d.data_dir, suite_dir,
+                       d.result_dir, d.root / "logs"]
     elif use_bench_ram:
         # RAM staging must leave the on-disk results tree absent until copy-back.
         output_dirs = [d.result_dir, d.root / "logs"]

@@ -216,6 +216,18 @@ class RehearsalTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(list((self.root / "target" / "rehearsals").rglob("*.json")), [])
 
+    def test_a_real_run_directory_that_cannot_be_created_stops_the_rehearsal(self):
+        suite_dir = self.root / "data" / "results" / "fixture-cpu" / "fixture-kernels"
+        shutil.rmtree(suite_dir)
+        suite_dir.write_text("not a directory\n")
+        code, err = self.record("--rehearse-only")
+        self.assertIn("rehearsal failed at step 'outputs'", code)
+        self.assertIn("output directory", code)
+        self.assertIn("fixture-kernels", code)
+        record_run.build.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(list((self.root / "target" / "rehearsals").rglob("*.json")), [])
+
     def test_a_failed_build_leaves_no_empty_run_directory(self):
         self.patch(record_run, "build", mock.Mock(side_effect=RuntimeError("build failed")))
         with self.assertRaises(RuntimeError):
