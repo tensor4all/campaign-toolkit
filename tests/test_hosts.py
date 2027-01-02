@@ -236,6 +236,60 @@ class SecondHostTest(unittest.TestCase):
         self.assertEqual(spec.host, "evo3")
         self.assertEqual(spec.host_name, "evo3")
 
+    def test_config_host_survives_an_unmatched_config_ssh_route(self):
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = tmp / "submit.yaml"
+        cfg.write_text(yaml.safe_dump({"host": "evo3", "ssh_route": "evo3_vpn"}))
+        args = [*_without(test_submit.base_cli_args(), "--host"), "--config", str(cfg)]
+        code, text, fake = _run_submit(args, env={"EVO3_SSH": ""}, fake=_cluster_for("EVO-X3"))
+        self.assertEqual(code, 0, text)
+        for ssh_cmd in fake.ssh_calls:
+            self.assertEqual(ssh_cmd[:4], ["ssh", "-o", "BatchMode=yes", "evo3_vpn"])
+        spec = submit.spec_from_args(submit.build_parser().parse_args(["--class", "A", *args]))
+        self.assertEqual(spec.host, "evo3_vpn")
+        self.assertEqual(spec.host_name, "evo3")
+        seen = {}
+
+        def fake_ssh(cmd):
+            req = _resolve_request(cmd)
+            seen.update(req)
+            return submit.CommandResult(
+                0, json.dumps({"hostname": "EVO-X3", "workdir": req["workdir"], "resolved": [],
+                               "errors": []}) + "\n", "")
+
+        with mock.patch.dict(os.environ, {"EVO3_SSH": ""}):
+            submit.resolve_target_paths(spec, ssh_runner=fake_ssh)
+        self.assertEqual(seen["workdir"], "$HOME/bench-work/campaign-152")
+        code, text, _ = _run_submit(args, env={"EVO3_SSH": ""}, fake=_cluster_for("EVO-X2"))
+        self.assertEqual(code, 1, text)
+        self.assertIn("hostname mismatch on 'evo3'", text)
+
+    def test_config_host_survives_an_unmatched_cli_ssh_route(self):
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cfg = tmp / "submit.yaml"
+        cfg.write_text(yaml.safe_dump({"host": "evo3"}))
+        args = [*_without(test_submit.base_cli_args(), "--host"), "--ssh-route", "evo3_vpn",
+                "--config", str(cfg)]
+        code, text, fake = _run_submit(args, env={"EVO3_SSH": ""}, fake=_cluster_for("EVO-X3"))
+        self.assertEqual(code, 0, text)
+        for ssh_cmd in fake.ssh_calls:
+            self.assertEqual(ssh_cmd[:4], ["ssh", "-o", "BatchMode=yes", "evo3_vpn"])
+        spec = submit.spec_from_args(submit.build_parser().parse_args(["--class", "A", *args]))
+        self.assertEqual(spec.host, "evo3_vpn")
+        self.assertEqual(spec.host_name, "evo3")
+        seen = {}
+
+        def fake_ssh(cmd):
+            req = _resolve_request(cmd)
+            seen.update(req)
+            return submit.CommandResult(
+                0, json.dumps({"hostname": "EVO-X3", "workdir": req["workdir"], "resolved": [],
+                               "errors": []}) + "\n", "")
+
+        with mock.patch.dict(os.environ, {"EVO3_SSH": ""}):
+            submit.resolve_target_paths(spec, ssh_runner=fake_ssh)
+        self.assertEqual(seen["workdir"], "$HOME/bench-work/campaign-152")
+
     def test_cli_ssh_route_overrides_cli_host_and_config_route(self):
         tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         cfg = tmp / "submit.yaml"
@@ -437,12 +491,15 @@ class NewHostSmokeTest(unittest.TestCase):
     def test_dry_run_contacts_no_host(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = new_host_smoke.main(["--host-a", "evo2", "--host-b", "evo3", "--dry-run"],
-                                       runner=mock.Mock(side_effect=AssertionError))
+            code = new_host_smoke.main(
+                ["--host-a", "evo2", "--host-b", "evo3", "--launches", "2", "--dry-run"],
+                runner=mock.Mock(side_effect=AssertionError))
         self.assertEqual(code, 0)
-        self.assertIn("dry run: evo2 vs evo3", out.getvalue())
-        self.assertIn("expect hostname EVO-X3", out.getvalue())
-        self.assertIn("default perf partition", out.getvalue())
+        text = out.getvalue()
+        self.assertIn("dry run: evo2 vs evo3", text)
+        self.assertIn("expect hostname EVO-X3", text)
+        self.assertIn("default perf partition, 2 separate launches", text)
+        self.assertNotIn("5 separate launches", text)
 
     def test_remote_script_launches_five_separate_processes(self):
         script = new_host_smoke._remote_script("int main(void) { return 0; }", ("gemm",), (1,), 5)
@@ -455,6 +512,40 @@ class NewHostSmokeTest(unittest.TestCase):
         source = new_host_smoke._source()
         self.assertNotIn("int launches", source)
         self.assertNotIn("launch < launches", source)
+
+    def test_remote_script_runs_under_bin_sh(self):
+        script = new_host_smoke._remote_script("int main(void) { return 0; }", (), (), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            for name in ("base64", "cc"):
+                stub = bin_dir / name
+                stub.write_text("#!/bin/sh\nexit 0\n")
+                stub.chmod(0o755)
+            out_path = tmp / "rows.csv"
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                       SMOKE_OUT=str(out_path), TMPDIR=str(tmp))
+            done = subprocess.run(["/bin/sh", "-c", script], env=env, text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertTrue(out_path.exists())
+
+    def test_smoke_failure_names_the_slurm_output_file(self):
+        def runner(cmd):
+            if cmd[-1] == "hostname":
+                route = cmd[3]
+                return new_host_smoke.SmokeResult(0, {"evo2": "EVO-X2", "evo3": "EVO-X3"}[route] + "\n")
+            if "sbatch" in " ".join(cmd):
+                return new_host_smoke.SmokeResult(1, "501\n", "")
+            raise AssertionError(f"unexpected command: {cmd!r}")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = new_host_smoke.main(
+                ["--host-a", "evo2", "--host-b", "evo3", "--launches", "1"], runner=runner)
+        self.assertEqual(code, 1)
+        self.assertIn("slurm-501.out", err.getvalue())
 
     def test_local_rehearsal_runs_the_cells(self):
         if shutil.which("cc") is None:

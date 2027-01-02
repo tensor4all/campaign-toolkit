@@ -187,7 +187,7 @@ def _remote_script(source: str, cells, threads, launches: int) -> str:
     source_encoded = base64.b64encode(source.encode("utf-8")).decode("ascii")
     helper_encoded = base64.b64encode(_CPUS_HELPER.encode("utf-8")).decode("ascii")
     lines = [
-        "set -euo pipefail",
+        "set -eu",
         'd=$(mktemp -d "${TMPDIR:-/tmp}/new-host-smoke.XXXXXX")',
         'trap \'rm -rf "$d"\' EXIT',
         'base64 -d > "$d/cpus.py" <<\'CTK_CPUS_EOF\'',
@@ -212,13 +212,13 @@ def _remote_script(source: str, cells, threads, launches: int) -> str:
             lines.append("  placed=0")
             lines.append("  for attempt in 1 2 3; do")
             lines.append('    if ! python3 "$d/cpus.py" check "$cpus" >/dev/null 2>&1; then sleep 5; continue; fi')
+            lines.append('    mhz=$(meta_mhz); nproc=$(meta_nproc); boost=$(meta_boost); governor=$(meta_governor)')
             lines.append(f'    out=$(taskset -c "$cpus" "$d/smoke" {shlex.quote(cell)} {int(t)} "$launch")')
             lines.append('    if python3 "$d/cpus.py" check "$cpus" >/dev/null 2>&1; then placed=1; break; fi')
             lines.append("    sleep 5")
             lines.append("  done")
             lines.append('  if [ "$placed" != 1 ]; then '
                          'echo "idle gate failed for ' + cell + ' at ' + str(int(t)) + 'T" >&2; exit 75; fi')
-            lines.append('  mhz=$(meta_mhz); nproc=$(meta_nproc); boost=$(meta_boost); governor=$(meta_governor)')
             lines.append('  printf \'%s,%s,%s,%s,%s,%s\\n\' "$out" "$(hostname)" '
                          '"${mhz:-unknown}" "${nproc:-unknown}" "${boost:-unknown}" "${governor:-unknown}" '
                          '>> "$SMOKE_OUT"')
@@ -262,7 +262,9 @@ def _run_on_host(host, route: str, *, ssh_bin: str, source: str, cells, threads,
     result = runner(remote_cmd)
     if result.returncode != 0 or not result.stdout.strip():
         detail = (result.stderr or result.stdout or f"exit {result.returncode}").strip()
-        raise RuntimeError(f"smoke Slurm job on {host.name} ({route}) failed: {detail}")
+        job_id = result.stdout.strip().splitlines()[-1].split(";")[0].strip() if result.stdout.strip() else ""
+        hint = f"; see slurm-{job_id}.out on {host.name}" if job_id.isdigit() else ""
+        raise RuntimeError(f"smoke Slurm job on {host.name} ({route}) failed: {detail}{hint}")
     read = runner(submit.build_read_file_cmd(spec, out_path))
     try:
         if read.returncode != 0:
@@ -369,9 +371,9 @@ def main(argv=None, *, runner=_default_runner) -> int:
             print(f"# cells: {','.join(cells)}; threads: {','.join(map(str, threads))}; "
                   f"launches: {args.launches}")
             print(f"# {host_a.name}: ssh {hosts.ssh_route(host_a)} (expect hostname {host_a.hostname}); "
-                  "sbatch --exclusive, default perf partition, 5 separate launches")
+                  f"sbatch --exclusive, default perf partition, {args.launches} separate launches")
             print(f"# {host_b.name}: ssh {hosts.ssh_route(host_b)} (expect hostname {host_b.hostname}); "
-                  "sbatch --exclusive, default perf partition, 5 separate launches")
+                  f"sbatch --exclusive, default perf partition, {args.launches} separate launches")
             return 0
         route_a = _check_host(host_a, ssh_bin=args.ssh_bin, runner=runner)
         route_b = _check_host(host_b, ssh_bin=args.ssh_bin, runner=runner)

@@ -3076,6 +3076,14 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         cfg_route = str(cfg_route_raw) if cfg_route_raw is not None and str(cfg_route_raw).strip() else None
         cfg_host = cfg.get("host")
         legacy_route = None
+        cfg_host_entry = None
+        if cfg_host is not None:
+            try:
+                cfg_host_entry = hosts.resolve_host(cfg_host)
+            except hosts.HostError:
+                cfg_host_entry = hosts.find_host(cfg_host)
+                if cfg_host_entry is None:
+                    legacy_route = str(cfg_host)
         if args.host is not None:
             try:
                 host_entry = hosts.resolve_host(args.host)
@@ -3085,16 +3093,11 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
                     exit_code=2,
                 ) from exc
         elif cli_route is not None:
-            host_entry = hosts.find_host(cli_route)
+            host_entry = hosts.find_host(cli_route) or cfg_host_entry
         elif cfg_route is not None:
-            host_entry = hosts.find_host(cfg_route)
+            host_entry = hosts.find_host(cfg_route) or cfg_host_entry
         elif cfg_host is not None:
-            try:
-                host_entry = hosts.resolve_host(cfg_host)
-            except hosts.HostError:
-                host_entry = hosts.find_host(cfg_host)
-                if host_entry is None:
-                    legacy_route = str(cfg_host)
+            host_entry = cfg_host_entry
         else:
             host_entry = hosts.default_host()
         # Route precedence: CLI --ssh-route > CLI --host > config ssh_route > config host > default.
