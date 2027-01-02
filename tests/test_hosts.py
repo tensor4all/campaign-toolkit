@@ -505,6 +505,8 @@ class NewHostSmokeTest(unittest.TestCase):
         script = new_host_smoke._remote_script("int main(void) { return 0; }", ("gemm",), (1,), 5)
         self.assertIn("for launch in $(seq 1 5)", script)
         self.assertIn("taskset -c", script)
+        self.assertIn("|| launch_rc=$?", script)
+        self.assertIn("exit 76", script)
         self.assertIn("/proc/stat", new_host_smoke._CPUS_HELPER)
         self.assertIn("meta_mhz", script)
         self.assertIn("meta_boost", script)
@@ -512,6 +514,50 @@ class NewHostSmokeTest(unittest.TestCase):
         source = new_host_smoke._source()
         self.assertNotIn("int launches", source)
         self.assertNotIn("launch < launches", source)
+
+    def test_remote_script_reports_a_failed_launch_under_bin_sh(self):
+        script = new_host_smoke._remote_script("int main(void) { return 0; }", ("gemm",), (1,), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            stubs = {
+                "base64": "exit 0\n",
+                "cc": "exit 0\n",
+                "sleep": "exit 0\n",
+                "python3": "echo 0\nexit 0\n",
+                "taskset": "echo launch failed >&2\nexit 3\n",
+            }
+            for name, body in stubs.items():
+                stub = bin_dir / name
+                stub.write_text("#!/bin/sh\n" + body)
+                stub.chmod(0o755)
+            out_path = tmp / "rows.csv"
+            env = dict(os.environ, PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                       SMOKE_OUT=str(out_path), TMPDIR=str(tmp))
+            done = subprocess.run(["/bin/sh", "-c", script], env=env, text=True,
+                                  capture_output=True)
+        self.assertEqual(done.returncode, 76, done.stderr)
+        self.assertIn("smoke launch failed for gemm at 1T launch 1: rc=3", done.stderr)
+
+    def test_two_entries_with_the_same_hostname_are_refused(self):
+        alias = hosts.Host(
+            name="evo2_vpn",
+            ssh_route="evo2_vpn",
+            ssh_route_env=None,
+            hostname="EVO-X2",
+            hardware_profile="evo2-zen5-16c-smt-off",
+            work_root="$HOME/work",
+            notes="alias of evo2",
+        )
+        with mock.patch.dict(hosts.HOSTS, {"evo2_vpn": alias}):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = new_host_smoke.main(
+                    ["--host-a", "evo2", "--host-b", "evo2_vpn", "--dry-run"],
+                    runner=mock.Mock(side_effect=AssertionError))
+        self.assertEqual(code, 2)
+        self.assertIn("same hostname", err.getvalue())
 
     def test_remote_script_runs_under_bin_sh(self):
         script = new_host_smoke._remote_script("int main(void) { return 0; }", (), (), 1)

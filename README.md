@@ -578,8 +578,8 @@ To add a bench host, in this order:
 4. Check the table and hostname on the new machine:
    `python3 -m campaign_toolkit.hosts --host <name> --check-hostname "$(ssh <route> hostname)"`.
 5. Rehearse on the new host (`record_run <profile> <suite> --rehearse-only`, or
-   `campaign-submit --host <name> --rehearsal-job`): a rehearsal record from another host is
-   refused, so the new machine needs its own passed record.
+   `campaign-submit --host <name> --profile <profile> --rehearsal-job`): a rehearsal record from
+   another host is refused, so the new machine needs its own passed record.
 6. Run the first-run smoke comparison on both machines:
    `python3 scripts/new_host_smoke.py --host-a evo2 --host-b <name>`. It submits one short
    `--exclusive` Slurm job per host on the default `perf` partition (through the toolkit's

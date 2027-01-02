@@ -190,13 +190,13 @@ def _remote_script(source: str, cells, threads, launches: int) -> str:
         "set -eu",
         'd=$(mktemp -d "${TMPDIR:-/tmp}/new-host-smoke.XXXXXX")',
         'trap \'rm -rf "$d"\' EXIT',
-        'base64 -d > "$d/cpus.py" <<\'CTK_CPUS_EOF\'',
+        'base64 -d > "$d/cpus.py" <<\'CTK_CPUS_EOF\' || { echo "base64 decode of cpus.py failed" >&2; exit 73; }',
         helper_encoded,
         "CTK_CPUS_EOF",
-        'base64 -d > "$d/smoke.c" <<\'CTK_SMOKE_EOF\'',
+        'base64 -d > "$d/smoke.c" <<\'CTK_SMOKE_EOF\' || { echo "base64 decode of smoke.c failed" >&2; exit 73; }',
         source_encoded,
         "CTK_SMOKE_EOF",
-        'cc -O3 -fopenmp "$d/smoke.c" -o "$d/smoke" -lm',
+        'cc -O3 -fopenmp "$d/smoke.c" -o "$d/smoke" -lm || { echo "compile of smoke.c failed" >&2; exit 74; }',
         ': > "$SMOKE_OUT"',
         'meta_mhz() { awk \'/^cpu MHz/ {print $4; exit}\' /proc/cpuinfo 2>/dev/null || true; }',
         'meta_nproc() { nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true; }',
@@ -210,14 +210,22 @@ def _remote_script(source: str, cells, threads, launches: int) -> str:
             lines.append(f'cpus=$(python3 "$d/cpus.py" pick {int(t)})')
             lines.append(f'for launch in $(seq 1 {int(launches)}); do')
             lines.append("  placed=0")
+            lines.append("  launch_rc=0")
             lines.append("  for attempt in 1 2 3; do")
             lines.append('    if ! python3 "$d/cpus.py" check "$cpus" >/dev/null 2>&1; then sleep 5; continue; fi')
             lines.append('    mhz=$(meta_mhz); nproc=$(meta_nproc); boost=$(meta_boost); governor=$(meta_governor)')
-            lines.append(f'    out=$(taskset -c "$cpus" "$d/smoke" {shlex.quote(cell)} {int(t)} "$launch")')
+            lines.append("    launch_rc=0")
+            lines.append(f'    out=$(taskset -c "$cpus" "$d/smoke" {shlex.quote(cell)} {int(t)} "$launch") || launch_rc=$?')
+            lines.append('    if [ "$launch_rc" != 0 ]; then '
+                         'echo "smoke launch failed for ' + cell + ' at ' + str(int(t)) + 'T launch $launch: '
+                         'rc=$launch_rc" >&2; sleep 5; continue; fi')
             lines.append('    if python3 "$d/cpus.py" check "$cpus" >/dev/null 2>&1; then placed=1; break; fi')
             lines.append("    sleep 5")
             lines.append("  done")
             lines.append('  if [ "$placed" != 1 ]; then '
+                         'if [ "$launch_rc" != 0 ]; then '
+                         'echo "smoke launch failed for ' + cell + ' at ' + str(int(t)) + 'T launch $launch: '
+                         'rc=$launch_rc" >&2; exit 76; fi; '
                          'echo "idle gate failed for ' + cell + ' at ' + str(int(t)) + 'T" >&2; exit 75; fi')
             lines.append('  printf \'%s,%s,%s,%s,%s,%s\\n\' "$out" "$(hostname)" '
                          '"${mhz:-unknown}" "${nproc:-unknown}" "${boost:-unknown}" "${governor:-unknown}" '
@@ -365,6 +373,13 @@ def main(argv=None, *, runner=_default_runner) -> int:
         host_b = hosts.resolve_host(args.host_b)
         if host_a.name == host_b.name:
             print("ERROR: --host-a and --host-b must be different hosts", file=sys.stderr)
+            return 2
+        if host_a.hostname.strip().casefold() == host_b.hostname.strip().casefold():
+            print(
+                f"ERROR: --host-a ({host_a.name}) and --host-b ({host_b.name}) resolve to the same "
+                f"hostname {host_a.hostname!r}",
+                file=sys.stderr,
+            )
             return 2
         if args.dry_run:
             print(f"# new-host smoke dry run: {host_a.name} vs {host_b.name}")
