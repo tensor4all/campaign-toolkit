@@ -773,32 +773,45 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(contextlib.chdir(directory))
-        self.root = Path(directory) / "campaign"
+        self.base = Path(directory)
+        self.root = self.base / "campaign"
         self.profile = "evo2-zen5-16c"
         self.suite = "fft-suite"
         self.arm = "mkl"
         (self.root / "benchmarks" / "suites").mkdir(parents=True)
-        (self.root / "benchmarks" / "campaign.yaml").write_text(
-            yaml.safe_dump({"measured": {"protocol": "campaign"}})
-        )
+        (self.root / "scripts").mkdir(parents=True)
+        (self.root / "scripts" / "run.py").write_text("x = 1\n")
+        self.descriptor_text = yaml.safe_dump({
+            "measured": {"protocol": "campaign"},
+            "engines": {"algo": "algo", "blas-mkl": "mkl"},
+            "vendor_providers": ["mkl"],
+        })
+        (self.root / "benchmarks" / "campaign.yaml").write_text(self.descriptor_text)
         (self.root / "benchmarks" / "suites" / f"{self.suite}.yaml").write_text(
-            yaml.safe_dump({"schema_version": 1, "id": self.suite})
+            yaml.safe_dump({
+                "schema_version": 1,
+                "id": self.suite,
+                "runs": [{
+                    "threads": [1, 8, 16],
+                    "engines": ["algo", "blas-mkl"],
+                }],
+            })
         )
         self.host = {"hostname": socket.gethostname(), "cpu": "Fixture CPU", "profile": self.profile}
         self.record_path = rehearsal.record_path(
             self.root, self.profile, self.suite, self.arm,
             f"{BEFORE_REV[:12]}..{AFTER_REV[:12]}")
-        self.chain_path = Path(directory) / "paired.yaml"
-        self._run_rehearsal_job()
-        self.fake_slurm = FakeSlurm()
-        self.enterContext(patch.object(submit, "resolve_target_paths", return_value={
+        self.chain_path = self.base / "paired.yaml"
+        self.resolved = {
             "entries": [submit.ResolvedPath("python", sys.executable, "--python")],
             "workdir": str(self.root),
             "campaign_root": str(self.root),
             "toolkit_root": str(REPO_ROOT),
             "library_dir": None,
             "upstream_dir": None,
-        }))
+        }
+        self.fake_slurm = FakeSlurm()
+        self.enterContext(patch.object(submit, "resolve_target_paths", return_value=self.resolved))
         for name in ("verify_target_paths", "check_saved_runs"):
             self.enterContext(patch.object(submit, name, return_value=[]))
         self.enterContext(patch.object(submit, "verify_boundary_protocol", return_value={
@@ -808,6 +821,9 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
         self.enterContext(patch.object(submit, "run_remote_link_preflight", return_value={
             "ran": False, "ok": True, "text": "", "arms": [], "missing_count": 0,
         }))
+        rc, text, job = self._run_rehearsal_chain()
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(job["state"], "COMPLETED", job.get("stderr"))
 
     def _ssh(self, cmd):
         if "ctk-rehearsal" in " ".join(cmd):
@@ -815,37 +831,43 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
             return submit.CommandResult(done.returncode, done.stdout, done.stderr)
         raise AssertionError(f"unexpected ssh call: {cmd!r}")
 
-    def _run_rehearsal_job(self, *, before=BEFORE_REV, after=AFTER_REV, command=None,
-                           suites=None, arms=None, threads=None, job_id="4242"):
-        payload = {
-            "role": "rehearsal",
-            "name": "rehearsal",
-            "before": before,
-            "after": after,
-            "command": command or [sys.executable, "-c", "pass"],
-            "env": {},
-            "receipt_dir": str(self.root / "target" / "campaign-submit"),
-            "campaign_root": str(self.root),
-            "profile": self.profile,
-            "suites": suites if suites is not None else [self.suite],
-            "arms": arms if arms is not None else [self.arm],
-            "threads": threads if threads is not None else [1, 8, 16],
-        }
-        with patch.dict(os.environ, {"SLURM_JOB_ID": job_id}):
-            return submit_chain._run_paired_build(submit_chain._encode_payload(payload))
+    def _git_repo(self, name):
+        repo = self.base / name
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        self._git_commit(repo, "init")
+        return repo, self._git_head(repo)
 
-    def _write_chain(self, *, before=BEFORE_REV, after=AFTER_REV, jobs=(1, 8, 16)):
-        self.chain_path.write_text(yaml.safe_dump({
+    def _git_commit(self, repo, message):
+        subprocess.run([
+            "git", "-C", str(repo), "-c", "user.email=fixture@example.invalid",
+            "-c", "user.name=Fixture", "commit", "--allow-empty", "-q", "-m", message,
+        ], check=True, capture_output=True)
+
+    def _git_head(self, repo):
+        return subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            check=True, capture_output=True, text=True).stdout.strip()
+
+    def _write_chain(self, *, before=BEFORE_REV, after=AFTER_REV, jobs=(1, 8, 16),
+                     vendor="__default__", rehearsal_command=None):
+        data = {
             "kind": "before_after",
             "profile": self.profile,
             "suite": self.suite,
-            "vendor": self.arm,
             "revisions": {"before": before, "after": after},
             "rounds": 3,
             "build": {"command": ["echo", "build", "{before}", "{after}"]},
             "cell": {"command": ["echo", "{side}", "{rev}", "{threads}"]},
             "jobs": list(jobs),
-        }))
+        }
+        if vendor == "__default__":
+            vendor = self.arm
+        if vendor is not None:
+            data["vendor"] = vendor
+        if rehearsal_command is not None:
+            data["rehearsal"] = {"command": rehearsal_command, "time": "00:10:00"}
+        self.chain_path.write_text(yaml.safe_dump(data, sort_keys=False))
 
     def _cli(self, *extra):
         out, err = io.StringIO(), io.StringIO()
@@ -858,6 +880,22 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
             stderr=err,
         )
         return rc, out.getvalue() + err.getvalue()
+
+    def _run_rehearsal_chain(self, *, before=BEFORE_REV, after=AFTER_REV, jobs=(1, 8, 16),
+                             command=None, vendor="__default__"):
+        """Submit the chain with --rehearsal-job and drain the jobs it actually enqueues."""
+        self._write_chain(
+            before=before, after=after, jobs=jobs, vendor=vendor,
+            rehearsal_command=command or [sys.executable, "-c", "pass"])
+        rc, text = self._cli("--rehearsal-job")
+        job = None
+        if rc == 0:
+            self.fake_slurm.drain()
+            rehearsal_id = self.fake_slurm.order[0]
+            self.rehearsal_job_id = rehearsal_id
+            job = dict(self.fake_slurm.jobs[rehearsal_id])
+            self.fake_slurm = FakeSlurm()
+        return rc, text, job
 
     def test_paired_rehearsal_record_path_and_matching_submission(self):
         self.assertIn(f"{BEFORE_REV[:12]}..{AFTER_REV[:12]}.json", str(self.record_path))
@@ -910,8 +948,15 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
         self.assertTrue(record["descriptor_sha256"])
         self.assertTrue(record["scripts_sha256"] is not None)
         self.assertEqual(record["evidence"]["kind"], "paired_rehearsal_job")
-        self.assertEqual(record["evidence"]["job_id"], "4242")
+        self.assertEqual(record["evidence"]["job_id"], self.rehearsal_job_id)
         self.assertEqual(record["evidence"]["returncode"], 0)
+        receipt_path = Path(record["evidence"]["receipt"])
+        self.assertTrue(receipt_path.is_absolute())
+        receipt = json.loads(receipt_path.read_text())
+        self.assertEqual(receipt["role"], "rehearsal")
+        self.assertEqual(receipt["status"], "ok")
+        self.assertEqual(str(receipt["job_id"]), self.rehearsal_job_id)
+        self.assertEqual(receipt["revisions"], record["revisions"])
 
     def test_hand_written_paired_record_without_rehearsal_evidence_is_refused(self):
         record = json.loads(self.record_path.read_text())
@@ -925,9 +970,11 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
 
     def test_failed_paired_rehearsal_job_writes_no_record(self):
         self.record_path.unlink()
-        rc = self._run_rehearsal_job(
-            command=[sys.executable, "-c", "import sys; sys.exit(1)"], job_id="4243")
-        self.assertNotEqual(rc, 0)
+        rc, text, job = self._run_rehearsal_chain(
+            command=[sys.executable, "-c", "import sys; sys.exit(1)"])
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(job["state"], "FAILED")
+        self.assertNotEqual(job["returncode"], 0)
         self.assertFalse(self.record_path.exists())
 
     def test_suite_changed_after_paired_rehearsal_is_refused(self):
@@ -938,6 +985,193 @@ class BeforeAfterRealRehearsalTests(unittest.TestCase):
         self.assertEqual(rc, 1, text)
         self.assertIn("suite changed", text)
         self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_script_changed_after_paired_rehearsal_is_refused(self):
+        (self.root / "scripts" / "run.py").write_text("x = 2\n")
+        self._write_chain()
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("scripts changed: scripts/run.py", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_descriptor_changed_after_paired_rehearsal_is_refused(self):
+        (self.root / "benchmarks" / "campaign.yaml").write_text(self.descriptor_text + "# changed\n")
+        self._write_chain()
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("descriptor changed", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_toolkit_changed_after_paired_rehearsal_is_refused(self):
+        repo, _ = self._git_repo("other-toolkit")
+        self.resolved["toolkit_root"] = str(repo)
+        self._write_chain()
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("toolkit revision changed", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_upstream_checkout_head_is_recorded_and_matches_gate(self):
+        repo, head = self._git_repo("upstream")
+        self.resolved["upstream_dir"] = str(repo)
+        self.record_path.unlink()
+        rc, text, job = self._run_rehearsal_chain()
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(job["state"], "COMPLETED", job.get("stderr"))
+        record = json.loads(self.record_path.read_text())
+        self.assertEqual(record["revisions"],
+                         {"before": BEFORE_REV, "after": AFTER_REV, "upstream": head})
+        self._write_chain()
+        rc, text = self._cli()
+        self.assertEqual(rc, 0, text)
+        self.assertIn("[rehearsal] passed", text)
+
+        self.fake_slurm = FakeSlurm()
+        self._git_commit(repo, "moved upstream")
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("measured revision 'upstream' changed", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_unnamed_chain_arm_records_declared_arm(self):
+        self.record_path.unlink()
+        rc, text, job = self._run_rehearsal_chain(vendor=None)
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(job["state"], "COMPLETED", job.get("stderr"))
+        record = json.loads(self.record_path.read_text())
+        self.assertEqual(record["arms"], ["mkl"])
+        self.assertFalse(
+            (self.root / "target" / "rehearsals" / self.profile / self.suite / "none").exists())
+        self._write_chain(vendor=None)
+        rc, text = self._cli()
+        self.assertEqual(rc, 0, text)
+        self.assertIn("[rehearsal] passed", text)
+
+    def test_rehearsal_fails_without_record_when_inputs_change_during_command(self):
+        def run_changing(command, expect):
+            if self.record_path.exists():
+                self.record_path.unlink()
+            rc, text, job = self._run_rehearsal_chain(command=command)
+            self.assertEqual(rc, 0, text)
+            self.assertEqual(job["state"], "FAILED", job.get("stdout", "") + job.get("stderr", ""))
+            self.assertIn("changed during the rehearsal", job["stderr"])
+            self.assertIn(expect, job["stderr"])
+            self.assertFalse(self.record_path.exists())
+
+        script = self.root / "scripts" / "run.py"
+        run_changing(
+            [sys.executable, "-c",
+             f"import pathlib; pathlib.Path({str(script)!r}).write_text('x = 2\\n')"],
+            "scripts changed: scripts/run.py")
+        script.write_text("x = 1\n")
+
+        descriptor = self.root / "benchmarks" / "campaign.yaml"
+        changed_descriptor = self.descriptor_text + "# changed\n"
+        run_changing(
+            [sys.executable, "-c",
+             f"import pathlib; pathlib.Path({str(descriptor)!r}).write_text("
+             f"{changed_descriptor!r})"],
+            "descriptor changed")
+        descriptor.write_text(self.descriptor_text)
+
+        toolkit, _ = self._git_repo("toolkit-during")
+        self.resolved["toolkit_root"] = str(toolkit)
+        run_changing(
+            ["git", "-C", str(toolkit), "-c", "user.email=fixture@example.invalid",
+             "-c", "user.name=Fixture", "commit", "--allow-empty", "-q", "-m", "during"],
+            "toolkit revision changed")
+        self.resolved["toolkit_root"] = str(REPO_ROOT)
+
+        upstream, _ = self._git_repo("upstream-during")
+        self.resolved["upstream_dir"] = str(upstream)
+        run_changing(
+            ["git", "-C", str(upstream), "-c", "user.email=fixture@example.invalid",
+             "-c", "user.name=Fixture", "commit", "--allow-empty", "-q", "-m", "during"],
+            "upstream revision changed")
+        self.resolved["upstream_dir"] = None
+
+    def test_custom_descriptor_is_hashed_and_matches_gate(self):
+        custom = self.root / "benchmarks" / "custom.yaml"
+        custom.write_text(yaml.safe_dump({
+            "measured": {"protocol": "campaign"},
+            "engines": {"algo": "algo", "blas-mkl": "mkl"},
+            "vendor_providers": ["mkl"],
+            "data_dir": "data/custom",
+        }))
+        self.resolved["campaign_descriptor"] = str(custom)
+        self.record_path.unlink()
+        rc, text, job = self._run_rehearsal_chain()
+        self.assertEqual(rc, 0, text)
+        self.assertEqual(job["state"], "COMPLETED", job.get("stderr"))
+        record = json.loads(self.record_path.read_text())
+        self.assertEqual(record["descriptor_sha256"], rehearsal.sha256_file(custom))
+        self.assertNotEqual(
+            record["descriptor_sha256"],
+            rehearsal.sha256_file(self.root / "benchmarks" / "campaign.yaml"))
+        self._write_chain()
+        rc, text = self._cli()
+        self.assertEqual(rc, 0, text)
+        self.assertIn("[rehearsal] passed", text)
+
+    def test_paired_record_without_numeric_job_id_or_matching_receipt_is_refused(self):
+        record = json.loads(self.record_path.read_text())
+        receipt_path = Path(record["evidence"]["receipt"])
+        receipt_text = receipt_path.read_text()
+
+        bad = json.loads(json.dumps(record))
+        bad["evidence"]["job_id"] = "local"
+        self.record_path.write_text(json.dumps(bad, indent=2, sort_keys=True) + "\n")
+        self._write_chain()
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("numeric Slurm job id", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+        self.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        receipt_path.unlink()
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("cannot read paired rehearsal job receipt", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+        receipt = json.loads(receipt_text)
+        receipt["status"] = "failed"
+        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("receipt status is not 'ok'", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+        receipt_path.write_text(receipt_text)
+        bad = json.loads(json.dumps(record))
+        bad["evidence"]["receipt"] = "target/campaign-submit/relative.json"
+        self.record_path.write_text(json.dumps(bad, indent=2, sort_keys=True) + "\n")
+        rc, text = self._cli()
+        self.assertEqual(rc, 1, text)
+        self.assertIn("receipt path is not absolute", text)
+        self.assertEqual(self.fake_slurm.calls, [])
+
+    def test_rehearsal_job_without_slurm_job_id_writes_no_record(self):
+        self.record_path.unlink()
+        payload = {
+            "role": "rehearsal",
+            "name": "rehearsal",
+            "before": BEFORE_REV,
+            "after": AFTER_REV,
+            "command": [sys.executable, "-c", "pass"],
+            "env": {},
+            "receipt_dir": str(self.root / "target" / "campaign-submit"),
+            "campaign_root": str(self.root),
+            "profile": self.profile,
+            "suites": [self.suite],
+            "arms_by_suite": {self.suite: [self.arm]},
+            "threads": [1, 8, 16],
+        }
+        env = {k: v for k, v in os.environ.items() if k != "SLURM_JOB_ID"}
+        with patch.dict(os.environ, env, clear=True):
+            rc = submit_chain._run_paired_build(submit_chain._encode_payload(payload))
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(self.record_path.exists())
 
     def test_make_record_refuses_paired_revisions(self):
         with self.assertRaises(ValueError):

@@ -18,6 +18,7 @@ import pathlib
 import platform
 import re
 import socket
+import subprocess
 
 import yaml
 
@@ -157,7 +158,13 @@ def arms_of(manifest):
 
 
 def _safe(name):
-    return re.sub(r"[^A-Za-z0-9_.+-]", "_", str(name))
+    text = str(name)
+    if text in (".", ".."):
+        raise ValueError(f"invalid rehearsal record path component {text!r}")
+    safe = re.sub(r"[^A-Za-z0-9_.+-]", "_", text)
+    if safe in (".", ".."):
+        raise ValueError(f"invalid rehearsal record path component {text!r}")
+    return safe
 
 
 def _record_revision(record):
@@ -269,6 +276,82 @@ def local_host(profile):
     }
 
 
+def git_head(directory):
+    """HEAD commit of a Git checkout on this host, or None when it is not one."""
+    if not directory:
+        return None
+    path = pathlib.Path(directory)
+    if not path.is_dir():
+        return None
+    try:
+        done = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"],
+                              capture_output=True, text=True)
+    except OSError:
+        return None
+    value = (done.stdout or "").strip()
+    return value if done.returncode == 0 and value else None
+
+
+def paired_snapshot(root, suite_ids, *, descriptor_path=None, upstream_dir=None,
+                    toolkit_root=None, toolkit_commit=None):
+    """Hashes, toolkit revision and upstream HEAD of the files a paired rehearsal covers."""
+    root = pathlib.Path(root).resolve()
+    data = _descriptor_data(root, descriptor_path)
+    if descriptor_path is not None:
+        desc_path = pathlib.Path(descriptor_path)
+        if not desc_path.is_absolute():
+            desc_path = root / desc_path
+    else:
+        desc_path = descriptor_file(root)
+    descriptor_hash = sha256_file(desc_path)
+    scripts = scripts_snapshot(root, data)
+    if toolkit_commit is None:
+        if toolkit_root:
+            toolkit_commit = git_head(toolkit_root)
+        if toolkit_commit is None:
+            from . import run_state
+            toolkit_commit = run_state.toolkit_commit()
+    upstream = git_head(upstream_dir)
+    out = {}
+    for suite_id in suite_ids:
+        suite_file = f"{data.get('suites_dir', 'benchmarks/suites')}/{suite_id}.yaml"
+        out[suite_id] = {
+            "suite_file": suite_file,
+            "suite_sha256": sha256_file(root / suite_file),
+            "descriptor_sha256": descriptor_hash,
+            "scripts_sha256": scripts,
+            "toolkit_commit": toolkit_commit,
+            "upstream": upstream,
+        }
+    return out
+
+
+def snapshot_changes(before, after):
+    """Human-readable list of what changed between two paired snapshots."""
+    changes = []
+    for suite in sorted(set(before) | set(after)):
+        old = before.get(suite) or {}
+        new = after.get(suite) or {}
+        if old.get("suite_file") != new.get("suite_file"):
+            changes.append(f"suite file for {suite!r} changed")
+        if old.get("suite_sha256") != new.get("suite_sha256"):
+            changes.append(f"suite {new.get('suite_file') or suite} changed")
+        if old.get("descriptor_sha256") != new.get("descriptor_sha256"):
+            changes.append("descriptor changed")
+        if old.get("scripts_sha256") != new.get("scripts_sha256"):
+            old_scripts = old.get("scripts_sha256") or {}
+            new_scripts = new.get("scripts_sha256") or {}
+            names = [name for name in sorted(set(old_scripts) | set(new_scripts))
+                     if old_scripts.get(name) != new_scripts.get(name)]
+            shown = ", ".join(names[:5]) + ("..." if len(names) > 5 else "")
+            changes.append(f"scripts changed: {shown}")
+        if old.get("toolkit_commit") != new.get("toolkit_commit"):
+            changes.append("toolkit revision changed")
+        if old.get("upstream") != new.get("upstream"):
+            changes.append("upstream revision changed")
+    return list(dict.fromkeys(changes))
+
+
 def _is_paired_revisions(revisions):
     return (isinstance(revisions, dict)
             and isinstance(revisions.get("before"), str) and bool(revisions.get("before"))
@@ -276,8 +359,9 @@ def _is_paired_revisions(revisions):
 
 
 def record_paired(root, *, profile, suite_id, arm=None, threads=(), before, after,
-                  toolkit_commit=None, host=None, recorded_at=None, evidence=None,
-                  descriptor_path=None):
+                  upstream=None, toolkit_commit=None, host=None, recorded_at=None,
+                  evidence=None, descriptor_path=None, suite_sha256=None,
+                  descriptor_sha256=None, scripts_sha256=None):
     """Write the paired record of a passing `rehearsal:` job on the target host."""
     if not (isinstance(before, str) and before and isinstance(after, str) and after):
         raise ValueError("a paired rehearsal record needs both before and after revisions")
@@ -292,8 +376,12 @@ def record_paired(root, *, profile, suite_id, arm=None, threads=(), before, afte
         "revisions": {"before": before, "after": after},
         "vendor": {"name": arm} if arm else {},
     }
+    if upstream:
+        manifest["upstream"] = {"commit": upstream}
     record = build_record(
-        root, manifest, toolkit_commit=toolkit_commit,
+        root, manifest, suite_sha256=suite_sha256,
+        descriptor_sha256=descriptor_sha256, scripts_sha256=scripts_sha256,
+        toolkit_commit=toolkit_commit,
         host=host if host is not None else local_host(profile),
         recorded_at=recorded_at, descriptor_path=descriptor_path,
     )
@@ -366,7 +454,8 @@ _UNSET = object()
 
 
 def validate_record(record, current, spec, *, local_toolkit_commit=None,
-                    expected_suite=_UNSET, expected_arm=_UNSET, expected_threads=_UNSET):
+                    expected_suite=_UNSET, expected_arm=_UNSET, expected_threads=_UNSET,
+                    receipt=None, receipt_error=None):
     """Every reason this record does not match this submission (empty list: it matches)."""
     if not isinstance(record, dict):
         return ["the rehearsal record is not a JSON object"]
@@ -439,12 +528,36 @@ def validate_record(record, current, spec, *, local_toolkit_commit=None,
             if not isinstance(evidence, dict) or evidence.get("kind") != "paired_rehearsal_job":
                 diffs.append("record does not hold evidence of a passed paired rehearsal job")
             else:
-                if not isinstance(evidence.get("job_id"), str) or not evidence.get("job_id"):
-                    diffs.append("the paired rehearsal job evidence names no job id")
+                job_id = evidence.get("job_id")
+                if not isinstance(job_id, str) or not re.fullmatch(r"[1-9][0-9]*", job_id):
+                    diffs.append("the paired rehearsal job evidence names no numeric Slurm job id")
                 if evidence.get("returncode") != 0:
                     diffs.append("the paired rehearsal job evidence is not a passed job")
                 if not evidence.get("finished_utc"):
                     diffs.append("the paired rehearsal job evidence names no completion time")
+                receipt_path = evidence.get("receipt")
+                if not isinstance(receipt_path, str) or not receipt_path:
+                    diffs.append("the paired rehearsal job evidence names no receipt")
+                elif not os.path.isabs(receipt_path):
+                    diffs.append("the paired rehearsal job receipt path is not absolute")
+                elif receipt_error:
+                    diffs.append(receipt_error)
+                elif not isinstance(receipt, dict):
+                    diffs.append("the paired rehearsal job receipt is missing on the target host")
+                else:
+                    if receipt.get("role") != "rehearsal":
+                        diffs.append("the paired rehearsal job receipt role is not 'rehearsal'")
+                    if receipt.get("status") != "ok":
+                        diffs.append("the paired rehearsal job receipt status is not 'ok'")
+                    if str(receipt.get("job_id")) != str(job_id):
+                        diffs.append("the paired rehearsal job receipt job id does not match the evidence")
+                    receipt_revs = receipt.get("revisions")
+                    if not isinstance(receipt_revs, dict):
+                        receipt_revs = {k: receipt.get(k) for k in ("before", "after", "upstream")
+                                        if receipt.get(k)}
+                    expected_revs = {k: v for k, v in rec_revisions.items() if isinstance(v, str)}
+                    if receipt_revs != expected_revs:
+                        diffs.append("the paired rehearsal job receipt revisions do not match the record")
         for name in sorted(set(rec_revisions) | set(cur_revisions)):
             old, new = rec_revisions.get(name), cur_revisions.get(name)
             if old is None:
@@ -572,7 +685,8 @@ def evaluate(spec, remote, *, local_toolkit_commit=None):
             else:
                 diffs = validate_record(
                     record, current, spec, local_toolkit_commit=local_toolkit_commit,
-                    expected_suite=suite, expected_arm=arm, expected_threads=expected_threads)
+                    expected_suite=suite, expected_arm=arm, expected_threads=expected_threads,
+                    receipt=entry.get("receipt"), receipt_error=entry.get("receipt_error"))
             if expected_threads is None:
                 diffs.insert(0, f"submission names no --threads and {pair_label} declares no thread rows "
                                 "to resolve them")

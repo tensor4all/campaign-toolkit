@@ -91,8 +91,10 @@ them with `afterok` (`--kill-on-invalid-dep=yes`), so a failed rehearsal cancels
 For a paired `before_after` chain, `--rehearsal-job` requires a `rehearsal:` block; without it
 the chain is refused, because `record_run --rehearse-only` rehearses only `after` (HEAD). When
 that rehearsal job passes on the target host it writes the paired rehearsal record itself (both
-revisions, host, time and file hashes, plus the job's evidence); the submit gate refuses a paired
-record that lacks that evidence.
+revisions, the upstream checkout's HEAD when the campaign has one, host, time and file hashes,
+plus the job's evidence and receipt). The submit gate refuses a paired record whose evidence or
+receipt is missing, non-numeric, or disagrees with the record. This evidence guards against
+mistakes (stale or hand-edited records), not against deliberate forgery.
 The target-host-only checks - path resolution and existence, `pinned.sh` boundary protocol,
 link preflight, saved-run and dependency checks - stay in the preflight of `campaign-submit`.
 In a managed chain the pilot and the following cells share one identity hash over the whole
@@ -949,6 +951,7 @@ with `kind: before_after`:
 kind: before_after
 profile: evo2-zen5-16c
 suite: fft-cubes
+vendor: mkl         # optional; when omitted the suite's declared arms are used
 revisions:
   before: 007a9f120b63b2818297a179ea79026d8cded4f6
   after: 6520d13685561715af6cd42a776a68e33c71f83d
@@ -1010,10 +1013,17 @@ and `after` (and `upstream` as well when the campaign has an upstream checkout).
 short paired rehearsal on the target host as an `afterok` parent of the build job
 (`--rehearsal-job` without a `rehearsal:` block is refused). When that rehearsal
 job passes, it writes the paired record under `target/rehearsals/` itself — both
-revisions, the file hashes, the host, the time, the arms and thread rows, and the
-job's own evidence. A paired record without that evidence is refused by the submit
-gate, and `rehearsal.make_record` refuses to create a paired record. Alternatively
-pass `--rehearsal-override "<reason>"`.
+revisions, the upstream checkout's HEAD when the campaign has one, the file hashes,
+the host, the time, the arms and thread rows, and the job's own evidence plus its
+receipt. The job hashes the suite, descriptor, scripts, toolkit revision and
+upstream HEAD before the rehearsal command and again after it, and fails without
+writing a record if any of them changed while it ran. The arms and thread rows in
+the record are taken from the chain file (or, when the chain names no arm, from the
+suite's declared arms), not observed from the rehearsal command: the rehearsal
+command must cover every arm and thread row the chain will measure. A paired record
+without matching evidence and receipt is refused by the submit gate, and
+`rehearsal.make_record` refuses to create a paired record. The evidence guards
+against mistakes, not forgery. Alternatively pass `--rehearsal-override "<reason>"`.
 
 ### Submission classes
 
