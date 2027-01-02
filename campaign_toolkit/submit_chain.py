@@ -430,7 +430,7 @@ def _decode_payload(text):
     return data
 
 
-def _prepare_before_after_payloads(cfg, python_bin, campaign_root=None):
+def _prepare_before_after_payloads(cfg, python_bin, campaign_root=None, descriptor_path=None):
     """Expand fixed placeholders and validate all step templates up front."""
     suite_val = cfg["suites"][0] if len(cfg["suites"]) == 1 else None
     fixed_vars = {
@@ -466,6 +466,7 @@ def _prepare_before_after_payloads(cfg, python_bin, campaign_root=None):
         if rehearsal_payload is not None:
             rehearsal_payload.update({
                 "campaign_root": campaign_root,
+                "descriptor": descriptor_path,
                 "profile": cfg["profile"],
                 "suites": list(cfg["suites"]),
                 "arms": list(dict.fromkeys([
@@ -618,8 +619,9 @@ def run_before_after_chain(args, spec, data, ssh_runner, sbatch_runner, out):
     py_entry = next((e for e in entries if e.role == "python"), None)
     target_python = py_entry.path if py_entry else base_spec.python
     campaign_root = preflight["resolved"].get("campaign_root") or preflight["resolved"].get("workdir")
+    descriptor_path = preflight["resolved"].get("campaign_descriptor")
     build_payload, rehearsal_payload, job_payloads = _prepare_before_after_payloads(
-        cfg, target_python, campaign_root=campaign_root)
+        cfg, target_python, campaign_root=campaign_root, descriptor_path=descriptor_path)
 
     def wrap_for(flag, payload):
         return "exec " + shlex.join([target_python, "-m", "campaign_toolkit.submit_chain",
@@ -1192,7 +1194,8 @@ def _run_paired_build(payload_b64):
                             root, profile=profile, suite_id=suite_id, arm=arm,
                             threads=threads, before=before, after=after,
                             toolkit_commit=toolkit, host=host,
-                            recorded_at=finished_utc, evidence=evidence)))
+                            recorded_at=finished_utc, evidence=evidence,
+                            descriptor_path=payload.get("descriptor"))))
                 receipt["rehearsal_records"] = written
             except Exception as exc:
                 returncode = 1

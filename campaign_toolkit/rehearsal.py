@@ -53,8 +53,13 @@ def descriptor_file(root):
     return root / "benchmarks" / "campaign.yaml"
 
 
-def _descriptor_data(root):
-    path = descriptor_file(root)
+def _descriptor_data(root, descriptor_path=None):
+    if descriptor_path is not None:
+        path = pathlib.Path(descriptor_path)
+        if not path.is_absolute():
+            path = pathlib.Path(root) / path
+    else:
+        path = descriptor_file(root)
     try:
         data = yaml.safe_load(path.read_text())
     except (OSError, yaml.YAMLError):
@@ -195,7 +200,8 @@ def write_record(root, record, path=None):
 
 
 def build_record(root, manifest, *, suite_sha256=None, descriptor_sha256=None,
-                 scripts_sha256=None, toolkit_commit=None, host=None, recorded_at=None):
+                 scripts_sha256=None, toolkit_commit=None, host=None, recorded_at=None,
+                 descriptor_path=None):
     root = pathlib.Path(root).resolve()
     suite_id = manifest["suite_id"]
     profile = manifest["target_profile"]
@@ -204,11 +210,16 @@ def build_record(root, manifest, *, suite_sha256=None, descriptor_sha256=None,
         suite_sha256 = manifest.get("suite_sha256")
     if suite_sha256 is None:
         suite_sha256 = sha256_file(root / suite_file)
-    desc_path = descriptor_file(root)
+    if descriptor_path is not None:
+        desc_path = pathlib.Path(descriptor_path)
+        if not desc_path.is_absolute():
+            desc_path = root / desc_path
+    else:
+        desc_path = descriptor_file(root)
     if descriptor_sha256 is None:
         descriptor_sha256 = sha256_file(desc_path)
     if scripts_sha256 is None:
-        scripts_sha256 = scripts_snapshot(root)
+        scripts_sha256 = scripts_snapshot(root, _descriptor_data(root, descriptor_path))
     if toolkit_commit is None:
         toolkit_commit = (manifest.get("measured_toolkit_commit")
                           or (manifest.get("toolkit") or {}).get("commit")
@@ -265,12 +276,13 @@ def _is_paired_revisions(revisions):
 
 
 def record_paired(root, *, profile, suite_id, arm=None, threads=(), before, after,
-                  toolkit_commit=None, host=None, recorded_at=None, evidence=None):
+                  toolkit_commit=None, host=None, recorded_at=None, evidence=None,
+                  descriptor_path=None):
     """Write the paired record of a passing `rehearsal:` job on the target host."""
     if not (isinstance(before, str) and before and isinstance(after, str) and after):
         raise ValueError("a paired rehearsal record needs both before and after revisions")
     root = pathlib.Path(root).resolve()
-    data = _descriptor_data(root)
+    data = _descriptor_data(root, descriptor_path)
     suite_file = f"{data.get('suites_dir', 'benchmarks/suites')}/{suite_id}.yaml"
     manifest = {
         "suite_id": suite_id,
@@ -283,7 +295,7 @@ def record_paired(root, *, profile, suite_id, arm=None, threads=(), before, afte
     record = build_record(
         root, manifest, toolkit_commit=toolkit_commit,
         host=host if host is not None else local_host(profile),
-        recorded_at=recorded_at,
+        recorded_at=recorded_at, descriptor_path=descriptor_path,
     )
     record["arms"] = [arm] if arm else []
     record["evidence"] = dict(evidence or {})
