@@ -20,6 +20,8 @@ import re
 
 import yaml
 
+from . import outputs
+
 SCHEMA_VERSION = 1
 RECORD_DIR = pathlib.Path("target") / "rehearsals"
 OVERRIDE_ENV = "CAMPAIGN_REHEARSAL_OVERRIDE"
@@ -230,7 +232,9 @@ def build_record(root, manifest, *, suite_sha256=None, descriptor_sha256=None,
 def record_passed(root, run_dir):
     """Write the record of a rehearsal that just passed in `run_dir` (called by run_state)."""
     root = pathlib.Path(root).resolve()
-    manifest = yaml.safe_load((pathlib.Path(run_dir) / "run.yaml").read_text())
+    run_dir = pathlib.Path(run_dir)
+    outputs.require_output_dirs([run_dir])
+    manifest = yaml.safe_load((run_dir / "run.yaml").read_text())
     record = build_record(root, manifest)
     path = record_path(root, record["profile"], record["suite_id"],
                        (record.get("arms") or [None])[0], _record_revision(record))

@@ -20,7 +20,7 @@ from pathlib import Path
 
 import yaml
 
-from . import rehearsal
+from . import outputs, rehearsal
 from .submit import (
     SHORT_JOB_MAX_SECONDS,
     SubmitError,
@@ -115,6 +115,17 @@ def _write(path, data):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
     temporary.replace(path)
+
+
+def _ensure_job_output_dirs(receipt_dir, job=None, steps=()):
+    """Create the generated job's output directories before its first long step."""
+    base = Path.cwd()
+    dirs = [Path(receipt_dir), base / "logs", base / "results"]
+    if job is not None:
+        cell_dir = base / "results" / job
+        dirs.append(cell_dir)
+        dirs.extend(cell_dir / step for step in steps)
+    return outputs.ensure_output_dirs(dirs)
 
 
 def _now_iso():
@@ -1110,10 +1121,13 @@ def _run_paired_build(payload_b64):
     after = str(payload["after"])
     command = list(payload["command"])
     job_id = os.environ.get("SLURM_JOB_ID") or "local"
-    receipt_path = (
-        Path(payload.get("receipt_dir") or "target/campaign-submit")
-        / f"paired-{_safe_file_token(name)}-{_safe_file_token(job_id)}.json"
-    )
+    receipt_dir = payload.get("receipt_dir") or "target/campaign-submit"
+    receipt_path = Path(receipt_dir) / f"paired-{_safe_file_token(name)}-{_safe_file_token(job_id)}.json"
+    try:
+        _ensure_job_output_dirs(receipt_dir)
+    except outputs.OutputDirError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
     child_env = dict(os.environ)
     for k, v in (payload.get("env") or {}).items():
         if v is None:
@@ -1168,10 +1182,13 @@ def _run_paired_job(payload_b64):
     rounds = int(payload["rounds"])
     steps = list(payload["steps"])
     job_id = os.environ.get("SLURM_JOB_ID") or "local"
-    receipt_path = (
-        Path(payload.get("receipt_dir") or "target/campaign-submit")
-        / f"paired-{_safe_file_token(name)}-{_safe_file_token(job_id)}.json"
-    )
+    receipt_dir = payload.get("receipt_dir") or "target/campaign-submit"
+    receipt_path = Path(receipt_dir) / f"paired-{_safe_file_token(name)}-{_safe_file_token(job_id)}.json"
+    try:
+        _ensure_job_output_dirs(receipt_dir, job=name, steps=[str(step["name"]) for step in steps])
+    except outputs.OutputDirError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 1
     started_utc = _now_iso()
     started = time.monotonic()
     receipt = {
@@ -1313,7 +1330,7 @@ if __name__ == "__main__":
         try:
             runner = _run_paired_build if sys.argv[1] == "--run-paired-build" else _run_paired_job
             sys.exit(runner(sys.argv[2]))
-        except SubmitError as exc:
-            print(f"ERROR: {exc.message}", file=sys.stderr)
-            sys.exit(exc.exit_code)
+        except (SubmitError, outputs.OutputDirError) as exc:
+            print(f"ERROR: {exc.message if isinstance(exc, SubmitError) else exc}", file=sys.stderr)
+            sys.exit(exc.exit_code if isinstance(exc, SubmitError) else 1)
     sys.exit(_worker(sys.argv[1], sys.argv[2:]))

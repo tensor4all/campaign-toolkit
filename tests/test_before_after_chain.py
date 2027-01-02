@@ -425,6 +425,54 @@ class BeforeAfterChainTests(unittest.TestCase):
         self.assertEqual(r1["threads"], 1)
         self.assertEqual(len(r1["passes"]), 18)
 
+    def test_generated_jobs_create_output_dirs_before_commands_run(self):
+        build_script = self.tmp / "build_dirs.py"
+        build_script.write_text(
+            "import pathlib\n"
+            "for p in ('logs', 'results'):\n"
+            "    assert pathlib.Path(p).is_dir(), p\n"
+            "pathlib.Path('logs/build.meta.txt').write_text('ok\\n')\n"
+        )
+        pass_script = self.tmp / "pass_dirs.py"
+        pass_script.write_text(
+            "import os, pathlib\n"
+            "job = os.environ['CAMPAIGN_PAIRED_JOB']\n"
+            "step = os.environ['CAMPAIGN_PAIRED_STEP']\n"
+            "for p in ('logs', 'results', f'results/{job}', f'results/{job}/{step}'):\n"
+            "    assert pathlib.Path(p).is_dir(), p\n"
+        )
+        self._write_chain(self._fft_like_config(
+            build_cmd=["{python}", str(build_script)],
+            pass_script=pass_script,
+        ))
+        rc, out, err = self._cli()
+        self.assertEqual(rc, 0, out + err)
+        self.fake_slurm.drain()
+        self.assertEqual(self.fake_slurm.queued(), [])
+        for jid in self.fake_slurm.order:
+            self.assertEqual(self.fake_slurm.jobs[jid]["state"], "COMPLETED",
+                             self.fake_slurm.jobs[jid]["stderr"])
+        self.assertTrue((self.tmp / "logs" / "build.meta.txt").is_file())
+        self.assertTrue((self.tmp / "results" / "1T" / "fft_cubes-4k").is_dir())
+
+    def test_missing_output_dir_fails_rehearsal_job_before_command_runs(self):
+        marker = self.tmp / "ran.txt"
+        script = self.tmp / "mark.py"
+        script.write_text(f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran')\n")
+        (self.tmp / "logs").write_text("not a directory\n")
+        cfg = self._fft_like_config(build_cmd=["{python}", str(script)], pass_script=script)
+        cfg["rehearsal"] = {"command": ["{python}", str(script)], "time": "00:10:00"}
+        self._write_chain(cfg)
+        rc, out, err = self._cli("--rehearsal-job")
+        self.assertEqual(rc, 0, out + err)
+        self.fake_slurm.drain()
+        rehearsal_id = self.fake_slurm.order[0]
+        self.assertEqual(self.fake_slurm.jobs[rehearsal_id]["state"], "FAILED")
+        self.assertIn("output directory", self.fake_slurm.jobs[rehearsal_id]["stderr"])
+        self.assertIn("logs", self.fake_slurm.jobs[rehearsal_id]["stderr"])
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.fake_slurm.queued(), [])
+
     def test_cell_failure_does_not_block_subsequent_thread_cells(self):
         build_script = self.tmp / "ok_build.py"
         build_script.write_text("import sys; sys.exit(0)\n")

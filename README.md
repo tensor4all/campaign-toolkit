@@ -31,6 +31,17 @@ recorder writes the manifest and runs `validate_run` and
 page; `run.yaml` records that it passed (`rehearsal:` toolkit commit, suite, arm, profile, rows,
 duration).
 
+**Output directories before long steps.** Every job script creates its output directories before
+its first long step through `campaign_toolkit.outputs.ensure_output_dirs` (from shell scripts:
+`python3 -m campaign_toolkit.outputs DIR [DIR...]`). The recorder creates the run directory,
+`logs/`, the results directory (`data_dir`) and the published-page directory (`result_dir`) before
+the build (RAM-staged cells keep `data_dir` absent until copy-back); generated `before_after` chain
+jobs create `logs/`, `results/` and each cell's
+`results/<job>/<step>/` before their command or first pass runs. `record_run --rehearse-only` and
+the rehearsal call the same function: an output directory that cannot be created fails at step
+`outputs` before anything is built or timed and writes no rehearsal record, and
+`rehearsal.record_passed` requires the run directory to exist.
+
 **Several arms in one job.** One invocation records one arm, so before it times anything it
 preflights every other arm of the job: build, verify, cross-implementation comparison and
 rehearsal, in a scratch directory. Its full-grid verify covers only the populations of at most 200
@@ -1130,6 +1141,7 @@ Re-run the same command with `--submit` once the dry run passes to enqueue the j
 | `campaign_toolkit/charts.py`, `figures.py`, `trend.py` | the chart parts, the site's chart hook, and the trend points and chart |
 | `campaign_toolkit/link_preflight.py` | the link preflight: each declared vendor/baseline link line is linked and loaded before a build |
 | `campaign_toolkit/check_suites.py`, `campaign_toolkit/rehearsal.py` | the static suite check; rehearsal records and the submit gate |
+| `campaign_toolkit/outputs.py` | one place where job scripts create their output directories before a long step, and the rehearsal checks them |
 | `campaign_toolkit/quiet_cell.py` | Slurm job-side `<ram_root>/<job_id>` staging (profile-configured, fail-closed) and user-unit quiet/restore/verify harness |
 | `campaign_toolkit/submit.py` | Slurm submission runner (`campaign-submit`, dry-run by default, explicit `--submit`) with target-host path resolution, `BatchMode` `test -e` verification, target `pinned.sh` boundary-protocol check, printed link preflight, and exact `sbatch` preview |
 | `scripts/submit.py` | thin executable shim invoking `campaign_toolkit.submit:main` |
