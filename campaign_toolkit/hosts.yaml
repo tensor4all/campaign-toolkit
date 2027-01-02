@@ -1,0 +1,18 @@
+# Bench hosts: one entry per machine that can run a campaign.
+#
+# Adding a bench host means adding one entry here (see the README section
+# "Add a bench host"). The SSH route names a Host in the local ~/.ssh/config;
+# when ssh_route_env names an environment variable and that variable is set,
+# its value overrides the route. Never put a network address in this file.
+schema_version: 1
+default: evo2
+hosts:
+  evo2:
+    ssh_route: evo2
+    ssh_route_env: EVO2_SSH
+    hostname: EVO-X2
+    hardware_profile: evo2-zen5-16c-smt-off
+    work_root: $HOME/work
+    notes: >-
+      First bench host. Weekly runs stay here so their history remains
+      comparable; a second machine of the same hardware takes new jobs.

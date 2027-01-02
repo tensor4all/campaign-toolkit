@@ -397,7 +397,8 @@ profile is refused there. Such a host gets a profile declaring `pinned: false` a
 runs the command unpinned and ungated off Linux. `validate_run` refuses a manifest whose
 `threads.pinned` disagrees with its profile. Pages say **unpinned** in their header, the index
 marks the profile `(unpinned)`, the site says it is not comparable with the pinned profiles,
-`compare_runs` refuses a pinned/unpinned pair, and an unpinned run adds no trend point.
+`compare_runs` refuses a pinned/unpinned pair and two runs recorded on different hosts (before
+and after must be measured on the same machine), and an unpinned run adds no trend point.
 
 ### The link preflight: a missing library fails in seconds, not at the build
 
@@ -543,6 +544,44 @@ power:
     were_all_zero: true
   boost_disabled: true                # the decision; absent where no boost switch is exposed
 ```
+
+## Add a bench host
+
+The bench hosts are one table in `campaign_toolkit/hosts.yaml`; `evo2` is the first entry and the
+default. Each entry has a short name, an SSH route (a local `~/.ssh/config` alias, optionally
+overridden by the environment variable named in `ssh_route_env`), the expected hostname, the
+hardware profile name, the work root and notes. No network address belongs in the repository.
+`python3 -m campaign_toolkit.hosts --list` lists the names and
+`python3 -m campaign_toolkit.hosts --host <name> <field>` prints one field
+(`ssh_route` resolves the environment override, and `--check-hostname OBSERVED` checks the
+hostname). `campaign-submit` uses `--host <name>` to select an entry (the default is `evo2`),
+`--ssh-route` to override its route, its work root for the `~/work/<campaign>` default, and its
+hardware profile when `--profile` is omitted. A rehearsal record or comparison from another host
+is refused.
+
+To add a bench host, in this order:
+
+1. Add one entry under `hosts:` in `campaign_toolkit/hosts.yaml` with `ssh_route` (the local SSH
+   config alias), optional `ssh_route_env`, `hostname`, `hardware_profile`, `work_root` and
+   `notes`.
+2. Configure the SSH route on the submitting machine in `~/.ssh/config` (or set the environment
+   variable named by `ssh_route_env`, for example `EVO2_SSH`); do not put an address or key in
+   the repository.
+3. Keep the existing hardware profile name for a second machine of the same type (for example
+   `evo2-zen5-16c-smt-off`); the hostname recorded in each row tells the machines apart. Add a
+   profile only when the hardware itself differs.
+4. Check the table and hostname on the new machine:
+   `python3 -m campaign_toolkit.hosts --host <name> --check-hostname "$(ssh <route> hostname)"`.
+5. Rehearse on the new host (`record_run <profile> <suite> --rehearse-only`, or
+   `campaign-submit --host <name> --rehearsal-job`): a rehearsal record from another host is
+   refused, so the new machine needs its own passed record.
+6. Run the first-run smoke comparison on both machines:
+   `python3 scripts/new_host_smoke.py --host-a evo2 --host-b <name>`. It runs the same GEMM, QR
+   and small-operation cells at 1, 8 and 16 threads, five launches each, and prints the median
+   and the ratio per cell; `--rehearse` checks the program locally without contacting a host.
+7. Keep weekly runs on `evo2` so their history stays comparable; give the new host new jobs.
+   This repository installs and changes nothing on any host: Slurm, accounts and keys of a new
+   machine are configured separately.
 
 ## The result index, the history and the site
 
@@ -1092,9 +1131,10 @@ preflight; then prints the exact `sbatch` line:
    hardware profile, optional `record` directory under `~/work/<campaign>/`, the working
    directory, the batch script, and `link-preflight.yaml`.
 2. **Remote existence verification (`BatchMode=yes`)**: checks each unique resolved path once on
-   the target host via `ssh -o BatchMode=yes` over the configured SSH route (`--host` /
-   `--ssh-route`, e.g. `evo2` on LAN or `evo2_vpn` over VPN with `--ssh-identity <key>`). Any
-   missing path fails at once (non-zero, no partial OK).
+   the target host via `ssh -o BatchMode=yes` over the configured SSH route (`--host <name>`
+   selects a bench host entry from `campaign_toolkit/hosts.yaml`, e.g. `evo2`; `--ssh-route`
+   overrides its route, e.g. `evo2_vpn` over VPN with `--ssh-identity <key>`). Any missing path
+   fails at once (non-zero, no partial OK).
 3. **Script directives, boundary protocol and saved runs (`BatchMode=yes`)**: reads the target
    batch script and refuses any `#SBATCH` dependency directive; reads the target checkout's
    `benchmarks/scripts/pinned.sh` on the target host over the same `BatchMode=yes` route, parses

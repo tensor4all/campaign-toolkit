@@ -470,7 +470,6 @@ class TimingEvidenceTest(unittest.TestCase):
 
         def change(manifest):
             manifest['harness']['commit'] = 'new-harness'
-            manifest['host'] = {'hostname': 'host-b'}
             manifest['suite_sha256'] = 's-new'
             manifest['toolkit']['commit'] = 'tool-new'
             manifest['build']['toolchain']['rustc'] = 'rustc 1.86'
@@ -492,6 +491,22 @@ class TimingEvidenceTest(unittest.TestCase):
         self.assertIn('rustc 1.85', text)
         self.assertIn('rustc 1.86', text)
         self.assertIn('## Per cell', text)
+
+    def test_v2_harness_exemption_still_refuses_runs_from_different_hosts(self):
+        self._compare_fixture()
+        before = self._make_compare_run('host-before')
+        after = self._make_compare_run('host-after', offset=10)
+        for run in (before, after):
+            self._edit_manifest(run, lambda m: m.update(
+                target_profile='fixture-cpu', harness_env={'A': '1'},
+                threads={'counts': [1], 'cpu_sets': {'1': '0'}},
+                vendor={'name': 'openblas', 'build_env': 'X=1'},
+                library={**m['library'], 'features': ['a']},
+                host={'hostname': 'host-a'}))
+        self._edit_manifest(after, lambda m: m['harness'].update(commit='new'))
+        self._edit_manifest(after, lambda m: m['host'].update(hostname='host-b'))
+        with self.assertRaisesRegex(SystemExit, 'different hosts'):
+            compare_runs.main([str(before), str(after)], root=self.root)
 
     def test_v1_still_refuses_harness_difference_under_measured_protocol(self):
         self._compare_fixture()
