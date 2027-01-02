@@ -205,6 +205,14 @@ def main(argv=None, root=None) -> int:
     v2 = before_version == 2
     central = statistics.median if v2 else min
 
+    before_host = _mapping(before_manifest.get("host"), "host").get("hostname")
+    after_host = _mapping(after_manifest.get("host"), "host").get("hostname")
+    if before_host != after_host:
+        sys.exit(f"ERROR: the two runs were recorded on different hosts "
+                 f"({before_host!r} and {after_host!r}); before and after must be measured on "
+                 f"the same machine. Compare runs recorded on the same host, or use the "
+                 f"new-host smoke comparison for two machines.")
+
     # One binary links one vendor library, so two runs of different arms have no engine row in
     # common except the measured provider's rows, which are the same code on both sides and say
     # nothing about either vendor. Comparing them here would produce a table of those ratios and

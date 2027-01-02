@@ -67,6 +67,7 @@ from typing import Any, Callable, Sequence
 import yaml
 
 from . import cells as cell_selector
+from . import hosts
 from . import rehearsal
 
 SHORT_JOB_MAX_SECONDS = 60 * 60  # <= routing cutoff omits --partition (default perf)
@@ -342,6 +343,7 @@ class JobSpec:
 
     campaign: str | None = None
     host: str | None = None
+    host_name: str | None = None
     ssh_bin: str = "ssh"
     ssh_identity: str | None = None
     ssh_options: tuple[str, ...] = ()
@@ -772,6 +774,7 @@ def declared_for(suite_id):
     return out
 
 out = {"records": records,
+       "hostname": current_host["hostname"],
        "declared": {sid: declared_for(sid) for sid in (req.get("suites") or [])}}
 if req.get("record_path") and not records and not req.get("declarations_only"):
     out["error"] = f"no rehearsal record at {req.get('record_path')}"
@@ -890,7 +893,7 @@ _PROFILE_RESOLUTION_SOURCE = "\n".join(
 # Executed on the TARGET host (inside `bash -lc`), never on the submit host.
 # Reads a single base64-encoded JSON spec from argv[1] and prints a JSON result.
 _REMOTE_RESOLVE_SCRIPT = _PROFILE_RESOLUTION_SOURCE + r"""
-import base64, glob, json, os, re, shutil, sys
+import base64, glob, json, os, platform, re, shutil, socket, sys
 
 VAR_RE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
 
@@ -1450,6 +1453,7 @@ if camp_path and os.path.isfile(camp_path):
         upstream_dir, _ = resolve_path(upstream_cfg["extern_dir"], camp_root, env_map)
 
 out = {
+    "hostname": socket.gethostname() or platform.node(),
     "cwd": cwd,
     "workdir": workdir if req.get("workdir") else None,
     "campaign_root": camp_root,
@@ -1982,8 +1986,18 @@ def resolve_target_paths(
     effective_workdir = spec.workdir
     workdir_source = f"--workdir {spec.workdir!r}" if spec.workdir else None
     if effective_workdir is None and spec.campaign:
-        effective_workdir = f"$HOME/work/{spec.campaign}"
-        workdir_source = f"--campaign {spec.campaign!r} (~/work/{spec.campaign})"
+        host_entry = None
+        try:
+            host_entry = hosts.resolve_host(spec.host_name) if spec.host_name else hosts.find_host(spec.host)
+        except hosts.HostError:
+            host_entry = None
+        if host_entry is not None:
+            effective_workdir = hosts.work_dir(host_entry, spec.campaign)
+            shown = hosts.display_work_dir(host_entry, spec.campaign)
+        else:
+            effective_workdir = f"$HOME/work/{spec.campaign}"
+            shown = f"~/work/{spec.campaign}"
+        workdir_source = f"--campaign {spec.campaign!r} ({shown})"
 
     payload = {
         "workdir": effective_workdir,
@@ -2594,6 +2608,25 @@ def _rehearsal_job_specs(spec: JobSpec, declared: dict[str, Any] | None = None) 
     return specs
 
 
+def _check_target_hostname(spec: JobSpec, resolved: dict[str, Any]) -> None:
+    """Check the target hostname against the bench host table once per preflight.
+
+    A route-only specification (``--ssh-route`` or config ``ssh_route``) is matched
+    against the table's routes with ``find_host``; a route that names no table host
+    cannot be checked.
+    """
+    try:
+        host_entry = hosts.resolve_host(spec.host_name) if spec.host_name else hosts.find_host(spec.host)
+    except hosts.HostError:
+        host_entry = None
+    if host_entry is None:
+        return
+    try:
+        hosts.check_hostname(host_entry, resolved.get("hostname"))
+    except hosts.HostError as exc:
+        raise SubmitError(f"target host check failed: {exc}", exit_code=1) from exc
+
+
 def preflight_submit(
     spec: JobSpec,
     *,
@@ -2605,6 +2638,7 @@ def preflight_submit(
 ) -> dict[str, Any]:
     """Run target-host preflight checks once for a job or managed chain."""
     resolved = resolve_target_paths(spec, ssh_runner=ssh_runner)
+    _check_target_hostname(spec, resolved)
     entries: list[ResolvedPath] = resolved["entries"]
     verified = verify_target_paths(spec, entries, ssh_runner=ssh_runner)
     verify_script_directives(spec, resolved, ssh_runner=ssh_runner)
@@ -2872,8 +2906,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="campaign directory name under ~/work/<campaign>/ on the measuring host")
     ap.add_argument("--config", default=None,
                     help="optional YAML job/route config (CLI flags override config values)")
-    ap.add_argument("--host", "--ssh-route", dest="host", default=None,
-                    help="target SSH host/route (e.g. evo2 or evo2_vpn); pass --local for local execution")
+    ap.add_argument("--host", dest="host", default=None,
+                    help="bench host short name from campaign_toolkit/hosts.yaml (default: evo2); "
+                         "pass --local for local execution")
+    ap.add_argument("--ssh-route", dest="ssh_route", default=None,
+                    help="target SSH route override (e.g. evo2_vpn); overrides the host table route")
     ap.add_argument("--local", action="store_true",
                     help="run locally without SSH (overrides --host and repository config route)")
     ap.add_argument("--ssh-bin", default=None, help="ssh executable (default: ssh)")
@@ -3029,17 +3066,59 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         raise SubmitError(f"invalid --threads {rows!r}: expected thread counts", exit_code=2) from exc
 
     campaign = pick(args.campaign, "campaign")
+    host_entry = None
+    host_name = None
     if args.local:
         host = None
     else:
-        cfg_host = cfg.get("ssh_route") if cfg.get("ssh_route") is not None else cfg.get("host")
-        host = args.host if args.host is not None else cfg_host
+        cli_route = args.ssh_route if args.ssh_route is not None and str(args.ssh_route).strip() else None
+        cfg_route_raw = cfg.get("ssh_route")
+        cfg_route = str(cfg_route_raw) if cfg_route_raw is not None and str(cfg_route_raw).strip() else None
+        cfg_host = cfg.get("host")
+        legacy_route = None
+        cfg_host_entry = None
+        if cfg_host is not None:
+            try:
+                cfg_host_entry = hosts.resolve_host(cfg_host)
+            except hosts.HostError:
+                cfg_host_entry = hosts.find_host(cfg_host)
+                if cfg_host_entry is None:
+                    legacy_route = str(cfg_host)
+        if args.host is not None:
+            try:
+                host_entry = hosts.resolve_host(args.host)
+            except hosts.HostError as exc:
+                raise SubmitError(
+                    f"{exc}; for an SSH route (for example evo2_vpn) pass --ssh-route <route>",
+                    exit_code=2,
+                ) from exc
+        elif cli_route is not None:
+            host_entry = hosts.find_host(cli_route) or cfg_host_entry
+        elif cfg_route is not None:
+            host_entry = hosts.find_host(cfg_route) or cfg_host_entry
+        elif cfg_host is not None:
+            host_entry = cfg_host_entry
+        else:
+            host_entry = hosts.default_host()
+        # Route precedence: CLI --ssh-route > CLI --host > config ssh_route > config host > default.
+        if cli_route is not None:
+            host = cli_route
+        elif args.host is not None:
+            host = hosts.ssh_route(host_entry)
+        elif cfg_route is not None:
+            host = cfg_route
+        elif host_entry is not None:
+            host = hosts.ssh_route(host_entry)
+        else:
+            host = legacy_route
         if not host or not str(host).strip():
             raise SubmitError(
                 "missing target SSH route (set ssh_route in benchmarks/submit.yaml or --config, "
                 "pass --ssh-route, or use --local)",
                 exit_code=2,
             )
+        if host_entry is not None:
+            host_name = host_entry.name
 
     ssh_identity = pick(
         args.ssh_identity,
@@ -3055,9 +3134,12 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         parsable = bool(cfg.get("parsable", False))
     check_mkl = False if args.no_mkl else bool(cfg.get("check_mkl", True))
 
+    profile = pick(args.profile, "profile")
+
     return JobSpec(
         campaign=campaign,
         host=host,
+        host_name=host_name,
         ssh_bin=str(pick(args.ssh_bin, "ssh_bin", "ssh")),
         ssh_identity=ssh_identity,
         ssh_options=tuple(ssh_options),
@@ -3070,7 +3152,7 @@ def spec_from_args(args: argparse.Namespace) -> JobSpec:
         binary=pick(args.binary, "binary"),
         ld_library_path=tuple(ld_paths),
         inherit_ld_library_path=bool(args.inherit_ld_library_path or cfg.get("inherit_ld_library_path", False)),
-        profile=pick(args.profile, "profile"),
+        profile=profile,
         record_dir=pick(args.record_dir, "record_dir"),
         link_preflight_config=pick(args.link_preflight_config, "link_preflight_config"),
         arms=tuple(arms),

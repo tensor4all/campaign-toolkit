@@ -59,6 +59,7 @@ def make_resolve_payload(overrides: dict | None = None, *, extra_resolved: list[
     if extra_resolved:
         resolved.extend(extra_resolved)
     return {
+        "hostname": p.get("hostname", "EVO-X2"),
         "workdir": p["workdir"],
         "toolkit_root": p["toolkit_root"],
         "mkl_root": p["mkl"],
@@ -487,15 +488,21 @@ class SubmitDryRunTest(unittest.TestCase):
         self.assertIn('cd "$SLURM_SUBMIT_DIR"', err.getvalue())
         self.assertEqual(fake.sbatch_calls, [])
 
-    def test_missing_ssh_route_fails_without_local_fallback(self):
+    def test_missing_host_uses_default_evo2_host_not_local_fallback(self):
+        args = base_cli_args()
+        idx = args.index("--host")
+        del args[idx:idx + 2]
         fake = FakeCluster()
-        err = io.StringIO()
+        out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, {}, clear=True):
-            code = submit.main(["--campaign", "camp", "--class", "A", "--script", "job.sbatch"],
-                               ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner, stderr=err)
-        self.assertEqual(code, 2)
-        self.assertIn("missing target SSH route", err.getvalue())
-        self.assertEqual(fake.ssh_calls, [])
+            code = submit.main(["--dry-run", *args],
+                               ssh_runner=fake.ssh_runner, sbatch_runner=fake.sbatch_runner,
+                               stdout=out, stderr=err)
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertTrue(fake.ssh_calls)
+        for cmd in fake.ssh_calls:
+            self.assertEqual(cmd[:4], ["ssh", "-o", "BatchMode=yes", "evo2"])
+        self.assertIn("[ssh evo2] existence", out.getvalue())
         self.assertEqual(fake.sbatch_calls, [])
 
     def test_actual_binary_preflight_on_target(self):

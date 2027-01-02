@@ -38,7 +38,7 @@ campaign-check-suites = "campaign_toolkit.check_suites:main"
 packages = ["campaign_toolkit"]
 
 [tool.setuptools.package-data]
-campaign_toolkit = ["schemas/*.json", "profiles/*.yaml", "stack/*.yaml"]
+campaign_toolkit = ["schemas/*.json", "profiles/*.yaml", "stack/*.yaml", "hosts.yaml", "*.c"]
 
 [tool.ruff]
 line-length = 120
